@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.keqingsdog.ppf-bone",
+  "name": "PPF-Bone Physics",
+  "version": "0.1.0",
+  "kind": "native",
+  "abi": { "major": 1, "minMinor": 0 },
+  "entry": "MmsPPFBone.dll",
+  "architecture": "x64",
+  "minWindows": "10.0.19041",
+  "capabilities": ["physics.backend"],
+  "requiresServices": [
+    { "id": "mms.physics.backend", "major": 1, "minMinor": 0 }
+  ],
+  "dependencies": [],
+  "nativeDependencies": [],
+  "reloadPolicy": "restart"
+}

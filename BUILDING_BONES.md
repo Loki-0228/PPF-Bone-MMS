@@ -34,6 +34,8 @@ Python 可选约束、当前实际已测组合和未验证边界见 [依赖约�
 
 ## Windows CPU
 
+MMS 的独立 C++ 刚体插件使用另一个 CMake 入口。构建和安装见 [MMS 物理后端](mms/README.md)。
+
 CPU 构建不依赖 CUDA。在仓库根目录、Visual Studio x64 开发者命令环境运行，Python 应为最终运行前端所用的解释器：
 
 ```powershell

@@ -1,0 +1,527 @@
+#include "rigid_world.hpp"
+#include "ppf_kernels.hpp"
+
+#include <btBulletCollisionCommon.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <unordered_set>
+#include <vector>
+
+namespace ppf::mms {
+namespace {
+
+constexpr float infinity = std::numeric_limits<float>::infinity();
+constexpr unsigned maxSubsteps = 8;
+
+btVector3 ReadVector(const float* v) { return {v[0], v[1], v[2]}; }
+
+void WriteVector(float* out, const btVector3& v) {
+    for (int axis = 0; axis < 3; ++axis) out[axis] = v[axis];
+}
+
+btTransform ReadPose(const float* matrix) {
+    btTransform pose;
+    pose.setFromOpenGLMatrix(matrix);
+    return pose;
+}
+
+KernelVec3 KernelVector(const btVector3& v) { return {v.x(), v.y(), v.z()}; }
+
+btVector3 RestrictTorque(const btVector3& arm, const btVector3& force) {
+    const auto torque = PointTorque(KernelVector(arm), KernelVector(force));
+    return {torque[0], torque[1], torque[2]};
+}
+
+btMatrix3x3 RotationMatrix(const btVector3& angle) {
+    const auto r = RotationIncrement(KernelVector(angle));
+    return {r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]};
+}
+
+template<std::size_t N> bool Finite(const float (&values)[N]) {
+    return std::all_of(values, values + N, [](float value) { return std::isfinite(value); });
+}
+
+bool ValidPose(const float (&matrix)[16]) {
+    constexpr float tolerance = .002f;
+    if (!Finite(matrix) || std::abs(matrix[3]) > tolerance || std::abs(matrix[7]) > tolerance ||
+        std::abs(matrix[11]) > tolerance || std::abs(matrix[15] - 1.f) > tolerance) return false;
+    const auto x = ReadVector(matrix), y = ReadVector(matrix + 4), z = ReadVector(matrix + 8);
+    return std::abs(x.length2() - 1.f) <= tolerance && std::abs(y.length2() - 1.f) <= tolerance &&
+        std::abs(z.length2() - 1.f) <= tolerance && std::abs(x.dot(y)) <= tolerance &&
+        std::abs(x.dot(z)) <= tolerance && std::abs(y.dot(z)) <= tolerance && x.cross(y).dot(z) > 0.f;
+}
+
+bool ValidState(const MmsPhysicsStateV1& state, uint64_t id) {
+    return state.id == id && ValidPose(state.world) && Finite(state.linearVelocity) &&
+        Finite(state.angularVelocity) && Finite(state.force) && Finite(state.torque);
+}
+
+bool ValidBody(const MmsPhysicsBodyV1& body) {
+    if (!body.id || body.shape > MMS_PHYSICS_SHAPE_PLANE || body.motion > MMS_PHYSICS_MOTION_KINEMATIC ||
+        !std::isfinite(body.margin) || body.margin < 0.f || !std::isfinite(body.friction) ||
+        !std::isfinite(body.restitution) || !std::isfinite(body.linearDamping) ||
+        !std::isfinite(body.angularDamping)) return false;
+    if (body.motion == MMS_PHYSICS_MOTION_DYNAMIC &&
+        (!(body.mass > 0.f) || !std::isfinite(1.f / body.mass) || !std::isfinite(body.mass) ||
+         !Finite(body.inertia) || std::any_of(body.inertia, body.inertia + 3, [](float inertia) {
+             return inertia < 0.f || (inertia > 0.f && !std::isfinite(1.f / inertia));
+         }))) return false;
+    if (body.shape == MMS_PHYSICS_SHAPE_PLANE) {
+        return body.motion != MMS_PHYSICS_MOTION_DYNAMIC && Finite(body.plane) &&
+            std::abs(ReadVector(body.plane).length2() - 1.f) < .002f;
+    }
+    if (!Finite(body.size) || body.size[0] <= 0.f) return false;
+    if (body.shape == MMS_PHYSICS_SHAPE_BOX) return body.size[1] > 0.f && body.size[2] > 0.f;
+    return body.shape != MMS_PHYSICS_SHAPE_CAPSULE_Y || body.size[1] >= 0.f;
+}
+
+bool ValidJoint(const MmsPhysicsJointV1& joint, uint32_t bodies) {
+    return joint.bodyA < bodies && joint.bodyB < bodies && joint.bodyA != joint.bodyB &&
+        ValidPose(joint.frameA) && ValidPose(joint.frameB) && Finite(joint.linearLower) &&
+        Finite(joint.linearUpper) && Finite(joint.angularLower) && Finite(joint.angularUpper) &&
+        Finite(joint.stiffness) && Finite(joint.damping) && Finite(joint.equilibrium);
+}
+
+uint64_t PairKey(uint32_t a, uint32_t b) {
+    return (uint64_t{std::min(a, b)} << 32) | std::max(a, b);
+}
+
+struct Body {
+    MmsPhysicsBodyV1 definition{};
+    std::unique_ptr<btCollisionShape> shape;
+    btCollisionObject collision;
+    btVector3 linear{0, 0, 0}, angular{0, 0, 0}, inverseInertia{0, 0, 0};
+    btMatrix3x3 worldInverseInertia{0, 0, 0, 0, 0, 0, 0, 0, 0};
+    float inverseMass = 0.f;
+    float feature = infinity;
+    float radius = 0.f;
+
+    const btTransform& Pose() const { return collision.getWorldTransform(); }
+
+    void Initialize(const MmsPhysicsBodyV1& source, const MmsPhysicsStateV1& state, int index) {
+        definition = source;
+        switch (source.shape) {
+        case MMS_PHYSICS_SHAPE_SPHERE:
+            radius = feature = source.size[0];
+            shape = std::make_unique<btSphereShape>(feature);
+            break;
+        case MMS_PHYSICS_SHAPE_BOX:
+            feature = std::min({source.size[0], source.size[1], source.size[2]});
+            radius = ReadVector(source.size).length();
+            shape = std::make_unique<btBoxShape>(ReadVector(source.size));
+            shape->setMargin(std::min(source.margin, feature * .5f));
+            break;
+        case MMS_PHYSICS_SHAPE_CAPSULE_Y:
+            feature = source.size[0];
+            radius = feature + .5f * source.size[1];
+            shape = std::make_unique<btCapsuleShape>(feature, source.size[1]);
+            break;
+        case MMS_PHYSICS_SHAPE_PLANE:
+            shape = std::make_unique<btStaticPlaneShape>(ReadVector(source.plane), source.plane[3]);
+            break;
+        }
+        collision.setCollisionShape(shape.get());
+        collision.setWorldTransform(ReadPose(state.world));
+        collision.setUserIndex(index);
+        if (source.motion == MMS_PHYSICS_MOTION_DYNAMIC) {
+            collision.setCollisionFlags(0);
+            inverseMass = 1.f / source.mass;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (source.inertia[axis] > 0.f) inverseInertia[axis] = 1.f / source.inertia[axis];
+            }
+        } else if (source.motion == MMS_PHYSICS_MOTION_KINEMATIC) {
+            collision.setCollisionFlags(btCollisionObject::CF_KINEMATIC_OBJECT);
+        } else {
+            collision.setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT);
+        }
+    }
+
+    void Accelerate(const MmsPhysicsStateV1& state, float dt) {
+        if (!inverseMass) return;
+        const auto& basis = Pose().getBasis();
+        worldInverseInertia = basis.scaled(inverseInertia) * basis.transpose();
+        linear += ReadVector(state.force) * (dt * inverseMass);
+        angular += worldInverseInertia * ReadVector(state.torque) * dt;
+        linear *= std::pow(1.f - std::clamp(definition.linearDamping, 0.f, 1.f), dt);
+        angular *= std::pow(1.f - std::clamp(definition.angularDamping, 0.f, 1.f), dt);
+    }
+
+    void Integrate(float dt) {
+        if (!inverseMass) return;
+        const auto origin = Pose().getOrigin() + linear * dt;
+        auto offset = angular * dt;
+        const float radians = offset.length();
+        if (std::isfinite(radians) && radians > SIMD_2_PI) offset *= std::fmod(radians, SIMD_2_PI) / radians;
+        const auto basis = RotationMatrix(offset) * Pose().getBasis();
+        btQuaternion rotation;
+        basis.getRotation(rotation);
+        collision.setWorldTransform(btTransform(rotation.normalized(), origin));
+    }
+};
+
+class PairFilter final : public btOverlapFilterCallback {
+public:
+    explicit PairFilter(const std::vector<Body>& bodies) : bodies_(bodies) {}
+
+    std::unordered_set<uint64_t> disabled;
+
+    bool needBroadphaseCollision(btBroadphaseProxy* first, btBroadphaseProxy* second) const override {
+        const auto a = static_cast<const btCollisionObject*>(first->m_clientObject)->getUserIndex();
+        const auto b = static_cast<const btCollisionObject*>(second->m_clientObject)->getUserIndex();
+        const auto& left = bodies_[a];
+        const auto& right = bodies_[b];
+        return (left.inverseMass || right.inverseMass) &&
+            (left.definition.collisionGroup & right.definition.collisionMask) &&
+            (right.definition.collisionGroup & left.definition.collisionMask) &&
+            !disabled.contains(PairKey(a, b));
+    }
+
+private:
+    const std::vector<Body>& bodies_;
+};
+
+// A row operates on both rigid bodies through the reduced PDRD point Jacobian.
+struct Row {
+    Body* a;
+    Body* b;
+    btVector3 linear, angularA, angularB, responseA, responseB;
+    float inverseMass;
+    float impulse = 0.f;
+
+    Row(Body& left, Body& right, const btVector3& direction,
+        const btVector3& leftAngular, const btVector3& rightAngular)
+        : a(&left), b(&right), linear(direction), angularA(leftAngular), angularB(rightAngular),
+          responseA(left.worldInverseInertia * angularA), responseB(right.worldInverseInertia * angularB),
+          inverseMass((left.inverseMass + right.inverseMass) * linear.length2() +
+                      angularA.dot(responseA) + angularB.dot(responseB)) {}
+
+    static Row Points(Body& a, Body& b, const btVector3& axis, const btVector3& pointA, const btVector3& pointB) {
+        return {a, b, axis, RestrictTorque(pointA - a.Pose().getOrigin(), -axis),
+            RestrictTorque(pointB - b.Pose().getOrigin(), axis)};
+    }
+
+    float Velocity() const {
+        return linear.dot(b->linear - a->linear) + angularA.dot(a->angular) + angularB.dot(b->angular);
+    }
+
+    void Apply(float value) {
+        const float delta = value - impulse;
+        impulse = value;
+        a->linear -= linear * (a->inverseMass * delta);
+        b->linear += linear * (b->inverseMass * delta);
+        a->angular += responseA * delta;
+        b->angular += responseB * delta;
+    }
+};
+
+struct JointRow {
+    Row row;
+    float bias, softness, minImpulse;
+
+    void Solve() {
+        const float delta = -(row.Velocity() + bias + softness * row.impulse) / (row.inverseMass + softness);
+        row.Apply(std::max(minImpulse, row.impulse + delta));
+    }
+};
+
+struct Contact {
+    Row normal, tangentU, tangentV;
+    float distance, width, friction, rebound;
+
+    void Solve(float dt) {
+        const float mass = normal.inverseMass;
+        if (!(mass > 0.f)) return;
+        const float freeVelocity = normal.Velocity() - mass * normal.impulse;
+        const float gap = distance + dt * freeVelocity;
+        if (gap >= 0.f && rebound <= freeVelocity) {
+            normal.Apply(0.f);
+        } else {
+            const float stop = std::max(0.f, -gap / (dt * mass));
+            float lower = 0.f, upper = stop;
+            float impulse = std::clamp(normal.impulse, lower, upper);
+            // Solve the implicit cubic contact potential in the scalar normal direction.
+            constexpr float stiffnessScale = 32.f;
+            const float forceScale = stiffnessScale / (mass * dt);
+            for (int attempt = 0; attempt < 5 && lower < upper; ++attempt) {
+                const float sample = width + gap + dt * mass * impulse;
+                const auto barrier = CubicBarrier(sample, width);
+                const float residual = impulse + forceScale * barrier.gradient;
+                if (std::abs(residual) <= stop * 1e-5f) break;
+                if (residual < 0.f) lower = impulse;
+                else upper = impulse;
+                const float jacobian = 1.f + stiffnessScale * barrier.curvature;
+                const float candidate = impulse - residual / jacobian;
+                impulse = candidate > lower && candidate < upper ? candidate : .5f * (lower + upper);
+            }
+            normal.Apply(std::max(impulse, (rebound - freeVelocity) / mass));
+        }
+        float u = FrictionImpulse(tangentU), v = FrictionImpulse(tangentV);
+        const float length = std::hypot(u, v);
+        const float cap = friction * normal.impulse;
+        if (length > cap) {
+            const float scale = cap / length;
+            u *= scale;
+            v *= scale;
+        }
+        tangentU.Apply(u);
+        tangentV.Apply(v);
+    }
+
+    static float FrictionImpulse(const Row& row) {
+        return row.inverseMass > 0.f ? row.impulse - row.Velocity() / row.inverseMass : 0.f;
+    }
+};
+
+struct AngularCoordinates {
+    btVector3 angle;
+    btVector3 derivative[3];
+};
+
+AngularCoordinates ReadAngles(const btMatrix3x3& a, const btMatrix3x3& b) {
+    // The host uses XYZ Euler angles of the transposed A-relative-to-B basis.
+    // Differentiate those coordinates in world space, including their signs.
+    const auto relative = b.transpose() * a;
+    const float sine = std::clamp(relative[0][2], -1.f, 1.f);
+    const auto x = b.getColumn(0), z = a.getColumn(2);
+    const float cosineSquared = z.cross(x).length2();
+    if (cosineSquared < 1e-6f) {
+        const float angle = std::atan2(sine * relative[1][0], relative[1][1]);
+        return {{angle, std::copysign(float{SIMD_HALF_PI}, sine), 0.f},
+            {x, b * btVector3(0.f, std::cos(angle), std::sin(angle)), btVector3(0, 0, 0)}};
+    }
+    return {{std::atan2(-relative[1][2], relative[2][2]), std::asin(sine),
+             std::atan2(-relative[0][1], relative[0][0])},
+        {(x - z * sine) / cosineSquared, z.cross(x).normalized(), (z - x * sine) / cosineSquared}};
+}
+
+class World {
+public:
+    explicit World(const MmsPhysicsSceneV1& scene)
+        : bodies_(scene.bodyCount), result_(scene.bodyCount), filter_(bodies_), dispatcher_(&configuration_),
+          collision_(&dispatcher_, &broadphase_, &configuration_) {
+        if (scene.jointCount) joints_.assign(scene.joints, scene.joints + scene.jointCount);
+        for (const auto& joint : joints_) {
+            if (joint.disableLinkedCollision) filter_.disabled.insert(PairKey(joint.bodyA, joint.bodyB));
+        }
+        broadphase_.getOverlappingPairCache()->setOverlapFilterCallback(&filter_);
+        for (uint32_t i = 0; i < scene.bodyCount; ++i) {
+            auto& body = bodies_[i];
+            body.Initialize(scene.bodies[i], scene.initialStates[i], static_cast<int>(i));
+            collision_.addCollisionObject(&body.collision, body.definition.collisionGroup, body.definition.collisionMask);
+            smallestFeature_ = std::min(smallestFeature_, body.feature);
+        }
+    }
+
+    MmsResult Step(const MmsPhysicsStepV1& step) {
+        if (step.stateCount != bodies_.size() || (step.stateCount && (!step.input || !step.output)) ||
+            !std::isfinite(step.seconds) || step.seconds <= 0.f || !std::isfinite(step.erp) ||
+            !std::isfinite(step.cfm) || step.cfm < 0.f) return MMS_E_ARGUMENT;
+
+        unsigned substeps = 1;
+        for (std::size_t i = 0; i < bodies_.size(); ++i) {
+            auto& body = bodies_[i];
+            const auto& state = step.input[i];
+            if (!ValidState(state, body.definition.id)) return MMS_E_ARGUMENT;
+            body.collision.setWorldTransform(ReadPose(state.world));
+            body.linear = ReadVector(state.linearVelocity);
+            body.angular = ReadVector(state.angularVelocity);
+            if (body.definition.motion == MMS_PHYSICS_MOTION_STATIC || !std::isfinite(smallestFeature_)) continue;
+            const float travel = (body.linear.length() + body.angular.length() * body.radius +
+                ReadVector(state.force).length() * body.inverseMass * step.seconds) * step.seconds;
+            const float required = std::ceil(travel / std::max(1e-6f, .5f * smallestFeature_));
+            if (!std::isfinite(required)) return MMS_E_FAILED;
+            substeps = std::max(substeps, static_cast<unsigned>(std::min(required, float{maxSubsteps})));
+        }
+
+        // The host may seek or replace velocities between calls. Start contact generation from its snapshot.
+        for (int i = 0; i < dispatcher_.getNumManifolds(); ++i) {
+            dispatcher_.clearManifold(dispatcher_.getManifoldByIndexInternal(i));
+        }
+        const float dt = step.seconds / substeps;
+        const float erp = std::clamp(step.erp, 0.f, 1.f);
+        const auto iterations = std::clamp(step.solverIterations, 1u, 128u);
+        for (unsigned substep = 0; substep < substeps; ++substep) {
+            for (std::size_t i = 0; i < bodies_.size(); ++i) bodies_[i].Accelerate(step.input[i], dt);
+            BuildJoints(dt, erp, step.cfm);
+            BuildContacts(dt, erp);
+            for (unsigned iteration = 0; iteration < iterations; ++iteration) {
+                for (auto& joint : jointRows_) joint.Solve();
+                for (auto& contact : contacts_) contact.Solve(dt);
+            }
+            for (auto& body : bodies_) body.Integrate(dt);
+            for (const auto& body : bodies_) {
+                if (!body.inverseMass) continue;
+                float matrix[16];
+                body.Pose().getOpenGLMatrix(matrix);
+                if (!ValidPose(matrix) || !std::isfinite(body.linear.length2()) ||
+                    !std::isfinite(body.angular.length2())) return MMS_E_FAILED;
+            }
+        }
+
+        for (std::size_t i = 0; i < bodies_.size(); ++i) {
+            const auto& body = bodies_[i];
+            auto& output = result_[i];
+            output = step.input[i];
+            if (!body.inverseMass) continue;
+            body.Pose().getOpenGLMatrix(output.world);
+            WriteVector(output.linearVelocity, body.linear);
+            WriteVector(output.angularVelocity, body.angular);
+        }
+        if (step.stateCount) std::copy(result_.begin(), result_.end(), step.output);
+        return MMS_OK;
+    }
+
+private:
+    void BuildContacts(float dt, float erp) {
+        contacts_.clear();
+        collision_.performDiscreteCollisionDetection();
+        for (int i = 0; i < dispatcher_.getNumManifolds(); ++i) {
+            const auto* manifold = dispatcher_.getManifoldByIndexInternal(i);
+            auto& a = bodies_[manifold->getBody0()->getUserIndex()];
+            auto& b = bodies_[manifold->getBody1()->getUserIndex()];
+            const float feature = std::min(a.feature, b.feature);
+            const float width = std::max(1e-5f, feature * .02f);
+            const float friction = std::clamp(a.definition.friction * b.definition.friction, 0.f, 10.f);
+            const float restitution = std::clamp(a.definition.restitution * b.definition.restitution, 0.f, 1.f);
+            for (int j = 0; j < manifold->getNumContacts(); ++j) {
+                const auto& point = manifold->getContactPoint(j);
+                const auto axis = -point.m_normalWorldOnB;
+                const auto& p = point.getPositionWorldOnA();
+                const auto& q = point.getPositionWorldOnB();
+                auto normal = Row::Points(a, b, axis, p, q);
+                if (!(normal.inverseMass > 0.f)) continue;
+                const float distance = point.getDistance();
+                const float closing = normal.Velocity();
+                const float speedForBounce = std::max(.05f, width / dt);
+                const float rebound = restitution > 0.f && distance <= 0.f && closing < -speedForBounce
+                    ? -closing * restitution : -infinity;
+                const float gap = distance < 0.f ? std::max(distance * erp, -.2f * feature) : distance;
+                btVector3 u, v;
+                btPlaneSpace1(axis, u, v);
+                contacts_.push_back({normal, Row::Points(a, b, u, p, q), Row::Points(a, b, v, p, q),
+                                     gap, width, friction, rebound});
+            }
+        }
+    }
+
+    void AddJointAxis(Row row, const MmsPhysicsJointV1& joint, int axis, float value,
+                      float lower, float upper, float dt, float erp, float cfm) {
+        if (!(row.inverseMass > 0.f)) return;
+        const auto delta = [axis](float difference) {
+            return axis < 3 ? difference : std::remainder(difference, float{SIMD_2_PI});
+        };
+        if (joint.springEnabled[axis] && lower != upper) {
+            const float stiffness = std::max(0.f, joint.stiffness[axis]);
+            const float damping = std::max(0.f, joint.damping[axis]);
+            const float impedance = damping + dt * stiffness;
+            if (impedance > 0.f) {
+                jointRows_.push_back({row, stiffness / impedance * delta(value - joint.equilibrium[axis]),
+                                      cfm + 1.f / (dt * impedance), -infinity});
+            }
+        }
+        if (lower > upper) return;
+        if (lower == upper) {
+            jointRows_.push_back({row, delta(value - lower) * erp / dt, cfm, -infinity});
+            return;
+        }
+        const auto bias = [dt, erp](float gap) { return gap * (gap < 0.f ? erp : 1.f) / dt; };
+        // Use the nearest endpoint for wrapped angles outside the allowed interval.
+        if (axis >= 3 && (value < lower || value > upper)) {
+            const float toLower = delta(value - lower), toUpper = delta(upper - value);
+            if (std::abs(toLower) <= std::abs(toUpper)) value = lower - std::abs(toLower);
+            else value = upper + std::abs(toUpper);
+        }
+        jointRows_.push_back({row, bias(value - lower), cfm, 0.f});
+        Row reverse(*row.a, *row.b, -row.linear, -row.angularA, -row.angularB);
+        jointRows_.push_back({reverse, bias(upper - value), cfm, 0.f});
+    }
+
+    void BuildJoints(float dt, float erp, float cfm) {
+        jointRows_.clear();
+        for (const auto& joint : joints_) {
+            auto& a = bodies_[joint.bodyA];
+            auto& b = bodies_[joint.bodyB];
+            if (!a.inverseMass && !b.inverseMass) continue;
+            const auto frameA = a.Pose() * ReadPose(joint.frameA);
+            const auto frameB = b.Pose() * ReadPose(joint.frameB);
+            const auto& reference = joint.useLinearReferenceFrameA ? frameA : frameB;
+            const auto& other = joint.useLinearReferenceFrameA ? frameB : frameA;
+            const auto displacement = frameB.getOrigin() - frameA.getOrigin();
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto direction = reference.getBasis().getColumn(axis);
+                // The rotating reference contributes to the lever arm at the other frame's point.
+                const auto row = Row::Points(a, b, direction, other.getOrigin(), other.getOrigin());
+                AddJointAxis(row, joint, axis, direction.dot(displacement), joint.linearLower[axis],
+                             joint.linearUpper[axis], dt, erp, cfm);
+            }
+            const auto angular = ReadAngles(frameA.getBasis(), frameB.getBasis());
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto& direction = angular.derivative[axis];
+                const Row row(a, b, {0, 0, 0}, direction, -direction);
+                AddJointAxis(row, joint, axis + 3, angular.angle[axis], joint.angularLower[axis],
+                             joint.angularUpper[axis], dt, erp, cfm);
+            }
+        }
+    }
+
+    std::vector<Body> bodies_;
+    std::vector<MmsPhysicsStateV1> result_;
+    std::vector<MmsPhysicsJointV1> joints_;
+    std::vector<JointRow> jointRows_;
+    std::vector<Contact> contacts_;
+    float smallestFeature_ = infinity;
+    PairFilter filter_;
+    btDefaultCollisionConfiguration configuration_;
+    btCollisionDispatcher dispatcher_;
+    btDbvtBroadphase broadphase_;
+    btCollisionWorld collision_;
+};
+
+} // namespace
+
+MmsResult MMS_CALL CreateWorld(void*, const MmsPhysicsSceneV1* scene, MmsPhysicsWorld* out) noexcept {
+    if (!out) return MMS_E_ARGUMENT;
+    *out = nullptr;
+    if (!scene || scene->h.size < sizeof(*scene)) return MMS_E_ARGUMENT;
+    if (scene->h.major != 1 || scene->h.minor != 0) return MMS_E_VERSION;
+    if (scene->bodyCount > std::numeric_limits<int>::max() ||
+        (scene->bodyCount && (!scene->bodies || !scene->initialStates)) ||
+        (scene->jointCount && !scene->joints)) return MMS_E_ARGUMENT;
+    try {
+        std::unordered_set<uint64_t> ids;
+        for (uint32_t i = 0; i < scene->bodyCount; ++i) {
+            const auto& body = scene->bodies[i];
+            if (!ValidBody(body) || !ValidState(scene->initialStates[i], body.id) || !ids.insert(body.id).second) {
+                return MMS_E_ARGUMENT;
+            }
+        }
+        for (uint32_t i = 0; i < scene->jointCount; ++i) {
+            if (!ValidJoint(scene->joints[i], scene->bodyCount)) return MMS_E_ARGUMENT;
+        }
+        *out = reinterpret_cast<MmsPhysicsWorld>(new World(*scene));
+        return MMS_OK;
+    } catch (const std::bad_alloc&) {
+        return MMS_E_MEMORY;
+    } catch (...) {
+        return MMS_E_FAILED;
+    }
+}
+
+MmsResult MMS_CALL StepWorld(void*, MmsPhysicsWorld world, const MmsPhysicsStepV1* step) noexcept {
+    if (!world || !step || step->h.size < sizeof(*step)) return MMS_E_ARGUMENT;
+    if (step->h.major != 1 || step->h.minor != 0) return MMS_E_VERSION;
+    try {
+        return reinterpret_cast<World*>(world)->Step(*step);
+    } catch (const std::bad_alloc&) {
+        return MMS_E_MEMORY;
+    } catch (...) {
+        return MMS_E_FAILED;
+    }
+}
+
+void MMS_CALL DestroyWorld(void*, MmsPhysicsWorld world) noexcept { delete reinterpret_cast<World*>(world); }
+
+} // namespace ppf::mms
