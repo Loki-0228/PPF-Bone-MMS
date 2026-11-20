@@ -1,4 +1,5 @@
 #include "rigid_world.hpp"
+#include "soft_world.hpp"
 
 #include <new>
 
@@ -17,7 +18,10 @@ MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** 
 
     constexpr char id[] = MMS_PHYSICS_BACKEND_SERVICE;
     MmsPhysicsBackendApiV1 physics{};
-    const auto result = host->queryService(host->context, {id, sizeof(id) - 1}, 1, 0, sizeof(physics), &physics);
+    auto result = host->queryService(host->context, {id, sizeof(id) - 1}, 1,
+        MMS_PHYSICS_BACKEND_SOFT_MINOR, sizeof(physics), &physics);
+    if (result == MMS_E_VERSION)
+        result = host->queryService(host->context, {id, sizeof(id) - 1}, 1, 0, sizeof(physics), &physics);
     if (result != MMS_OK) return result;
     if (physics.h.size < sizeof(physics) || physics.h.major != 1) return MMS_E_VERSION;
     if (!physics.registerSolver || !physics.selectSolver || !physics.unregisterSolver) return MMS_E_ARGUMENT;
@@ -30,9 +34,12 @@ MmsResult MMS_CALL Start(void* user) noexcept {
     auto& plugin = *static_cast<Plugin*>(user);
     auto& api = plugin.physics;
     if (plugin.solver) return api.selectSolver(api.context, plugin.solver);
-    const MmsPhysicsSolverV1 solver{{sizeof(solver), 1, 0}, ppf::mms::capabilities, nullptr,
-        ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};
-    auto result = api.registerSolver(api.context, &solver, &plugin.solver);
+    const bool soft = api.h.minor >= MMS_PHYSICS_BACKEND_SOFT_MINOR;
+    const MmsPhysicsSolverV1_1 solver{{{soft ? sizeof(MmsPhysicsSolverV1_1) : sizeof(MmsPhysicsSolverV1),
+        1, static_cast<uint16_t>(soft ? MMS_PHYSICS_BACKEND_SOFT_MINOR : 0)},
+        ppf::mms::capabilities | (soft ? MMS_PHYSICS_CAP_SOFT_BODY : 0), nullptr,
+        ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld}, ppf::mms::StepSoftWorld};
+    auto result = api.registerSolver(api.context, &solver.base, &plugin.solver);
     if (result != MMS_OK) return result;
     result = api.selectSolver(api.context, plugin.solver);
     if (result != MMS_OK && api.unregisterSolver(api.context, plugin.solver) == MMS_OK) plugin.solver = 0;

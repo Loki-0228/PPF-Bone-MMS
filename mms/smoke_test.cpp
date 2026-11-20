@@ -21,19 +21,24 @@ void Check(bool pass, const char* message) {
 
 struct Host {
     MmsPhysicsSolverV1 solver{};
+    decltype(MmsPhysicsSolverV1_1::stepSoft) stepSoft = nullptr;
+    bool supportsSoft = true;
     bool active = false;
     bool closing = false;
 
     static MmsResult Query(void* context, MmsString name, uint32_t major, uint32_t minor, uint32_t size, void* out) {
         if (std::string_view(name.data, name.bytes) != MMS_PHYSICS_BACKEND_SERVICE) return MMS_E_NOT_FOUND;
-        if (major != 1 || minor) return MMS_E_VERSION;
+        auto& host = *static_cast<Host*>(context);
+        if (major != 1 || minor > (host.supportsSoft ? MMS_PHYSICS_BACKEND_SOFT_MINOR : 0)) return MMS_E_VERSION;
         if (size < sizeof(MmsPhysicsBackendApiV1)) return MMS_E_ARGUMENT;
-        *static_cast<MmsPhysicsBackendApiV1*>(out) = {{sizeof(MmsPhysicsBackendApiV1), 1, 0}, context,
+        *static_cast<MmsPhysicsBackendApiV1*>(out) = {{sizeof(MmsPhysicsBackendApiV1), 1, static_cast<uint16_t>(minor)}, context,
             [](void* user, const MmsPhysicsSolverV1* solver, MmsHandle* handle) -> MmsResult {
                 auto& host = *static_cast<Host*>(user);
                 Check(!host.solver.create, "a plugin registers only one solver");
-                Check(solver->h.size == sizeof(*solver) && solver->h.major == 1 && !solver->h.minor, "solver ABI");
+                Check(solver->h.major == 1 && solver->h.minor == unsigned(host.supportsSoft) &&
+                      solver->h.size == (host.supportsSoft ? sizeof(MmsPhysicsSolverV1_1) : sizeof(*solver)), "solver ABI");
                 host.solver = *solver;
+                if (host.supportsSoft) host.stepSoft = reinterpret_cast<const MmsPhysicsSolverV1_1*>(solver)->stepSoft;
                 *handle = 12;
                 return MMS_OK;
             }, nullptr, [](void* user, MmsHandle handle) -> MmsResult {
@@ -46,6 +51,7 @@ struct Host {
                 if (host.closing) return MMS_E_NOT_READY;
                 if (handle != 12 || !host.solver.create) return MMS_E_NOT_FOUND;
                 host.solver = {};
+                host.stepSoft = nullptr;
                 host.active = false;
                 return MMS_OK;
             }};
@@ -312,6 +318,25 @@ void CheckChain(const MmsPhysicsSolverV1& api) {
     }
 }
 
+void CheckSoft(const Host& host) {
+    const MmsPhysicsSoftNodeV1 nodes[]{
+        {{0,1,0},{0,1,0},0}, {{1.8f,1,0},{1.8f,1,0},1}, {{.4f,2,0},{.4f,2,0},1},
+        {{.5f,-.3f,0},{0,.2f,0},1}, {{0,0,0},{0,0,0},1}};
+    const MmsPhysicsSoftLinkV1 links[]{{{0,1},1,.8f},{{0,2},1,.8f}};
+    const MmsPhysicsSoftFaceV1 faces[]{{{0,1,2},{1,1,1.41421356f},.6f}};
+    const MmsPhysicsSoftAnchorV1 anchors[]{{4,{0,2,0},1}};
+    const MmsPhysicsSoftContactV1 contacts[]{{1,{3},{1},{0,1,0},0,.04f,.6f,{}}};
+    MmsPhysicsSoftPositionV1 positions[5]{};
+    MmsPhysicsSoftReactionV1 anchorReaction{}, contactReaction{};
+    const MmsPhysicsSoftStepV1 step{{sizeof(step),1,0},5,2,1,1,1,64,1.f/60,
+        nodes,links,faces,anchors,contacts,positions,&anchorReaction,&contactReaction};
+    Check(host.stepSoft && host.stepSoft(host.solver.user,&step) == MMS_OK,"solve PPF cloth, floor and anchor together");
+    Check(positions[0].position[1] == 1 && positions[0].position[0] == 0,"keep pin fixed");
+    Check(positions[1].position[0] < 1.2f && positions[2].position[0] < .3f,"PPF elasticity restores stretch and shear");
+    Check(positions[3].position[1] > 0 && contactReaction.impulse[1] < 0,"cubic contact resolves floor and returns a reaction");
+    Check(positions[4].position[1] > 1.99f && anchorReaction.impulse[1] < 0,"soft anchor moves and returns a reaction");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -329,13 +354,15 @@ int wmain(int argc, wchar_t** argv) {
     Check(plugin.create(&hostApi, nullptr, &instance) == MMS_OK && plugin.start(instance) == MMS_OK && host.active,
           "register and activate through the physics service");
     Check(host.solver.capabilities == (MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
-          MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF), "solver advertises implemented features");
+          MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF | MMS_PHYSICS_CAP_SOFT_BODY),
+          "solver advertises implemented features");
     CheckSynchronization(host.solver);
     CheckFloor(host.solver);
     CheckLinkedCollision(host.solver);
     CheckContactMaterial(host.solver);
     CheckJoint(host.solver);
     CheckChain(host.solver);
+    CheckSoft(host);
     Check(plugin.stop(instance) == MMS_OK && !host.active && !host.solver.create, "unregister when stopping");
     Check(plugin.start(instance) == MMS_OK, "restart the plugin on the same host");
     host.solver = {};
@@ -343,6 +370,13 @@ int wmain(int argc, wchar_t** argv) {
     host.closing = true;
     Check(plugin.stop(instance) == MMS_OK, "stop after the host revokes solver access");
     plugin.destroy(instance);
+    Host legacy;
+    legacy.supportsSoft = false;
+    hostApi.context = &legacy;
+    Check(plugin.create(&hostApi,nullptr,&instance) == MMS_OK && plugin.start(instance) == MMS_OK,"negotiate with legacy rigid-only host");
+    Check(!(legacy.solver.capabilities & MMS_PHYSICS_CAP_SOFT_BODY) && !legacy.stepSoft,"legacy host keeps its original ABI");
+    Check(plugin.stop(instance) == MMS_OK,"unregister from legacy host");
+    plugin.destroy(instance);
     Check(FreeLibrary(module), "unload plugin DLL");
-    std::puts("PASS MMS ABI registration, rigid-body contact, filtering, joints, host state synchronization and unloading");
+    std::puts("PASS MMS ABI registration, rigid bodies, cloth, filtering, joints, host state synchronization and unloading");
 }
