@@ -8,13 +8,253 @@ the PDRD-only ones. The joint, angular control/limits, drives, frames, root
 control and batch sections are shared by both bodies, so nothing an author set
 disappears when the material changes.
 """
+import json
+import math
+
 from .. import i18n as _ppf_i18n
 import bpy
 from ..i18n import pgettext_iface as iface
+from ..i18n.props import EnumProperty, FloatProperty, StringProperty
 from ..core.utils import get_category_name
 from ..core.compat import pose_bone_selected
+from ..core.encoder.pmx_joints import _body_pair, _mmd_endpoint, _read_rows, effective_parent_joint_pair, parent_joint_pairs
 from ..models.bone_bindings import active_armature, active_bone, collect_body_controls_contract, has_physical_joint_parent, soft_material_refusal
 from ..models.groups import has_addon_data, get_group_by_uuid, iterate_active_object_groups
+
+
+_PMX_FIELDS = (
+    ('translation', '位移', 'm', 'linear_spring_N_per_m', 'N/m'),
+    ('rotation', '转动', 'rad', 'angular_spring_Nm_per_rad', 'N·m/rad'),
+)
+_PMX_AXIS_MODES = (
+    ('free', '自由', ''),
+    ('locked', '锁定', ''),
+    ('limited', '限位', ''),
+)
+
+
+def _pmx_connections(arm, bone, rows):
+    if not _mmd_endpoint(bone) or bone.ppf_bone_physics.physical_model != 'RIGID':
+        return []
+    body = bone.ppf_bone_physics.body_uuid
+    if not body:
+        return []
+    endpoints = {
+        other.ppf_bone_physics.body_uuid: other
+        for other in arm.data.bones
+        if other != bone and _mmd_endpoint(other)
+        and other.ppf_bone_physics.physical_model == 'RIGID'
+        and other.ppf_bone_physics.body_uuid
+    }
+    connections = []
+    for record in rows:
+        pair = _body_pair(record)
+        if body not in pair or len(pair) != 2:
+            continue
+        other = endpoints.get(next(iter(pair - {body})))
+        if other is None:
+            continue
+        if other == bone.parent:
+            child, order, relation = bone, 0, '父骨'
+        elif other.parent == bone:
+            child, order, relation = other, 1, '子骨'
+        else:
+            child, order, relation = None, 2, '跨链'
+        if child is not None and not child.ppf_bone_physics.pmx_parent_joint_enabled:
+            continue
+        connections.append((order, relation, other, record))
+    return sorted(connections, key=lambda item: (item[0], item[2].name, item[3]['joint_uuid']))
+
+
+def _pmx_connection_label(arm, connection):
+    _, relation, other, record = connection
+    joint_id = record['joint_uuid']
+    source = arm.get('ppf_mmd_joint_sources_v1', {}).get(joint_id)
+    name = source.name if source is not None else joint_id[:8]
+    return f'{iface(relation)} · {other.name} · {name}'
+
+
+def _pmx_parameters(record):
+    for field, _label, _unit, spring_field, _spring_unit in _PMX_FIELDS:
+        for index, axis in enumerate('xyz'):
+            rule = record[field][axis]
+            spring = record[spring_field][index]
+            mode = rule['mode']
+            if mode == 'free':
+                lower = upper = 0.
+            elif mode == 'locked':
+                lower = upper = rule['value']
+            elif mode == 'limited':
+                lower, upper = rule['lower'], rule['upper']
+            else:
+                raise ValueError('PMX 关节轴模式无效')
+            if not all(math.isfinite(value) for value in (lower, upper, spring)):
+                raise ValueError('PMX 关节参数无效')
+            yield field, spring_field, index, axis, mode, lower, upper, spring
+
+
+def _draw_pmx_connection(layout, context, arm, bone):
+    try:
+        connections = _pmx_connections(arm, bone, _read_rows(arm.get('ppf_mmd_joints_v1', '[]')))
+        if not connections:
+            layout.label(text='当前骨骼无生效的导入 PMX 关节', icon='INFO')
+            return
+        selected = context.window_manager.ppf_display_pmx_joint
+        connection = next((item for item in connections if item[3]['joint_uuid'] == selected), connections[0])
+        record = connection[3]
+        parameters = list(_pmx_parameters(record))
+        label = _pmx_connection_label(arm, connection)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        layout.label(text='导入的 PMX 关节记录无效', icon='ERROR')
+        return
+    if len(connections) > 1:
+        layout.menu('PPF_MT_pmx_connection', text=label, translate=False)
+    else:
+        layout.label(text=label, translate=False)
+    for field, label, unit, _spring_field, spring_unit in _PMX_FIELDS:
+        layout.label(text=f'{iface(label)} ({unit}) · {iface("弹簧")} ({spring_unit})', translate=False)
+        for kind, _, _, axis, mode, lower, upper, spring in parameters:
+            if kind != field:
+                continue
+            mode_label = iface(next(label for value, label, _ in _PMX_AXIS_MODES if value == mode))
+            bounds = {'free': '', 'locked': f' {lower:.4g}', 'limited': f' {lower:.4g} ~ {upper:.4g}'}
+            layout.label(text=f'{axis.upper()}  {mode_label}{bounds[mode]}  ·  {spring:.4g}', translate=False)
+    edit = layout.row()
+    edit.operator_context = 'INVOKE_DEFAULT'
+    op = edit.operator('ppf.pmx_joint_parameters', text='编辑当前 PMX 关节')
+    op.joint_id = record['joint_uuid']
+
+
+class PPF_OT_PmxConnectionSelect(bpy.types.Operator):
+    bl_idname = 'ppf.pmx_connection_select'
+    bl_label = '选择 PMX 连接'
+
+    joint_id: StringProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        context.window_manager.ppf_display_pmx_joint = self.joint_id
+        return {'FINISHED'}
+
+
+class PPF_MT_PmxConnection(bpy.types.Menu):
+    bl_idname = 'PPF_MT_pmx_connection'
+    bl_label = '选择 PMX 连接'
+
+    def draw(self, context):
+        arm, bone = active_armature(context), active_bone(context)
+        if arm is None or bone is None:
+            return
+        try:
+            connections = _pmx_connections(arm, bone, _read_rows(arm.get('ppf_mmd_joints_v1', '[]')))
+            for connection in connections:
+                op = self.layout.operator('ppf.pmx_connection_select',
+                                          text=_pmx_connection_label(arm, connection), translate=False)
+                op.joint_id = connection[3]['joint_uuid']
+        except (AttributeError, KeyError, TypeError, ValueError):
+            self.layout.label(text='导入的 PMX 关节记录无效', icon='ERROR')
+
+
+class PPF_OT_PmxJointParameters(bpy.types.Operator):
+    bl_idname = 'ppf.pmx_joint_parameters'
+    bl_label = '编辑当前 PMX 关节'
+    bl_options = {'UNDO'}
+
+    joint_id: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def _target(self, context):
+        arm, bone = active_armature(context), active_bone(context)
+        if arm is None or bone is None or context.mode not in {'OBJECT', 'POSE'} or not arm.is_editable:
+            raise ValueError('当前骨骼无法编辑 PMX 关节')
+        rows = _read_rows(arm.get('ppf_mmd_joints_v1', '[]'))
+        joints = [item[3] for item in _pmx_connections(arm, bone, rows) if item[3]['joint_uuid'] == self.joint_id]
+        if len(joints) != 1:
+            raise ValueError('当前 PMX 关节已变更')
+        return arm, bone, rows, joints[0]
+
+    def invoke(self, context, event):
+        try:
+            arm, bone, _, record = self._target(context)
+            self._owner = (arm.as_pointer(), bone.ppf_bone_physics.body_uuid, record)
+            self._initial = {}
+            for field, _, _, axis, mode, lower, upper, spring in _pmx_parameters(record):
+                prefix = f'{field}_{axis}'
+                for attr, value in (('mode', mode), ('lower', lower), ('upper', upper), ('spring', spring)):
+                    name = f'{prefix}_{attr}'
+                    setattr(self, name, value)
+                    self._initial[name] = getattr(self, name)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            self.report({'ERROR'}, iface(str(error)))
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, width=560)
+
+    def draw(self, context):
+        for field, label, unit, _, spring_unit in _PMX_FIELDS:
+            self.layout.label(text=f'{iface(label)} ({unit}) · {iface("弹簧")} ({spring_unit})', translate=False)
+            for axis in 'xyz':
+                prefix = f'{field}_{axis}'
+                mode = getattr(self, prefix + '_mode')
+                row = self.layout.row(align=True)
+                row.prop(self, prefix + '_mode', text=axis.upper())
+                if mode != 'free':
+                    row.prop(self, prefix + '_lower', text='锁定值' if mode == 'locked' else '下限')
+                if mode == 'limited':
+                    row.prop(self, prefix + '_upper', text='上限')
+                row.prop(self, prefix + '_spring', text='弹簧')
+
+    def execute(self, context):
+        from ..core.bone_geometry_edit import preflight
+        from ..core.single_bake_restore import invalidate
+
+        try:
+            arm, bone, rows, record = self._target(context)
+            if getattr(self, '_owner', None) != (arm.as_pointer(), bone.ppf_bone_physics.body_uuid, record):
+                raise ValueError('当前 PMX 关节已变更，请重新打开编辑')
+            changed = False
+            for field, spring_field, index, axis, old_mode, old_lower, old_upper, old_spring in _pmx_parameters(record):
+                prefix = f'{field}_{axis}'
+                mode = getattr(self, prefix + '_mode')
+                lower, upper, spring = (
+                    getattr(self, prefix + '_' + attr)
+                    if getattr(self, prefix + '_' + attr) != self._initial[prefix + '_' + attr] else original
+                    for attr, original in (('lower', old_lower), ('upper', old_upper), ('spring', old_spring))
+                )
+                if not all(math.isfinite(value) for value in (lower, upper, spring)) or spring < 0:
+                    raise ValueError('PMX 限制须为有限数值，弹簧须为非负数值')
+                if mode == 'limited' and lower >= upper:
+                    raise ValueError('PMX 限位下限须小于上限')
+                if mode != old_mode or (mode != 'free' and lower != old_lower) or (mode == 'limited' and upper != old_upper):
+                    rule = {'mode': mode}
+                    if mode == 'locked':
+                        rule['value'] = lower
+                    elif mode == 'limited':
+                        rule.update(lower=lower, upper=upper)
+                    record[field][axis] = rule
+                    changed = True
+                if spring != old_spring:
+                    record[spring_field][index] = spring
+                    changed = True
+            if changed:
+                communicator = preflight(context)
+                old_json = arm['ppf_mmd_joints_v1']
+                arm['ppf_mmd_joints_v1'] = json.dumps(rows, ensure_ascii=False)
+                try:
+                    invalidate(context.scene)
+                    communicator.bone_physical_body_changed()
+                except (RuntimeError, ValueError):
+                    arm['ppf_mmd_joints_v1'] = old_json
+                    raise
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as error:
+            self.report({'ERROR'}, iface(str(error)))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+for _field, _, _, _, _ in _PMX_FIELDS:
+    for _axis in 'xyz':
+        _prefix = f'{_field}_{_axis}'
+        PPF_OT_PmxJointParameters.__annotations__[_prefix + '_mode'] = EnumProperty(items=_PMX_AXIS_MODES, options={'SKIP_SAVE'})
+        for _attr in ('lower', 'upper', 'spring'):
+            PPF_OT_PmxJointParameters.__annotations__[f'{_prefix}_{_attr}'] = FloatProperty(precision=5, options={'SKIP_SAVE'})
 
 
 def _draw_collision_filter(layout, settings, context):
@@ -48,15 +288,20 @@ def _selected_physical_model_counts(context, rows):
     from ..models.bone_bindings import proxy_parent_armature, armature_data_owner_counts
     from ..models.groups import iterate_object_groups
     scene = context.scene
-    body_counts = Counter(obj.get('_solver_uuid') for obj in scene.objects)
+    scene_objects = tuple(scene.objects)
+    scene_objects_by_name = {}
+    for obj in scene_objects:
+        # Linked objects can share names. Keep Scene.objects.get's first hit.
+        scene_objects_by_name.setdefault(obj.name, obj)
+    body_counts = Counter(obj.get('_solver_uuid') for obj in scene_objects)
     scene_users = Counter(obj.as_pointer() for candidate in bpy.data.scenes for obj in candidate.objects)
     data_owners = armature_data_owner_counts()
     arm_counts = Counter(getattr(obj, 'ppf_armature_uuid', '')
-                         for obj in scene.objects if obj.type == 'ARMATURE')
+                         for obj in scene_objects if obj.type == 'ARMATURE')
     global_arm_counts = Counter(getattr(obj, 'ppf_armature_uuid', '')
                                 for obj in bpy.data.objects if obj.type == 'ARMATURE')
     proxy_counts = Counter(b.ppf_bone_physics.proxy.as_pointer()
-                           for obj in scene.objects if obj.type == 'ARMATURE'
+                           for obj in scene_objects if obj.type == 'ARMATURE'
                            for b in obj.data.bones if b.ppf_bone_physics.proxy is not None)
     groups = {}
     for group in iterate_object_groups(scene):
@@ -70,8 +315,8 @@ def _selected_physical_model_counts(context, rows):
             group = groups.get(s.group_uuid) if s.group_uuid else None
             parent_armature = proxy_parent_armature(proxy) if proxy is not None else None
             valid = (proxy is not None and proxy.type == 'MESH'
-                     and scene.objects.get(proxy.name) == proxy
-                     and scene.objects.get(arm.name) == arm
+                     and scene_objects_by_name.get(proxy.name) == proxy
+                     and scene_objects_by_name.get(arm.name) == arm
                      and scene_users[proxy.as_pointer()] == 1 and scene_users[arm.as_pointer()] == 1
                      and not arm.library and not arm.data.library and data_owners[arm.data.as_pointer()] == 1
                      and bool(s.body_uuid) and bool(s.bone_uuid) and bool(arm.ppf_armature_uuid)
@@ -136,14 +381,19 @@ def _draw_soft_material_choice(layout,context,settings,group):
 
 def _selected_anchor_curve_active(context, fallback_bone):
     from ..core.bone_selection_parameters import resolve_selected_authors
-    from ..ops.bone_physical_controls import _channel_state
-    from ..ops.restoring_curve_operators import read_state
-    state = read_state(context.scene)
-    if state['mode'] == 'LEGACY': return False
+    from ..models.restoring_curves import canonical_uuid
+    from ..ops.restoring_curve_operators import anchor_curve_index
+    curves = anchor_curve_index(context.scene)
+    if curves is None:
+        return False
+    enabled, ambiguous = curves
     bones = [bone for _arm, bone in resolve_selected_authors(context)] or [fallback_bone]
     for bone in bones:
-        saved = _channel_state(state, bone.ppf_bone_physics.joint_uuid, 'anchor')
-        if saved and saved['binding']['enabled']: return True
+        joint_uuid = canonical_uuid(bone.ppf_bone_physics.joint_uuid, 'target.joint_uuid')
+        if joint_uuid in ambiguous:
+            raise ValueError('当前恢复通道重复，不能载入物理刚度')
+        if joint_uuid in enabled:
+            return True
     return False
 
 
@@ -185,11 +435,6 @@ def _draw_generation(layout,context,settings):
         op.scope=editor_scope(context);op.reset_default_size=True;op.copy_settings=False
 
 
-def _has_joint_parent(bone):
-    from ..models.bone_bindings import has_physical_joint_parent
-    return has_physical_joint_parent(bone)
-
-
 def _draw_empty_bone_sections(layout):
     """Keep fold identities available without binding an absent author."""
     empty = layout.column(); empty.enabled = False
@@ -198,9 +443,9 @@ def _draw_empty_bone_sections(layout):
     empty.label(text='自定颜色  —')
     for key, title, closed in (
         ('ppf_bone_essentials', '常用物理参数', False),
-        ('ppf_bone_all_presets', '骨骼预设', True),
         ('ppf_bone_collision', '碰撞组', True),
         ('ppf_bone_simple_limits', '软角度范围', True),
+        ('ppf_bone_all_presets', '骨骼预设', True),
     ):
         header, body = layout.panel(key, default_closed=closed)
         header.label(text=title)
@@ -295,8 +540,10 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
 
     def _draw_read_contents(self, context, frozen=False):
         from ..core.bone_selection_parameters import SelectionLayout,active_author,resolve_selected_authors
+        from .dynamics.bone_capture import draw_preview_controls
         base = _FrozenPropertyLayout(self.layout, context) if frozen else self.layout
         layout = SelectionLayout(base, context)
+        draw_preview_controls(layout, context)
         bone = active_bone(context)
         if active_armature(context) is None and not (context.object and context.object.get('ppf_bone_proxy_owned')):
             header, editor = layout.panel('ppf_bone_editor_workspace', default_closed=False)
@@ -325,6 +572,7 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
         if context.mode not in {'POSE','OBJECT'} or not selected:bone=None
         if active_armature(context) is None:
             layout.label(text=context.object.name, icon='MESH_DATA', translate=False)
+            layout.prop(context.scene.ppf_bone_display, 'show_joint_axes')
             source=active_author(context)
             actual,owned_group=_draw_actual_physics(layout,context,*source) if source is not None else (None,None)
             if context.mode=='OBJECT':
@@ -368,7 +616,10 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
         error=context.window_manager.ppf_selection_parameters.error
         if error:layout.label(text=error,icon='ERROR')
         layout.label(text=bone.name, icon='BONE_DATA', translate=False)
-        _draw_actual_physics(layout,context,active_armature(context),bone)
+        actual_model, owned_group = _draw_actual_physics(layout, context, active_armature(context), bone)
+        mode = layout.row(align=True)
+        mode.prop_enum(s, 'joint_control_mode', 'NATIVE', text='原生')
+        mode.prop_enum(s, 'joint_control_mode', 'MMD', text='MMD')
         layout.prop(s, "enabled", text='参与骨骼物理')
         color = layout.row(align=True)
         color.prop(s, 'preview_color_custom', text='自定颜色')
@@ -376,7 +627,7 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
             color.prop(s, 'preview_color', text='')
         else:
             color.label(text='自动')
-        self._draw_simple(layout,context,s,bone)
+        self._draw_simple(layout, context, s, bone, actual_model, owned_group)
 
     def _draw_editor(self,layout,context,bone,frozen=False):
         from ..ops.bone_proxy_editor import editor_active,editor_scope
@@ -400,7 +651,9 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
         authoring = editor.column(align=True)
         authoring.enabled = context.mode in {'POSE', 'OBJECT'} and bool(selected)
         authoring.operator_context = 'INVOKE_DEFAULT'
-        authoring.operator('ppf.import_mmd_physics', text='导入选中骨骼的 MMD 物理', icon='IMPORT')
+        row = authoring.row(align=True)
+        row.operator('ppf.import_mmd_physics', text='导入代理').import_mode = 'NATIVE'
+        row.operator('ppf.import_mmd_physics', text='导入代理 + Joint').import_mode = 'MMD'
         authoring.operator('ppf.fit_bone_proxies_to_weights', text='按蒙皮权重拟合代理', icon='MOD_ARMATURE')
         if not editor_active(context):
             op=editor.operator('ppf.bone_editor_action',text='添加 / 更新代理' if count else '添加 / 更新整个骨架',icon='FILE_REFRESH')
@@ -426,19 +679,27 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
         op=editor.operator('ppf.bone_settings_copy',text=f'复制到范围（{count} 根）',icon='CHECKMARK')
         op.scope=scope;op.category=wm.ppf_bone_editor_category
 
-    def _draw_simple(self,layout,context,s,bone):
+    def _draw_simple(self, layout, context, s, bone, actual_model, owned_group):
         """Only the common bone authoring controls; saved detailed data is untouched."""
         from ..models.new_binding_defaults import uses_new_binding_preset,new_binding_plan
         first=uses_new_binding_preset(s);plan=new_binding_plan(s)
         model=plan.get('physical_model',s.physical_model)
-        has_joint_parent=_has_joint_parent(bone)
+        arm=active_armature(context)
+        mmd = s.joint_control_mode == 'MMD'
+        pmx_parent = effective_parent_joint_pair(bone, parent_joint_pairs(arm)) if mmd else None
+        has_joint_parent=has_physical_joint_parent(bone, arm=arm)
         header,body=layout.panel('ppf_bone_essentials',default_closed=False)
         header.label(text='常用物理参数')
         if body:
+            body.prop(context.scene.ppf_bone_display, 'show_joint_axes')
+        if body and mmd:
+            _draw_pmx_connection(body.column(align=True), context, arm, bone)
+        elif body:
             restoring=bone.ppf_bone_restoring_controls
+            body.prop(s, 'angular_restoring_multiplier', text='恢复刚度倍率')
             direct=body.column(align=True)
             from ..ops.bone_chain_presets import _joint_parent_status
-            valid_parent,_parent_reason=_joint_parent_status(bone)
+            valid_parent,_parent_reason=_joint_parent_status(bone, arm)
             direct.enabled=bool(context.mode in {'OBJECT','POSE'} and s.enabled and s.proxy and valid_parent and s.joint_mode == 'SOFT')
             target_loaded=bool(getattr(restoring,'draft_loaded',False) and getattr(restoring,'loaded_bone_uuid','')==getattr(s,'bone_uuid','') and getattr(restoring,'loaded_joint_uuid','')==getattr(s,'joint_uuid',''))
             direct.label(text='回正力矩（每度）',icon='CONSTRAINT_BONE')
@@ -448,13 +709,14 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
                 direct.label(text=restoring.physical_status,icon='INFO')
             from ..ops.bone_physical_controls import draw_inline
             draw_inline(direct,context,bone,restoring,physical_loaded)
+        if body:
             from ..ops.bone_proxy_editor import editor_active,editor_scope
             unified=editor_active(context)
 
             self._draw_physical_model_choice(body, s, first, context)
             self._draw_body_switch(body,context,s)
-            actual,owned_group,_label=actual_physical_model(context,active_armature(context),bone)
-            if actual=='SOFT':_draw_soft_material_choice(body,context,s,owned_group)
+            if actual_model == 'SOFT':
+                _draw_soft_material_choice(body, context, s, owned_group)
             if not unified:
                 header,generation=body.panel('ppf_bone_simple_generation',default_closed=False)
                 header.label(text='代理形状与面数')
@@ -464,8 +726,7 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
             body.prop(s,'mass_mode',text='质量')
             body.prop(s,'target_mass_kg' if s.mass_mode=='MASS' else 'density',text='质量 kg' if s.mass_mode=='MASS' else '密度 kg/m³')
             group=get_group_by_uuid(context.scene,s.group_uuid) if s.group_uuid else None
-            if model=='SOFT' and has_joint_parent and s.joint_mode == 'SOFT':
-                body.label(text='柔性关节')
+            if not mmd and bone.parent and s.joint_mode == 'SOFT':
                 try:
                     controlled = _selected_anchor_curve_active(context, bone)
                 except (ValueError, KeyError, TypeError):
@@ -476,9 +737,57 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
                 anchor.prop(s, 'anchor_stiffness', text='连接刚度（N/m）')
                 if controlled: body.label(text='连接由恢复曲线控制，请使用曲线编辑入口', icon='INFO')
             if group and group.active:body.prop(group,'friction',text='摩擦系数')
-            self._draw_basic_control(body,s,bone,model)
-            if has_joint_parent:
+            self._draw_basic_control(body,s,bone,model,pmx_parent is not None,mmd=mmd)
+            if not mmd and has_joint_parent:
                 self._draw_joint_choice(body,s,model)
+        follows_parent=bool(bone.parent and not bone.parent.ppf_bone_physics.enabled and getattr(s,'auto_follow_parent',False))
+        has_joint_parent=bool(not mmd and ((bone.parent and bone.parent.ppf_bone_physics.enabled) or follows_parent))
+        header,collision=layout.panel('ppf_bone_collision',default_closed=True)
+        header.label(text='碰撞组')
+        if collision:
+            _draw_collision_filter(collision,s,context)
+            if has_joint_parent and s.joint_mode == 'SOFT':
+                if follows_parent:collision.label(text='内部锚点不参与碰撞',icon='INFO')
+                else:collision.prop(s,'collide_connected',text='允许相邻骨骼碰撞')
+        if has_joint_parent and s.joint_mode == 'SOFT':
+            header,limits=layout.panel('ppf_bone_simple_limits',default_closed=True)
+            header.label(text='软角度范围')
+            if limits:
+                limits.prop(s,'soft_limit_mode',text='摆动范围')
+                limits.prop(s,'soft_limit_policy',text='力度')
+                if s.soft_limit_mode=='CONE':
+                    limits.prop(s,'swing_cone_half_angle',text='圆锥半角')
+                    if s.soft_limit_policy=='ABSOLUTE_SI':limits.prop(s,'swing_cone_stiffness_degree',text='圆锥 N·mm/°')
+                if s.soft_limit_policy=='AUTO_INERTIA':
+                    limits.prop(s,'soft_limit_strength',text='强度倍率')
+                    from ..core.soft_limit_display import display_values
+                    axes = [('twist_x', 'X'), ('swing_y', 'Y'), ('swing_z', 'Z')]
+                    if s.soft_limit_mode == 'CONE':
+                        active_axes = [axes[0]] if s.soft_limits_enabled[0] else []
+                        active_axes.append(('swing_cone', '圆锥'))
+                    else:
+                        active_axes = [axis for axis, enabled in zip(axes, s.soft_limits_enabled) if enabled]
+                    if active_axes:
+                        values = display_values(context, s.joint_uuid, s.soft_limit_frequency_hz,
+                                                [channel for channel, _ in active_axes])
+                        if values is None:
+                            limits.label(text='完成构建后显示 1.0 对应的刚度')
+                        else:
+                            summary = ' · '.join(f'{label} {values[channel]:.4g}' for channel, label in active_axes)
+                            limits.label(text=f'1.0 = {summary} N·mm/°', translate=False)
+                for index,label in enumerate(('X 扭转','Y 弯曲','Z 弯曲')):
+                    if s.soft_limit_mode=='CONE' and index>0:continue
+                    row=limits.row(align=True);row.prop(s,'soft_limits_enabled',index=index,text=label)
+                    row=limits.row(align=True);row.enabled=s.soft_limits_enabled[index]
+                    row.prop(s,'soft_lower',index=index,text='下限');row.prop(s,'soft_upper',index=index,text='上限')
+                    if s.soft_limit_policy=='ABSOLUTE_SI':limits.prop(s,'soft_stiffness_degree',index=index,text=label+' N·mm/°')
+        elif not mmd:
+            header,limits=layout.panel('ppf_bone_simple_limits',default_closed=True)
+            header.label(text='软角度范围')
+            if limits:
+                empty=limits.column();empty.enabled=False
+                empty.label(text='当前骨骼无适用软关节  —')
+
         header,presets=layout.panel('ppf_bone_all_presets',default_closed=True)
         header.label(text='骨骼预设',icon='PRESET')
         if presets:
@@ -493,8 +802,7 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
                 from ..models.bone_material_presets import PRESETS as material_presets
                 material=material_presets[chain_presets[restoring_owner.bone_chain_preset].material_id]
                 presets.label(text=iface('预设密度：{density} kg/m³').format(density=f'{material.density_kg_m3:g}'),translate=False)
-                actual,_,_=actual_physical_model(context,active_armature(context),bone)
-                if actual=='SOFT':presets.label(text=iface('预设软体硬度：{young} MPa').format(young=f'{material.young_pa/1e6:g}'),translate=False)
+                if actual_model=='SOFT':presets.label(text=iface('预设软体硬度：{young} MPa').format(young=f'{material.young_pa/1e6:g}'),translate=False)
             else:
                 from ..ops.bone_presets import draw_user_presets
                 draw_user_presets(presets,context,embedded=True,controls=False)
@@ -521,37 +829,6 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
             else:
                 op=apply_row.operator('ppf.bone_user_preset_apply',text='应用预设',icon='CHECKMARK')
                 op.scope_override=editor_scope(context) if unified else 'STATE'
-        follows_parent=bool(bone.parent and not bone.parent.ppf_bone_physics.enabled and getattr(s,'auto_follow_parent',False))
-        has_joint_parent=bool((bone.parent and bone.parent.ppf_bone_physics.enabled) or follows_parent)
-        header,collision=layout.panel('ppf_bone_collision',default_closed=True)
-        header.label(text='碰撞组')
-        if collision:
-            _draw_collision_filter(collision,s,context)
-            if has_joint_parent and s.joint_mode == 'SOFT':
-                if follows_parent:collision.label(text='内部锚点不参与碰撞',icon='INFO')
-                else:collision.prop(s,'collide_connected',text='允许相邻骨骼碰撞')
-        if has_joint_parent and s.joint_mode == 'SOFT':
-            header,limits=layout.panel('ppf_bone_simple_limits',default_closed=True)
-            header.label(text='软角度范围')
-            if limits:
-                limits.prop(s,'soft_limit_mode',text='摆动范围')
-                limits.prop(s,'soft_limit_policy',text='力度')
-                if s.soft_limit_mode=='CONE':
-                    limits.prop(s,'swing_cone_half_angle',text='圆锥半角')
-                    if s.soft_limit_policy=='ABSOLUTE_SI':limits.prop(s,'swing_cone_stiffness_degree',text='圆锥 N·mm/°')
-                if s.soft_limit_policy=='AUTO_INERTIA':limits.prop(s,'soft_limit_strength',text='强度倍率')
-                for index,label in enumerate(('X 扭转','Y 弯曲','Z 弯曲')):
-                    if s.soft_limit_mode=='CONE' and index>0:continue
-                    row=limits.row(align=True);row.prop(s,'soft_limits_enabled',index=index,text=label)
-                    row=limits.row(align=True);row.enabled=s.soft_limits_enabled[index]
-                    row.prop(s,'soft_lower',index=index,text='下限');row.prop(s,'soft_upper',index=index,text='上限')
-                    if s.soft_limit_policy=='ABSOLUTE_SI':limits.prop(s,'soft_stiffness_degree',index=index,text=label+' N·mm/°')
-        else:
-            header,limits=layout.panel('ppf_bone_simple_limits',default_closed=True)
-            header.label(text='软角度范围')
-            if limits:
-                empty=limits.column();empty.enabled=False
-                empty.label(text='当前骨骼无适用软关节  —')
 
     def _draw_body_switch(self, layout, context, s):
         """Explicit RIGID <-> SOFT switch for the bone's EXISTING proxy.
@@ -701,14 +978,15 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
         from ..models.new_binding_defaults import new_binding_plan
         return new_binding_plan(s).get('physical_model', s.physical_model)
 
-    def _draw_basic_control(self,control,s,bone,model):
+    def _draw_basic_control(self,control,s,bone,model,pmx_parent=False,*,mmd=False):
         """Basic movement controls plus explicit removal of saved invalid events."""
-        physical_parent=bool(s.use_hierarchy_joint and bone.parent and bone.parent.ppf_bone_physics.enabled)
-        follows_parent=bool(s.use_hierarchy_joint and bone.parent and not physical_parent and s.auto_follow_parent)
+        generic_parent=bool(not pmx_parent and s.use_hierarchy_joint and bone.parent)
+        physical_parent=bool(generic_parent and bone.parent.ppf_bone_physics.enabled)
+        follows_parent=bool(generic_parent and not physical_parent and s.auto_follow_parent)
         from ..core.bone_selection_parameters import resolve_selected_authors
-        if bone.parent or any(selected.parent for _arm,selected in resolve_selected_authors(bpy.context)):
+        if pmx_parent or (not mmd and (bone.parent or any(selected.parent for _arm,selected in resolve_selected_authors(bpy.context)))):
             control.prop(s, 'use_hierarchy_joint', text='连接父骨物理')
-        if s.use_hierarchy_joint and bone.parent and not physical_parent:
+        if not mmd and generic_parent and not physical_parent:
             control.prop(s,'auto_follow_parent',text='跟随父骨骼')
         restricted=follows_parent or (model=='SOFT' and physical_parent)
         if restricted:
@@ -765,11 +1043,10 @@ class PPF_PT_BonePhysics(bpy.types.Panel):
         if restricted and s.root_control_events:
             control.label(text='已保存事件不受支持；请逐条移除以修正', icon='ERROR')
     def _draw_joint_choice(self, joint, s, model):
-        # Legacy enum identifiers remain readable so old files are never
-        # silently converted; only the compliant option can be selected.
-        if s.joint_mode != 'SOFT':
-            joint.label(text='已保存的硬关节不再支持；请显式选择柔性关节', icon='ERROR')
-        joint.prop_enum(s, 'joint_mode', 'SOFT', text='柔性关节（显式修正）' if s.joint_mode != 'SOFT' else '关节类型：柔性关节')
+        if s.joint_mode == 'SOFT':
+            return
+        joint.label(text='已保存的硬关节不再支持；请显式选择柔性关节', icon='ERROR')
+        joint.prop_enum(s, 'joint_mode', 'SOFT', text='柔性关节（显式修正）')
 
     def _draw_joint(self, joint, s, model=None):
         model = s.physical_model if model is None else model
@@ -840,7 +1117,8 @@ class PPF_PT_ObjectCollisionGroups(bpy.types.Panel):
         layout.label(text='此处用于网格；解析墙和球使用原生设置', icon='INFO')
 
 
-classes = (PPF_PT_BonePhysics, PPF_PT_ObjectCollisionGroups)
+classes = (PPF_OT_PmxConnectionSelect, PPF_MT_PmxConnection, PPF_OT_PmxJointParameters,
+           PPF_PT_BonePhysics, PPF_PT_ObjectCollisionGroups)
 
 
 def register():
@@ -849,9 +1127,11 @@ def register():
     bone_display_context.register()
     bone_overlay.register()
     for cls in classes:_ppf_i18n.register_class(cls)
+    bpy.types.WindowManager.ppf_display_pmx_joint = StringProperty(options={'SKIP_SAVE'})
 
 
 def unregister():
+    del bpy.types.WindowManager.ppf_display_pmx_joint
     for cls in reversed(classes):bpy.utils.unregister_class(cls)
     from . import bone_overlay
     bone_overlay.unregister()

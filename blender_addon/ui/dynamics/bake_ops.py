@@ -64,6 +64,7 @@ _bake_job: dict = {
     "total_frames_processed": 0,
     "total_frames": 0,
     "status": "",
+    "phase": "",
     "finalize_error": None,
     "finalize_result": None,
     "scene": None,
@@ -80,11 +81,13 @@ def _reset_job() -> None:
         "total_frames_processed": 0,
         "total_frames": 0,
         "status": "",
+        "phase": "",
         "finalize_error": None,
         "finalize_result": None,
         "scene": None,
         "material_archive": None,
         "source_archive": None,
+        "recovery": None,
     })
 
 
@@ -96,7 +99,11 @@ def cancel_bake_before_file_change(*_args):
         return
     owner = _bake_modal_owner
     try:
-        _abort_job()
+        try:
+            if owner is not None:
+                owner._close_steps()
+        finally:
+            _abort_job()
     finally:
         try:
             if owner is not None:
@@ -110,6 +117,10 @@ def cancel_bake_before_file_change(*_args):
 def is_bake_running() -> bool:
     """True while a modal Bake Animation job is still processing frames."""
     return bool(_bake_job.get("active"))
+
+
+def bake_scene_locked() -> bool:
+    return _bake_job.get("phase") in {"preparing", "finalizing"}
 
 
 def bake_progress_snapshot() -> tuple[int, int, str, int]:
@@ -356,16 +367,84 @@ def _validate_curve_bake_cache(obj, cache):
         raise ValueError(f"Curve '{obj.name}' cache has non-finite coordinates")
 
 
-def _build_queue(context, *, group_index: int | None = None) -> list:
+def _soft_static_exclusions(context, group_index=None):
+    """Find soft STATIC meshes without resolving or changing group references."""
+    from ...core.uuid_registry import get_object_by_uuid
+    from ...models.groups import get_addon_data
+    from ..state import N_MAX_GROUPS
+    data = get_addon_data(context.scene)
+    indices = range(N_MAX_GROUPS) if group_index is None else (group_index,)
+    result = {}
+    for gi in indices:
+        group = getattr(data, f"object_group_{gi}", None)
+        if (group is None or not group.active or group.object_type != "STATIC"
+                or not group.enable_soft_constraint):
+            continue
+        for assigned in group.assigned_objects:
+            obj = get_object_by_uuid(assigned.uuid)
+            if obj is not None and obj.type == "MESH":
+                result[assigned.uuid] = obj.name
+    return result
+
+
+def _soft_static_candidates(excluded):
+    """Return readable soft-static outputs and their confirmation signatures."""
+    from ...core.uuid_registry import get_object_by_uuid
+    from ...core.pc2 import object_pc2_key_readonly
+    result = {}
+    for uid in excluded:
+        obj = get_object_by_uuid(uid)
+        if obj is None:
+            continue
+        key = object_pc2_key_readonly(obj)
+        path = get_pc2_path(key) if key else ""
+        if not path or not os.path.exists(path):
+            path = get_pc2_path(obj.name)
+        try:
+            frames = read_pc2_frame_count(path)
+            verts = read_pc2_n_verts(path)
+            stat = os.stat(path)
+        except (OSError, ValueError, struct.error):
+            continue
+        if frames > 0 and verts == len(obj.data.vertices) and stat.st_size >= 32 + frames * verts * 12:
+            result[uid] = (path, frames, verts, stat.st_size, stat.st_mtime_ns,
+                           tuple(modifiers_above_cache(obj)))
+    return result
+
+
+def _bake_group_signature(context, group_index=None):
+    from ...models.groups import get_addon_data
+    from ..state import N_MAX_GROUPS
+    data = get_addon_data(context.scene)
+    indices = range(N_MAX_GROUPS) if group_index is None else (group_index,)
+    groups = []
+    for gi in indices:
+        group = getattr(data, f"object_group_{gi}", None)
+        if group is not None and group.active:
+            groups.append((gi, group.object_type, group.enable_soft_constraint,
+                           group.assigned_objects_index if group_index is not None else None,
+                           tuple(a.uuid for a in group.assigned_objects)))
+    return tuple(groups)
+
+
+def _build_queue(context, *, group_index: int | None = None, skipped=None, include_soft=False) -> list:
     """Return job entries for every assigned MESH/CURVE in scope. The
     "all groups" case (``group_index is None``) queues every assigned
-    object in every active group — STATIC colliders and fcurve-driven
-    statics included — so finalize can purge them all from their groups
+    object in every active group except soft STATIC meshes, so finalize can purge them from their groups
     as a terminal Bake step. Entries without a readable cache get
     ``n_frames == 0`` and skip keyframing but still reach finalize for
     modifier + group cleanup."""
     from ...core.uuid_registry import resolve_assigned
     queue: list = []
+    excluded = _soft_static_exclusions(context, group_index)
+    admitted = _soft_static_candidates(excluded) if include_soft else {}
+
+    def append_entry(obj, gi, assigned):
+        entry = _make_entry(obj, gi, assigned.uuid, assigned.name)
+        keys = obj.data.shape_keys if obj.type == "MESH" else None
+        if assigned.uuid in admitted and keys is not None:
+            entry["use_working_mesh"] = True
+        queue.append(entry)
 
     if group_index is not None:
         group = get_group_from_index(context.scene, group_index)
@@ -374,9 +453,11 @@ def _build_queue(context, *, group_index: int | None = None) -> list:
         idx = group.assigned_objects_index
         if 0 <= idx < len(group.assigned_objects):
             assigned = group.assigned_objects[idx]
+            if (assigned.uuid in excluded and assigned.uuid not in admitted) or (skipped and assigned.uuid in skipped):
+                return queue
             obj = resolve_assigned(assigned)
             if obj is not None and obj.type in ("MESH", "CURVE"):
-                queue.append(_make_entry(obj, group_index, assigned.uuid, assigned.name))
+                append_entry(obj, group_index, assigned)
         return queue
 
     from ...models.groups import get_addon_data
@@ -388,10 +469,12 @@ def _build_queue(context, *, group_index: int | None = None) -> list:
         if group is None or not group.active:
             continue
         for assigned in group.assigned_objects:
+            if (assigned.uuid in excluded and assigned.uuid not in admitted) or (skipped and assigned.uuid in skipped):
+                continue
             obj = resolve_assigned(assigned)
             if obj is None or obj.type not in ("MESH", "CURVE"):
                 continue
-            queue.append(_make_entry(obj, gi, assigned.uuid, assigned.name))
+            append_entry(obj, gi, assigned)
     from ...core import bone_bake
     bones=bone_bake.make_entry(context.scene)
     if bones is not None:queue.insert(0,bones)
@@ -402,15 +485,74 @@ def _build_queue(context, *, group_index: int | None = None) -> list:
 # Pre-bake validation
 # ---------------------------------------------------------------------------
 
+def _preview_all(context):
+    """Read mesh cache headers without changing objects or migrating caches."""
+    from ...core.uuid_registry import get_object_by_uuid
+    from ...core.pc2 import object_pc2_key_readonly
+    from ...models.groups import get_addon_data
+    from ..state import N_MAX_GROUPS
+    skipped, eligible, seen = {}, [], set()
+    excluded = _soft_static_exclusions(context)
+    for gi in range(N_MAX_GROUPS):
+        group = getattr(get_addon_data(context.scene), f"object_group_{gi}", None)
+        if group is None or not group.active:
+            continue
+        for assigned in group.assigned_objects:
+            if assigned.uuid in excluded:
+                continue
+            obj = get_object_by_uuid(assigned.uuid)
+            if obj is None or obj.type not in ("MESH", "CURVE"):
+                continue
+            pointer = obj.as_pointer()
+            if pointer in seen:
+                continue
+            seen.add(pointer)
+            keys = obj.data.shape_keys if obj.type == "MESH" else None
+            conflict = False
+            if keys and len(keys.key_blocks) > 1:
+                uid = object_pc2_key_readonly(obj)
+                path = get_pc2_path(uid) if uid else ""
+                if not path or not os.path.exists(path):
+                    path = get_pc2_path(obj.name)
+                if os.path.exists(path):
+                    conflict = (read_pc2_frame_count(path) > 0 and
+                                read_pc2_n_verts(path) == len(obj.data.vertices))
+            if conflict:
+                names = [kb.name for kb in list(keys.key_blocks)[1:]]
+                preview = ", ".join(names[:3])
+                if len(names) > 3:
+                    preview += iface_(" (+{count} more)").format(count=len(names) - 3)
+                skipped[assigned.uuid] = f"{obj.name} [{preview}]"
+            else:
+                eligible.append(obj)
+    return skipped, eligible, excluded
+
+
+def _preview_signature(skipped, eligible, excluded):
+    return (tuple(sorted(skipped.items())),
+            tuple((obj.as_pointer(), tuple(modifiers_above_cache(obj)))
+                  for obj in eligible), tuple(sorted(excluded.items())))
+
+
+def _single_soft_preview(context, group_index):
+    group = get_group_from_index(context.scene, group_index)
+    if group is None or not (0 <= group.assigned_objects_index < len(group.assigned_objects)):
+        return {}, {}
+    uid = group.assigned_objects[group.assigned_objects_index].uuid
+    excluded = _soft_static_exclusions(context, group_index)
+    excluded = {uid: excluded[uid]} if uid in excluded else {}
+    return excluded, _soft_static_candidates(excluded)
+
 
 def _check_mesh_shape_keys(queue: list) -> list[str]:
     """Return blocker lines for MESH entries that already carry non-Basis
     shape keys. Baking absolute poses into additional shape keys would
-    double-blend with the user's existing keys, so refuse and ask them
-    to remove extras manually."""
+    double-blend with the user's existing keys, so refuse the bake."""
     from ...core.uuid_registry import get_object_by_uuid
     blockers: list[str] = []
     for entry in queue:
+        if entry.get("use_working_mesh"):
+            continue
         if entry["obj_type"] != "MESH":
             continue
         # Entries with n_frames == 0 only need a modifier sweep — we
@@ -696,7 +838,16 @@ def _validate_live_bake_ownership(entry, obj):
 
 
 def _start_job(queue: list, kind: str) -> tuple[bool, str]:
-    if _bake_job["active"]:
+    steps = _start_job_steps(queue, kind)
+    try:
+        while True:
+            next(steps)
+    except StopIteration as completed:
+        return completed.value
+
+
+def _start_job_steps(queue, kind, *, reserved=False):
+    if _bake_job["active"] and not reserved:
         return False, iface_("Another bake job is in progress")
     if not queue:
         return False, iface_("No bakeable objects")
@@ -726,12 +877,16 @@ def _start_job(queue: list, kind: str) -> tuple[bool, str]:
     for entry in queue:
         entry['_owner_scene'] = origin_scene
     from ...core import full_bake_restore
-    recovery = full_bake_restore.begin(origin_scene, queue)
+    try:
+        recovery = yield from full_bake_restore.begin_steps(origin_scene, queue)
+    except (ValueError, RuntimeError, OSError) as exc:
+        return False, str(exc)
     from ...core import source_materials
     source_context = dict(scene=origin_scene, objects=queue, recovery=recovery, source_archive=None)
     try:
         source_materials.retain(source_context)
     except Exception as exc:
+        full_bake_restore.discard_pending(recovery)
         return False, str(exc)
     prepared = []
     try:
@@ -750,6 +905,8 @@ def _start_job(queue: list, kind: str) -> tuple[bool, str]:
                     raise ValueError("Mesh bake target disappeared")
                 if _bake_geometry_users(obj) > 1 or len(obj.users_scene) > 1:
                     raise ValueError("Mesh has shared data or Scene ownership")
+                if entry.get("use_working_mesh"):
+                    full_bake_restore.prepare_working_mesh(obj, entry)
                 if obj.data.shape_keys is not None:
                     prepared.append((obj, entry))
                     _begin_mesh_action(obj, entry)
@@ -765,6 +922,9 @@ def _start_job(queue: list, kind: str) -> tuple[bool, str]:
         from ...core import prepared_materials
         failed_context = dict(source_context, prepared=prepared,
                               finalize_error=str(exc), source_holder_error=source_holder_error)
+        for entry in queue:
+            if entry.get("original_mesh_row") is not None:
+                _rollback_staged_mesh(entry)
         try:
             archive = prepared_materials.retain(failed_context)
         except Exception as retain_exc:
@@ -781,7 +941,8 @@ def _start_job(queue: list, kind: str) -> tuple[bool, str]:
         "object_cursor": 0,
         "total_frames_processed": 0,
         "total_frames": sum(e["n_frames"] for e in queue),
-        "status": "Baking...",
+        "status": iface_("Baking..."),
+        "phase": "frames",
         "finalize_error": None,
         "finalize_result": None,
         "scene": origin_scene,
@@ -812,7 +973,7 @@ def _process_one_frame_mesh(entry, obj) -> None:
     (native C loop — orders of magnitude faster than per-vertex
     keyframe_insert). Value is keyed 0→1→0 with CONSTANT interpolation
     so each shape key is "on" for exactly its frame."""
-    _validate_mesh_action(obj, entry)
+    _validate_mesh_action(obj, entry, frame_write=True)
     f = entry["frames_done"]
     scene_frame = f + entry["start_frame"]
     n_verts = entry["n_verts"]
@@ -834,7 +995,8 @@ def _process_one_frame_mesh(entry, obj) -> None:
     entry["added_sk_names"].append(kb.name)
     key_transaction = entry.get("mesh_created_key_transaction") or entry.get("mesh_action_transaction")
     if key_transaction is not None:
-        key_transaction["keys"].append((kb, kb.name, _mesh_key_digest(flat),
+        digest = _mesh_key_digest(flat)
+        key_transaction["keys"].append((kb, kb.name, digest,
              (kb.slider_min, kb.slider_max, kb.vertex_group, kb.interpolation)))
     if existing_tx is not None and kb.name != sk_name:
         actual_curve = _sk_value_fcurve(existing_tx["key"], kb.name)
@@ -846,32 +1008,16 @@ def _process_one_frame_mesh(entry, obj) -> None:
             entry["added_sk_names"].pop()
             key_transaction["keys"].pop()
             raise ValueError("Author changed a disambiguated Shape Key curve before Bake")
-    kb.data.foreach_set("co", flat)
+    getattr(kb, "points", kb.data).foreach_set("co", flat)
 
     created = entry.get("mesh_created_key_transaction")
     if created is not None and created.get("encoding") == "ABSOLUTE_STEP_V1":
         kb.interpolation = 'KEY_LINEAR'
-        created["keys"][-1] = (kb, kb.name, _mesh_key_digest(flat),
+        created["keys"][-1] = (kb, kb.name, digest,
                               (kb.slider_min, kb.slider_max, kb.vertex_group, kb.interpolation))
         created["sample_frames"].append(float(kb.frame))
-        key = created["key"]
-        if f == 0:
-            key.eval_time = key.reference_key.frame
-            key.keyframe_insert("eval_time", frame=scene_frame - 1)
-        key.eval_time = kb.frame
-        key.keyframe_insert("eval_time", frame=scene_frame)
-        key.eval_time = key.reference_key.frame
-        key.keyframe_insert("eval_time", frame=scene_frame + 1)
-        created["action"] = key.animation_data.action
-        created["slot"] = _curve_action_slot(key)
-        curves = list(get_id_fcurves(key))
-        if len(curves) != 1 or curves[0].data_path != 'eval_time':
-            raise ValueError("Unexpected Shape Key animation during Bake")
-        curves[0].extrapolation = 'CONSTANT'
-        for point in curves[0].keyframe_points:
-            point.interpolation = 'CONSTANT'
-        created["expected_curves"] = _mesh_action_snapshot(key)
-        key.eval_time = curves[0].evaluate(bpy.context.scene.frame_current_final)
+        if f + 1 == entry["n_frames"]:
+            _write_absolute_mesh_timing(created, entry["start_frame"])
         return
 
     kb.value = 0.0
@@ -894,6 +1040,32 @@ def _process_one_frame_mesh(entry, obj) -> None:
             kp.interpolation = "CONSTANT"
         if tx is not None:
             tx["expected_curves"][(fc.data_path, fc.array_index)] = _mesh_fcurve_snapshot(fc)
+
+
+def _write_absolute_mesh_timing(created, start_frame):
+    """Write the one absolute-key timing curve after all positions are present."""
+    key = created["key"]
+    basis_time = key.reference_key.frame
+    if not key.keyframe_insert("eval_time", frame=start_frame - 1):
+        raise ValueError("Could not create Shape Key animation during Bake")
+    curves = list(get_id_fcurves(key))
+    if len(curves) != 1 or curves[0].data_path != 'eval_time':
+        raise ValueError("Unexpected Shape Key animation during Bake")
+    curve = curves[0]
+    points = curve.keyframe_points
+    values = [basis_time, *created["sample_frames"], basis_time]
+    coordinates = numpy.empty((len(values), 2), dtype=numpy.float32)
+    coordinates[:, 0] = numpy.arange(start_frame - 1, start_frame - 1 + len(values))
+    coordinates[:, 1] = values
+    points.add(len(values) - 1)
+    points.foreach_set("co", coordinates.ravel())
+    for point in points:
+        point.interpolation = 'CONSTANT'
+    curve.extrapolation = 'CONSTANT'
+    curve.update()
+    created["slot"] = _curve_action_slot(key)
+    created["expected_curves"] = _mesh_action_snapshot(key)
+    key.eval_time = curve.evaluate(bpy.context.scene.frame_current_final)
 
 
 def _process_one_frame_curve(entry, obj) -> None:
@@ -1024,6 +1196,15 @@ def _remove_finalized_members(context, uuids_per_group):
 
 
 def _finalize_job(context) -> tuple[int, int]:
+    steps = _finalize_job_steps(context)
+    try:
+        while True:
+            next(steps)
+    except StopIteration as completed:
+        return completed.value
+
+
+def _finalize_job_steps(context):
     """Finalize with truthful partial-commit boundaries, never blind rollback.
 
     All known cleanup refusals are checked before any finalizer writes. A later
@@ -1075,13 +1256,14 @@ def _finalize_job(context) -> tuple[int, int]:
         from ...core import full_bake_restore
         from ...core import source_materials
         source_materials.verify(_bake_job)
-        full_bake_restore.preflight_sources(_bake_job['recovery'], _bake_job['objects'])
+        for _ in full_bake_restore.preflight_source_steps(_bake_job['recovery'], _bake_job['objects']):
+            yield iface_("Finalizing baked animation...")
         from ...core import bone_bake
         for entry in _bake_job["objects"]:
             if entry["obj_type"] == "BONE":
                 current = entry
                 entry['_finalize_state'] = 'attempted'
-                bone_bake.finish(entry)
+                yield from bone_bake.finish_steps(entry)
                 entry['_finalize_state'] = 'committed'
         for entry in _bake_job["objects"]:
             if entry["obj_type"] == "BONE":
@@ -1136,6 +1318,11 @@ def _finalize_job(context) -> tuple[int, int]:
         result = (objects_baked, _bake_job['total_frames_processed'])
         _bake_job['finalize_result'] = result
         return result
+    except GeneratorExit:
+        if current is not None and current.get('_finalize_state') == 'attempted':
+            current['_finalize_state'] = ('rolled_back' if current.get('_finish_rollback_complete')
+                                          else 'output_preserved')
+        raise
     except Exception as exc:
         if current is not None and current.get('_finalize_state') == 'attempted':
             receipt = current.get('_finalize_receipt', {})
@@ -1177,6 +1364,20 @@ def _finalize_job(context) -> tuple[int, int]:
         raise RuntimeError('Bake finalization failed: ' + detail) from exc
 
 
+def _rollback_staged_mesh(entry):
+    from ...core import full_bake_restore
+    if not full_bake_restore.working_mesh_unchanged(entry):
+        return
+    row = entry["original_mesh_row"]
+    obj = row["obj"]
+    if entry.get("mesh_created_key_transaction") is not None:
+        if not _abort_mesh_entry(obj, entry):
+            return
+    elif obj.data.shape_keys is not None:
+        return
+    full_bake_restore.rollback_working_mesh(row)
+
+
 def _abort_job() -> None:
     """Roll back uncommitted entries; retain terminal or uncertain baked output.
 
@@ -1185,6 +1386,8 @@ def _abort_job() -> None:
     fully recoverable. For MESH: remove shape keys we added (plus Basis
     if we created the block) and their value fcurves. For CURVE: remove
     inserted per-CV fcurves and restore bezier handle types."""
+    if _bake_job.get("phase") == "preparing":
+        return
     from ...core import full_bake_restore
     scene=_bake_job.get('scene')
     if scene is not None and full_bake_restore.available(scene):return
@@ -1199,6 +1402,8 @@ def _abort_job() -> None:
     abort_materials.retain(_bake_job)
     from ...core.uuid_registry import get_object_by_uuid
     for entry in _bake_job["objects"]:
+        if entry.get('_finalize_state') == 'rolled_back':
+            continue
         if entry.get('_finalize_state') in {'committed', 'output_preserved'}:
             # Its cache may be gone: abort must not delete the only baked output.
             _retain_bake_source_action(entry)
@@ -1216,7 +1421,10 @@ def _abort_job() -> None:
                 _abort_curve_entry(None, entry)
             continue
         if entry["obj_type"] == "MESH":
-            _abort_mesh_entry(obj, entry)
+            if entry.get("original_mesh_row") is not None:
+                _rollback_staged_mesh(entry)
+            else:
+                _abort_mesh_entry(obj, entry)
         else:
             _abort_curve_entry(obj, entry)
 
@@ -1251,14 +1459,20 @@ def _mesh_key_digest(coordinates):
                            digest_size=16).digest()
 
 
+def _mesh_key_coordinates(block):
+    points = getattr(block, "points", block.data)
+    coordinates = numpy.empty(len(points) * 3, dtype=numpy.float32)
+    points.foreach_get("co", coordinates)
+    return coordinates
+
+
 def _begin_created_mesh_keys(obj, entry):
-    from ...core.full_bake_restore import _author_layers
+    from ...core.full_bake_restore import mesh_author_snapshot
     tx = dict(data=obj.data, key=None, basis=None, action=None, slot=None, keys=[])
-    tx["author_layers"] = _author_layers(obj.data)
+    tx["author_layers"] = mesh_author_snapshot(obj.data)
     entry["mesh_created_key_transaction"] = tx
     basis = obj.shape_key_add(name="Basis", from_mix=False)
-    rest = numpy.empty(len(basis.data) * 3, dtype=numpy.float32)
-    basis.data.foreach_get("co", rest)
+    rest = _mesh_key_coordinates(basis)
     key = obj.data.shape_keys
     # Blender may otherwise reuse the object's Action when inserting the first
     # Shape Key keyframe, adding a KEY slot to the protected source Action.
@@ -1304,15 +1518,14 @@ def _abort_created_mesh_keys(obj, entry, tx):
                 return
             for block in reversed(list(key.key_blocks)):
                 obj.shape_key_remove(block)
-            return
+            return obj.data.shape_keys is None
         # Public KeyBlock RNA can reuse addresses after deletion. If any
         # author-visible state diverged, preserve the whole uncertain Key.
         unchanged = (author_action == owned_action and author_slot == tx["slot"]
                      and len(key.key_blocks) == len(tx["keys"]) + 1
                      and key.reference_key == tx["basis"])
         if unchanged:
-            rest = numpy.empty(len(key.reference_key.data) * 3, dtype=numpy.float32)
-            key.reference_key.data.foreach_get("co", rest)
+            rest = _mesh_key_coordinates(key.reference_key)
             unchanged = (key.reference_key.name == tx["basis_name"]
                          and _mesh_key_digest(rest) == tx["basis_digest"]
                          and (key.use_relative, key.eval_time) == tx["key_settings"]
@@ -1327,8 +1540,7 @@ def _abort_created_mesh_keys(obj, entry, tx):
         if unchanged:
             for index, (block, name, expected, metadata) in enumerate(tx["keys"]):
                 try:
-                    actual = numpy.empty(len(block.data) * 3, dtype=numpy.float32)
-                    block.data.foreach_get("co", actual)
+                    actual = _mesh_key_coordinates(block)
                     unchanged = (block.name == name
                                  and not block.mute and block.relative_key == tx["basis"]
                                  and (block.slider_min, block.slider_max, block.vertex_group,
@@ -1363,8 +1575,7 @@ def _abort_created_mesh_keys(obj, entry, tx):
         for block, _name, expected, _metadata in tx["keys"]:
             try:
                 if any(item == block for item in key.key_blocks):
-                    actual = numpy.empty(len(block.data) * 3, dtype=numpy.float32)
-                    block.data.foreach_get("co", actual)
+                    actual = _mesh_key_coordinates(block)
                     if _mesh_key_digest(actual) == expected:
                         owned_names.append(block.name)
             except (ReferenceError, UnicodeError):
@@ -1445,13 +1656,13 @@ def _mesh_action_snapshot(key):
 
 
 def _begin_mesh_action(obj, entry):
-    from ...core.full_bake_restore import _author_layers
+    from ...core.full_bake_restore import mesh_author_snapshot
     key = obj.data.shape_keys
     ad = key.animation_data
     old = ad.action if ad else None
     slot = _curve_action_slot(key)
     tx = dict(data=obj.data, key=key, action=old, slot=slot,
-              author_layers=_author_layers(obj.data),
+              author_layers=mesh_author_snapshot(obj.data),
               had_animation=ad is not None, working=None,
               expected_curves=_mesh_action_snapshot(key), keys=[],
               initial_keys=tuple(block.name for block in key.key_blocks),
@@ -1476,15 +1687,13 @@ def _absolute_mesh_unchanged(key, tx):
                 or _mesh_action_snapshot(key) != tx["expected_curves"]):
             return False
         basis = key.reference_key
-        coords = numpy.empty(len(basis.data) * 3, dtype=numpy.float32)
-        basis.data.foreach_get("co", coords)
+        coords = _mesh_key_coordinates(basis)
         if (basis.name != tx["basis_name"] or _mesh_key_digest(coords) != tx["basis_digest"]
                 or (basis.value, basis.mute, basis.slider_min, basis.slider_max,
                     basis.vertex_group, basis.interpolation) != tx["basis_settings"]):
             return False
         for index, (block, name, digest, metadata) in enumerate(tx["keys"]):
-            coords = numpy.empty(len(block.data) * 3, dtype=numpy.float32)
-            block.data.foreach_get("co", coords)
+            coords = _mesh_key_coordinates(block)
             if (key.key_blocks[index + 1] != block or block.name != name or block.mute
                     or float(block.frame) != tx["sample_frames"][index]
                     or (block.slider_min, block.slider_max, block.vertex_group,
@@ -1504,18 +1713,34 @@ def _absolute_mesh_unchanged(key, tx):
         return False
 
 
-def _validate_mesh_action(obj, entry):
+def _validate_mesh_action(obj, entry, *, frame_write=False):
     created = entry.get("mesh_created_key_transaction")
     if created is not None:
         if obj is None or obj.data != created["data"] or obj.data.shape_keys != created["key"]:
             raise ValueError("Mesh Shape Key data changed during Bake")
-        from ...core.full_bake_restore import _author_layers
-        if _author_layers(obj.data) != created["author_layers"]:
-            raise ValueError("Mesh author data changed during Bake")
+        if not frame_write:
+            from ...core.full_bake_restore import mesh_author_snapshot
+            if mesh_author_snapshot(obj.data) != created["author_layers"]:
+                raise ValueError("Mesh author data changed during Bake")
         if len(created["key"].key_blocks) != len(created["keys"]) + 1:
             raise ValueError("Mesh Shape Key set changed during Bake")
-        if created.get("encoding") == "ABSOLUTE_STEP_V1" and not _absolute_mesh_unchanged(created["key"], created):
-            raise ValueError("Mesh Shape Keys or animation changed during Bake")
+        if created.get("encoding") == "ABSOLUTE_STEP_V1":
+            if frame_write:
+                key = created["key"]
+                ad = key.animation_data
+                if (key.use_relative or key.reference_key != created["basis"]
+                        or (ad and (ad.drivers or ad.nla_tracks))
+                        or _mesh_action_snapshot(key) != created["expected_curves"]):
+                    raise ValueError("Mesh Shape Keys or animation changed during Bake")
+                curves = list(get_id_fcurves(key)) if ad and ad.action else []
+                if curves:
+                    if (len(curves) != 1 or curves[0].data_path != "eval_time"
+                            or abs(key.eval_time - curves[0].evaluate(bpy.context.scene.frame_current_final)) > 1e-4):
+                        raise ValueError("Mesh Shape Key evaluation changed during Bake")
+                elif abs(key.eval_time - created["key_settings"][1]) > 1e-4:
+                    raise ValueError("Mesh Shape Key evaluation changed during Bake")
+            elif not _absolute_mesh_unchanged(created["key"], created):
+                raise ValueError("Mesh Shape Keys or animation changed during Bake")
         ad = created["key"].animation_data
         if ((ad.action if ad else None) != created["action"]
                 or _curve_action_slot(created["key"]) != created["slot"]):
@@ -1526,9 +1751,10 @@ def _validate_mesh_action(obj, entry):
         return
     if obj is None or obj.data != tx["data"] or obj.data.shape_keys != tx["key"]:
         raise ValueError("Mesh Shape Key data changed during Bake")
-    from ...core.full_bake_restore import _author_layers
-    if _author_layers(obj.data) != tx["author_layers"]:
-        raise ValueError("Mesh author data changed during Bake")
+    if not frame_write:
+        from ...core.full_bake_restore import mesh_author_snapshot
+        if mesh_author_snapshot(obj.data) != tx["author_layers"]:
+            raise ValueError("Mesh author data changed during Bake")
     ad = tx["key"].animation_data
     if ad is None or ad.action != tx["working"] or _curve_action_slot(tx["key"]) != tx["working_slot"]:
         raise ValueError("Mesh Shape Key Action changed during Bake")
@@ -1537,8 +1763,7 @@ def _validate_mesh_action(obj, entry):
 def _abort_mesh_entry(obj, entry):
     created = entry.pop("mesh_created_key_transaction", None)
     if created is not None:
-        _abort_created_mesh_keys(obj, entry, created)
-        return
+        return _abort_created_mesh_keys(obj, entry, created)
     tx = entry.pop("mesh_action_transaction", None)
     if tx is None:
         if obj is not None:
@@ -1579,8 +1804,7 @@ def _abort_mesh_entry(obj, entry):
             if block is None:
                 generated_unchanged = False
                 break
-            coordinates = numpy.empty(len(block.data) * 3, dtype=numpy.float32)
-            block.data.foreach_get("co", coordinates)
+            coordinates = _mesh_key_coordinates(block)
             curve = _sk_value_fcurve(key, name)
             evaluated = curve.evaluate(bpy.context.scene.frame_current_final) if curve else None
             if (_mesh_key_digest(coordinates) != digest or block.mute
@@ -1806,11 +2030,12 @@ def _removable_modifiers_for_objs(objs) -> list:
 def _draw_bake_dialog(layout, prompt: str, removable: list) -> None:
     """Render the shared bake-confirm dialog body."""
     layout.label(text=prompt, icon="QUESTION")
+    layout.label(text="Cache modifiers on baked objects will be deactivated.")
     if removable:
         layout.separator()
         box = layout.box()
         box.label(
-            text="These deforming modifiers will also be removed:",
+            text="These modifiers will be deactivated for baked objects:",
             icon="ERROR",
         )
         for obj_name, mod_names in removable:
@@ -1824,6 +2049,20 @@ def _draw_bake_dialog(layout, prompt: str, removable: list) -> None:
         box.label(
             text="would re-deform the baked shape keys at playback.",
         )
+
+
+def _draw_soft_static_options(layout, operator):
+    excluded = getattr(operator, "_soft_excluded", {})
+    candidates = getattr(operator, "_soft_candidates", {})
+    if not excluded:
+        return
+    box = layout.box()
+    if candidates:
+        box.prop(operator, "bake_soft_static")
+        box.label(text="Baking uses a result mesh; original shape-key animation is inactive.", icon="INFO")
+        box.label(text="Original shape keys, keyframes and drivers are preserved for restore.")
+    for uid, name in excluded.items():
+        box.label(text=name if uid in candidates else iface_("No readable animation cache: {name}").format(name=name))
 
 
 # ---------------------------------------------------------------------------
@@ -1846,8 +2085,52 @@ class _ModalBakeBase:
         if available(context.scene):
             self.report({"ERROR"}, "请先点击恢复单帧烘焙前的模拟，再烘焙完整动画。")
             return {"CANCELLED"}
+        if _bake_job["active"]:
+            self.report({"WARNING"}, iface_("Another bake job is in progress"))
+            return {"CANCELLED"}
+        wm = context.window_manager
+        self._wm = wm
+        self._start_scene = context.scene
+        self._externally_cancelled = False
+        self._bake_steps = None
+        self._timer = wm.event_timer_add(0.02, window=context.window)
+        wm.modal_handler_add(self)
+        _bake_modal_owner = self
+        _bake_job.update(active=True, aborted=False, phase="preparing",
+                         scene=context.scene, status=iface_("Preparing animation bake..."))
+        redraw_all_areas(context)
+        return {"RUNNING_MODAL"}
+
+    def _prepare_job(self, context):
+        if context.scene != self._start_scene:
+            self.report({"ERROR"}, iface_("Bake targets or conflicts changed; reopen Bake All to review."))
+            return {"CANCELLED"}
         try:
-            queue = self._build_queue_for(context)
+            if self._kind == "all":
+                skipped, eligible, excluded = _preview_all(context)
+                confirmed = getattr(self, "_confirmed_skipped", None)
+                candidates = _soft_static_candidates(excluded)
+                signature = (_preview_signature(skipped, eligible, excluded), tuple(sorted(candidates.items())), _bake_group_signature(context))
+                if (skipped and confirmed is None) or (confirmed is not None and getattr(self, "_confirmed_signature", None) != signature):
+                    self.report({"ERROR"}, iface_("Bake targets or conflicts changed; reopen Bake All to review."))
+                    return {"CANCELLED"}
+                include_soft = bool(confirmed is not None and self.bake_soft_static)
+                queue = _build_queue(context, skipped=skipped, include_soft=include_soft)
+                if (skipped or excluded) and not any(e.get("n_frames", 0) > 0 for e in queue):
+                    self.report({"INFO"}, iface_("No eligible animation remains to bake."))
+                    return {"CANCELLED"}
+            else:
+                excluded_single, candidates_single = _single_soft_preview(context, self.group_index)
+                confirmed_single = getattr(self, "_confirmed_soft_signature", None)
+                signature_single = (tuple(sorted(excluded_single.items())), tuple(sorted(candidates_single.items())), _bake_group_signature(context, self.group_index))
+                if confirmed_single is not None and confirmed_single != signature_single:
+                    self.report({"ERROR"}, iface_("Bake targets or conflicts changed; reopen Bake All to review."))
+                    return {"CANCELLED"}
+                include_soft = bool(confirmed_single is not None and self.bake_soft_static)
+                queue = _build_queue(context, group_index=self.group_index, include_soft=include_soft)
+                if not queue:
+                    self.report({"INFO"}, iface_("No eligible animation to bake; soft STATIC meshes are skipped."))
+                    return {"CANCELLED"}
         except (OSError, ValueError, struct.error) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -1857,64 +2140,107 @@ class _ModalBakeBase:
             self.report(
                 {"ERROR"},
                 iface_(
-                    "Remove all shape keys except Basis before baking — "
-                    "conflicts on: {conflicts}"
+                    "Existing shape keys conflict with animation bake on: {conflicts}"
                 ).format(conflicts=joined),
             )
             return {"CANCELLED"}
-        ok, err = _start_job(queue, kind=self._kind)
+        yield
+        ok, err = yield from _start_job_steps(queue, self._kind, reserved=True)
         if not ok:
             self.report({"WARNING"}, err)
             return {"CANCELLED"}
-        wm = context.window_manager
-        self._wm = wm
-        self._externally_cancelled = False
-        _bake_modal_owner = self
-        self._timer = wm.event_timer_add(0.01, window=context.window)
-        wm.modal_handler_add(self)
-        redraw_all_areas(context)
+        if self._kind == "all" and skipped:
+            self.report({"WARNING"}, iface_("Skipped shape-key conflicts: {conflicts}").format(conflicts="; ".join(skipped.values())))
+        if self._kind == "all" and excluded:
+            remaining = {uid: name for uid, name in excluded.items() if not include_soft or uid not in candidates}
+            if remaining:
+                self.report({"INFO"}, iface_("Skipped soft STATIC meshes: {objects}").format(objects="; ".join(remaining.values())))
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
         if getattr(self, "_externally_cancelled", False) or _bake_modal_owner is not self:
             self._detach_timer()
             return {"CANCELLED"}
-        if event.type != "TIMER":
+        if event.type == "ESC" and event.value == "PRESS":
+            _bake_job["aborted"] = True
+            return {"RUNNING_MODAL"}
+        if event.type != "TIMER" or getattr(event, "timer", self._timer) != self._timer:
+            if bake_scene_locked():
+                return {"RUNNING_MODAL"}
             return {"PASS_THROUGH"}
+        if context.scene != self._start_scene:
+            _bake_job["aborted"] = True
         if _bake_job["aborted"]:
-            _abort_job()
-            self._teardown(context)
-            redraw_all_areas(context)
+            try:
+                try:
+                    self._close_steps()
+                finally:
+                    _abort_job()
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            finally:
+                self._teardown(context)
+                redraw_all_areas(context)
             self.report({"INFO"}, iface_("Bake aborted"))
             return {"CANCELLED"}
-        try:
-            more = _tick_job()
-        except Exception as exc:
-            _abort_job();self._teardown(context);self.report({"ERROR"}, str(exc));return {"CANCELLED"}
-        redraw_all_areas(context)
-        if not more and not _bake_job["aborted"]:
+        if _bake_job["phase"] == "preparing":
+            if self._bake_steps is None:
+                self._bake_steps = self._prepare_job(context)
             try:
-                n_objs, n_frames = _finalize_job(context)
+                next(self._bake_steps)
+                redraw_all_areas(context)
+                return {"RUNNING_MODAL"}
+            except StopIteration as completed:
+                result = completed.value
+                self._bake_steps = None
+            except Exception as exc:
+                self.report({"ERROR"}, str(exc))
+                result = {"CANCELLED"}
+            if result != {"RUNNING_MODAL"}:
+                self._teardown(context)
+            redraw_all_areas(context)
+            return result
+        if _bake_job["phase"] == "finalizing":
+            if self._bake_steps is None:
+                self._bake_steps = _finalize_job_steps(context)
+            try:
+                deadline = time.perf_counter() + 0.020
+                while True:
+                    _bake_job["status"] = next(self._bake_steps)
+                    if time.perf_counter() >= deadline:
+                        break
+                redraw_all_areas(context)
+                return {"RUNNING_MODAL"}
+            except StopIteration:
+                self._bake_steps = None
             except Exception as exc:
                 _abort_job();self._teardown(context);self.report({"ERROR"}, str(exc));return {"CANCELLED"}
             self._teardown(context)
             from .overlay import apply_object_overlays
             apply_object_overlays()
             redraw_all_areas(context)
-            self.report(
-                {"INFO"},
-                iface_("Baked {frame_count} frame(s) for {object_count} object(s)").format(
-                    frame_count=n_frames, object_count=n_objs
-                ),
-            )
+            self.report({"INFO"}, iface_("Animation bake complete"))
             return {"FINISHED"}
+        try:
+            more = _tick_job(budget_ms=20)
+        except Exception as exc:
+            _abort_job();self._teardown(context);self.report({"ERROR"}, str(exc));return {"CANCELLED"}
+        if not more and not _bake_job["aborted"]:
+            _bake_job.update(phase="finalizing", status=iface_("Finalizing baked animation..."))
+        redraw_all_areas(context)
         return {"RUNNING_MODAL"}
 
     def cancel(self, context):
-        if _bake_modal_owner is self and _bake_job["active"]:
-            _abort_job()
-        self._teardown(context)
-        redraw_all_areas(context)
+        try:
+            if _bake_modal_owner is self and _bake_job["active"]:
+                try:
+                    self._close_steps()
+                finally:
+                    _abort_job()
+        finally:
+            self._teardown(context)
+            redraw_all_areas(context)
 
     def _detach_timer(self):
         timer = getattr(self, "_timer", None)
@@ -1930,8 +2256,15 @@ class _ModalBakeBase:
         global _bake_modal_owner
         self._detach_timer()
         if _bake_modal_owner is self:
+            self._close_steps()
             _bake_modal_owner = None
             _reset_job()
+
+    def _close_steps(self):
+        steps = self._bake_steps
+        self._bake_steps = None
+        if steps is not None:
+            steps.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1947,6 +2280,7 @@ class OBJECT_OT_BakeAnimation(_ModalBakeBase, Operator):
     bl_options = {"UNDO"}
 
     group_index: _ppf_props.IntProperty(options={'HIDDEN'})  # pyright: ignore
+    bake_soft_static: _ppf_props.BoolProperty(name="Bake soft STATIC meshes", default=False, options={'SKIP_SAVE'})  # pyright: ignore
     _kind = "single"
 
     @classmethod
@@ -1965,9 +2299,23 @@ class OBJECT_OT_BakeAnimation(_ModalBakeBase, Operator):
             return {"CANCELLED"}
         from ...core.uuid_registry import get_object_by_uuid
         try:
+            excluded, candidates = _single_soft_preview(context, self.group_index)
+            self._confirmed_soft_signature = (tuple(sorted(excluded.items())), tuple(sorted(candidates.items())), _bake_group_signature(context, self.group_index))
+            self._soft_candidates = candidates
+            self._soft_excluded = excluded
+            self.bake_soft_static = False
+            if excluded:
+                if not candidates:
+                    self.report({"INFO"}, iface_("No eligible animation to bake; soft STATIC meshes are skipped."))
+                    return {"CANCELLED"}
+                self._removable = _removable_modifiers_for_objs([get_object_by_uuid(uid) for uid in candidates])
+                return context.window_manager.invoke_props_dialog(self, width=520, title="Bake Animation", confirm_text="Bake")
             queue = self._build_queue_for(context)
         except (OSError, ValueError, struct.error) as exc:
             self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        if not queue:
+            self.report({"INFO"}, iface_("No eligible animation to bake; soft STATIC meshes are skipped."))
             return {"CANCELLED"}
         objs = [
             get_object_by_uuid(e["obj_uuid"])
@@ -1982,8 +2330,9 @@ class OBJECT_OT_BakeAnimation(_ModalBakeBase, Operator):
         _draw_bake_dialog(
             self.layout,
             "Bake animation for the selected object?",
-            getattr(self, "_removable", []),
+            getattr(self, "_removable", []) if not getattr(self, "_soft_candidates", {}) or self.bake_soft_static else [],
         )
+        _draw_soft_static_options(self.layout, self)
 
     def _build_queue_for(self, context) -> list:
         return _build_queue(context, group_index=self.group_index)
@@ -2114,6 +2463,7 @@ class SOLVER_OT_BakeAllAnimation(_ModalBakeBase, Operator):
     bl_idname = "solver.bake_all_animation"
     bl_label = "Bake Animation"
     bl_options = {"UNDO"}
+    bake_soft_static: _ppf_props.BoolProperty(name="Bake soft STATIC meshes", default=False, options={'SKIP_SAVE'})  # pyright: ignore
     _kind = "all"
 
     @classmethod
@@ -2132,28 +2482,39 @@ class SOLVER_OT_BakeAllAnimation(_ModalBakeBase, Operator):
                 ),
             )
             return {"CANCELLED"}
-        from ...core.uuid_registry import get_object_by_uuid
         try:
-            queue = self._build_queue_for(context)
+            skipped, objs, excluded = _preview_all(context)
+            candidates = _soft_static_candidates(excluded)
         except (OSError, ValueError, struct.error) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        objs = [
-            get_object_by_uuid(e["obj_uuid"])
-            for e in queue if e["obj_type"] == "MESH"
-        ]
+        self._confirmed_skipped = skipped
+        self._confirmed_excluded = excluded
+        self._confirmed_signature = (_preview_signature(skipped, objs, excluded), tuple(sorted(candidates.items())), _bake_group_signature(context))
+        self._soft_candidates = candidates
+        self._soft_excluded = excluded
+        self.bake_soft_static = False
         self._removable = _removable_modifiers_for_objs(objs)
+        from ...core.uuid_registry import get_object_by_uuid
+        self._soft_removable = _removable_modifiers_for_objs([get_object_by_uuid(uid) for uid in candidates])
         return context.window_manager.invoke_props_dialog(
-            self, width=420, title="Bake Animation",
-            confirm_text="Bake All",
+            self, width=520, title="Bake Animation",
+            confirm_text="Bake" if candidates else ("Bake Remaining" if skipped or excluded else "Bake All"),
         )
 
     def draw(self, context):
         _draw_bake_dialog(
             self.layout,
             "Bake animation for all objects in active groups?",
-            getattr(self, "_removable", []),
+            getattr(self, "_removable", []) + (getattr(self, "_soft_removable", []) if self.bake_soft_static else []),
         )
+        skipped = getattr(self, "_confirmed_skipped", {})
+        if skipped:
+            box = self.layout.box()
+            box.label(text="These objects have shape-key conflicts and will be skipped:", icon="ERROR")
+            for line in skipped.values():
+                box.label(text=line)
+        _draw_soft_static_options(self.layout, self)
 
     def _build_queue_for(self, context) -> list:
         return _build_queue(context, group_index=None)

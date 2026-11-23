@@ -7,6 +7,8 @@ from ..core.pin_reference import decode_stored_pin_identifier, PinReferenceError
 
 from .. import i18n as _ppf_i18n
 import os
+import textwrap
+import time
 
 import bpy  # pyright: ignore
 
@@ -56,7 +58,11 @@ from ..models.groups import (
     iterate_active_object_groups,
 )
 from .geometry_cleanup_ops import popup_transfer_error
-from .dynamics.bake_ops import bake_progress_snapshot, is_bake_running
+from .dynamics.bone_capture import (
+    SOLVER_OT_CaptureBoneMotion, SOLVER_OT_AbortBoneCapture, is_active as bone_capture_active,
+    has_bones,
+)
+from .dynamics.bake_ops import bake_progress_snapshot, bake_scene_locked, is_bake_running
 from .dynamics.pin_capture_ops import (
     is_pin_capture_running,
     pin_capture_progress_snapshot,
@@ -96,6 +102,9 @@ def _draw_export_buttons(box, capability=None):
 
 def _geometry_edit_blocks(cls):
     from ..core.bone_geometry_edit import active
+    if bone_capture_active():
+        cls.poll_message_set("Bone capture is running")
+        return True
     if not active():
         return False
     cls.poll_message_set('请先确认或取消代理缩放／网格编辑')
@@ -109,7 +118,7 @@ def _ascii_bar(factor: float) -> str:
     return "[" + "#" * filled + "." * (_ASCII_BAR_WIDTH - filled) + "]"
 
 
-def _draw_progress(layout, done, total, status_text, icon, abort_op):
+def _draw_progress(layout, done, total, status_text, icon, abort_op, *, capture_samples=False, count_text=None):
     """Draw one progress block (status label, native ``progress`` bar with an
     ASCII fallback, and an abort operator) into a fresh sub-box of ``layout``.
 
@@ -119,13 +128,73 @@ def _draw_progress(layout, done, total, status_text, icon, abort_op):
     factor = (done / total) if total > 0 else 0.0
     prog_box = layout.box()
     prog_box.label(text=status_text, icon=icon)
-    label_text = f"{int(factor * 100)}% ({done}/{total})"
+    if count_text is None:
+        count_text = (iface_("Samples: {done}/{total}").format(done=done, total=total)
+                      if capture_samples else f"{int(factor * 100)}% ({done}/{total})")
     try:
-        prog_box.progress(factor=factor, type="BAR", text=label_text)
+        prog_box.progress(factor=factor, type="BAR", text=count_text)
     except (AttributeError, TypeError):
         bar = _ascii_bar(factor)
-        prog_box.label(text=f"{bar} {label_text}")
-    prog_box.operator(abort_op, icon="X")
+        prog_box.label(text=f"{bar} {count_text}")
+    if abort_op:
+        prog_box.operator(abort_op, icon="X")
+    else:
+        prog_box.label(text=iface_("Esc to cancel"))
+
+
+# Session-only, single most recent bulk run (no data saved in the .blend).
+_bulk_capture_display = {}
+
+
+def _bulk_capture_scene_key(context):
+    scene = context.scene
+    return (scene.session_uid, bpy.data.filepath)
+
+
+def _bulk_capture_phase(context, kind):
+    if _bulk_capture_display.get("scene") == _bulk_capture_scene_key(context):
+        return _bulk_capture_display["phases"].get(kind)
+    return None
+
+
+def _draw_bulk_capture_modes(box, context):
+    if _bulk_capture_display.get("scene") != _bulk_capture_scene_key(context):
+        return
+    phases = _bulk_capture_display["phases"]
+    if not phases:
+        return
+    col = box.column(align=True)
+    running = any(phase["active"] for phase in phases.values())
+    col.label(text=iface_("Bulk capture methods") if running else iface_("Last bulk capture"), icon="INFO")
+    region_width = getattr(getattr(context, "region", None), "width", 260)
+    ui_scale = bpy.context.preferences.system.ui_scale or 1.0
+    reason_width = max(16, int((region_width / ui_scale - 45) / 7))
+    if _bulk_capture_display.get("joint") and len(phases) > 1:
+        col.label(text=iface_("Capture modes share one timeline pass"), translate=False)
+    for kind, phase in phases.items():
+        title = iface_("Static deformation") if kind == "STATIC" else iface_("Pin capture")
+        mode = (iface_("Frame batch") if phase["batch"] else iface_("Sequential"))
+        col.label(text=f"{title}: {mode}", translate=False)
+        count = iface_("Objects: {count}").format(count=phase["objects"])
+        if kind == "PIN":
+            count += " | " + iface_("Pin groups: {count}").format(count=phase["targets"])
+        col.label(text=count, translate=False)
+        if phase["reason"]:
+            reason = iface_("Stopped: {reason}").format(reason=phase["reason"])
+            # Fullwidth/CJK labels consume roughly twice the width of Latin.
+            width = max(10, reason_width // 2) if any(ord(c) > 0x2E80 for c in reason) else reason_width
+            for line in textwrap.wrap(reason, width=width):
+                col.label(text=line, translate=False)
+
+
+def _bulk_capture_frame_label(phase, *, is_pin):
+    if phase["frame"] is None:
+        return iface_("Preparing Pin capture...") if is_pin else iface_("Preparing Static capture...")
+    if phase["batch"]:
+        return iface_("Scene frame {frame} | {count} objects").format(
+            frame=phase["frame"], count=phase["frame_objects"],
+        )
+    return iface_("Scene frame {frame}").format(frame=phase["frame"])
 
 
 def _find_missing_pc2_paths(context) -> list[str]:
@@ -624,11 +693,37 @@ class SOLVER_PT_SolverPanel(Panel):
         if is_bake_running():
             done, total, status, _ = bake_progress_snapshot()
             _draw_progress(
-                box, done, total, status or "Baking...", "TIME", "solver.bake_abort"
+                box, done, total, status or "Baking...", "TIME",
+                None if bake_scene_locked() else "solver.bake_abort",
+                count_text=iface_("{done}/{total} work items").format(done=done, total=total),
             )
 
-        if is_capture_running():
+        joint = (_bulk_capture_display.get("joint") if
+                 _bulk_capture_display.get("scene") == _bulk_capture_scene_key(context) else None)
+        joint_active = bool(joint and joint.get("active"))
+        if joint_active:
+            frame = joint["frame"]
+            title = (iface_("Preparing combined capture...") if frame is None else
+                     iface_("Scene frame {frame} | shared pass").format(frame=frame))
+            _draw_progress(box, joint["done"], joint["total"], title, "REC",
+                           "solver.capture_abort" if joint["st_total"] else "solver.pin_capture_abort",
+                           capture_samples=True)
+            if joint["st_total"]:
+                box.label(text=iface_("Static samples: {done}/{total}").format(
+                    done=joint["st_done"], total=joint["st_total"]), translate=False)
+            if joint["pin_total"]:
+                box.label(text=iface_("Pin samples: {done}/{total}").format(
+                    done=joint["pin_done"], total=joint["pin_total"]), translate=False)
+
+            if joint["bone_total"]:
+                box.label(text=f'Bone preview frames: {joint["bone_done"]}/{joint["bone_total"]}')
+
+        if is_capture_running() and not joint_active:
             done, total, status, _ = capture_progress_snapshot()
+            phase = _bulk_capture_phase(context, "STATIC")
+            active = bool(phase and phase["active"])
+            if active:
+                status = _bulk_capture_frame_label(phase, is_pin=False)
             _draw_progress(
                 box,
                 done,
@@ -636,10 +731,15 @@ class SOLVER_PT_SolverPanel(Panel):
                 status or "Capturing...",
                 "REC",
                 "solver.capture_abort",
+                capture_samples=active,
             )
 
-        if is_pin_capture_running():
+        if is_pin_capture_running() and not joint_active:
             done, total, status, _ = pin_capture_progress_snapshot()
+            phase = _bulk_capture_phase(context, "PIN")
+            active = bool(phase and phase["active"])
+            if active:
+                status = _bulk_capture_frame_label(phase, is_pin=True)
             _draw_progress(
                 box,
                 done,
@@ -647,6 +747,7 @@ class SOLVER_PT_SolverPanel(Panel):
                 status or "Capturing pin...",
                 "REC",
                 "solver.pin_capture_abort",
+                capture_samples=active,
             )
             if pin_capture_stop_save_failed():
                 box.operator("solver.pin_capture_abort", text="丢弃未完成进度", icon="X").save_partial = False
@@ -694,10 +795,18 @@ class SOLVER_PT_SolverPanel(Panel):
         # out when there is nothing to capture / clear.
         box = layout.box()
         box.label(text="Deformations", icon="MOD_SIMPLEDEFORM")
+        batch_control = box.row()
+        batch_control.enabled = not (is_capture_running() or is_pin_capture_running() or bone_capture_active())
+        batch_control.prop(context.window_manager, "ppf_capture_frame_batch")
+        if context.window_manager.ppf_capture_frame_batch and has_bones(context):
+            sub = box.row()
+            sub.enabled = batch_control.enabled
+            sub.prop(context.window_manager, "ppf_capture_bones_in_batch")
         box.operator(
             SOLVER_OT_RecaptureAllDeformations.bl_idname, icon="FILE_REFRESH"
         )
         box.operator(SOLVER_OT_ClearAllDeformations.bl_idname, icon="TRASH")
+        _draw_bulk_capture_modes(box, context)
 
         # Export the simulated mesh sequence to a USD / Alembic cache: a
         # lighter alternative to the shape-key bake for long/heavy animations.
@@ -765,7 +874,12 @@ class SOLVER_OT_Transfer(AsyncOperator):
 
     bl_idname = "solver.transfer"
     bl_label = "Transfer"
+    bl_description = "Transfer the scene and parameters to the solver"
 
+    sliced_bones: BoolProperty(
+        name="Sliced bone preparation (experimental)", options={"SKIP_SAVE"},
+        default=False,
+    )
     _mode = None
     timeout: float = 300.0
     auto_redraw: bool = True
@@ -828,17 +942,73 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._mode = "pipeline"
         self._payload = {}
         self._transfer_frame = (context.scene.frame_current, context.scene.frame_subframe)
-        self.start_stages(context, [
+        self._bone_stage = None
+        self._upload_steps = None
+        self._upload_stamp = None
+        self._upload_mode = context.mode
+        self._upload_layer = context.view_layer.as_pointer()
+        self._stage_timer_interval = 0.02
+        self._stage_next_tick = 0.0
+        stages = []
+        if getattr(self, "sliced_bones", False):
+            stages.append(("Preparing bone motion...", self._stage_bone_motion))
+        stages.extend([
             ("Encoding scene and parameters...", self._stage_encode_geometry),
             ("Uploading scene...", self._stage_upload),
         ])
+        self.start_stages(context, stages)
         return {"RUNNING_MODAL"}
 
+    def _stage_bone_motion(self, context):
+        from ..core.encoder.transfer_bone_stage import SlicedBoneStage
+        from ..core.async_op import STAGE_PENDING
+        from ..core import encode_progress
+        if self._bone_stage is None:
+            self._bone_stage = SlicedBoneStage(context)
+        stage = self._bone_stage
+        if stage.tick(context):
+            label = iface_("Sampling bone motion: {done}/{total} frames")
+            encode_progress.update(0, label.format(done=stage.next, total=stage.count))
+            return STAGE_PENDING
+
+    def modal(self, context, event):
+        if not self._remote_request_started:
+            if event.type == "ESC" and event.value == "PRESS":
+                self.cancel(context)
+                return {"CANCELLED"}
+            if self._bone_stage is not None:
+                from ..core.encoder.transfer_bone_stage import active
+                if not active():
+                    self.cancel(context)
+                    return {"CANCELLED"}
+            if event.type != "TIMER":
+                return {"RUNNING_MODAL"}
+            # Blender's Python Event exposes the timer type, but no Timer handle.
+            # Pace the work even when other window timers post TIMER events.
+            now = time.monotonic()
+            if now < self._stage_next_tick:
+                return {"PASS_THROUGH"}
+            self._stage_next_tick = now + self._stage_timer_interval
+            if time.time() - self._start_time > self.timeout:
+                self.cancel(context)
+                self.on_timeout(context)
+                return {"CANCELLED"}
+        return super().modal(context,event)
+
     def _stage_encode_geometry(self, context):
+        from ..core.async_op import STAGE_PENDING
         try:
-            if (context.scene.frame_current, context.scene.frame_subframe) != self._transfer_frame:
-                raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
-            data, param, data_hash, param_hash = prepare_upload(context)
+            if self._bone_stage is not None:
+                if (context.scene.frame_current, context.scene.frame_subframe) != self._transfer_frame:
+                    raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
+                with self._bone_stage.encoding(context):
+                    prepared = prepare_upload(context, bone_motion=self._bone_stage)
+            else:
+                prepared = self._advance_upload_steps(context)
+                if prepared is None:
+                    return STAGE_PENDING
+            data, param, data_hash, param_hash = prepared
+
         except (Cbor2NotInstalledError, ValueError) as e:
             com.set_error(str(e))
             # A degenerate tessellation is the one refusal that both costs the
@@ -852,6 +1022,37 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._payload["param"] = param
         self._payload["param_hash"] = param_hash
 
+    def _advance_upload_steps(self, context):
+        from ..core.encoder import begin_upload_steps, cancel_upload_steps, upload_steps_active
+        from ..core.encoder.transfer_bone_stage import _callback_token
+        from ..core import encode_progress
+
+        frame = context.scene.frame_current, context.scene.frame_subframe
+        if self._upload_steps is None:
+            if frame != self._transfer_frame:
+                raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
+            self._upload_steps = begin_upload_steps(context)
+        if not upload_steps_active(self._upload_steps):
+            raise StageAbort(iface_("Transfer was cancelled before a scene change"), "INFO")
+        current_stamp = frame, _callback_token()
+        if (context.mode != self._upload_mode or context.view_layer.as_pointer() != self._upload_layer
+                or (self._upload_stamp is not None and current_stamp != self._upload_stamp)):
+            raise ValueError(iface_("Transfer cancelled because the timeline, mode or handlers changed"))
+
+        deadline = time.monotonic() + 0.025
+        while True:
+            try:
+                label, done, total = next(self._upload_steps)
+            except StopIteration as finished:
+                self._upload_steps = None
+                cancel_upload_steps()
+                return finished.value
+            encode_progress.update(0, iface_(label).format(done=done, total=total))
+            if time.monotonic() >= deadline:
+                frame = context.scene.frame_current, context.scene.frame_subframe
+                self._upload_stamp = frame, _callback_token()
+                return None
+
     def _stage_upload(self, context):
         # The topology stamp lands HERE, not in the encoder: every stage that
         # can refuse the Transfer has run by now, so a scene that never reached
@@ -862,6 +1063,12 @@ class SOLVER_OT_Transfer(AsyncOperator):
             raise StageAbort(_origin_cancel_message(self), 'WARNING')
         if (context.scene.frame_current, context.scene.frame_subframe) != self._transfer_frame:
             raise StageAbort(iface_("Timeline changed during Transfer; start Transfer again"), 'WARNING')
+        stage = getattr(self, "_bone_stage", None)
+        if stage is not None:
+            stage.require_upload_ready(context)
+            # The origin guards below own dispatch after this point.
+            stage.close()
+            self._bone_stage = None
         state = get_addon_data(context.scene).state
         state.commit_pending_mesh_hash()
         if self._origin_changed(context):
@@ -908,6 +1115,21 @@ class SOLVER_OT_Transfer(AsyncOperator):
             self._transfer_upload_listener = None
             raise
         self.mark_remote_requested()
+        if getattr(self, "_stage_timer_interval", None) is not None:
+            # Sampling needs quick yields; remote polling needs the normal interval.
+            from ..core.utils import get_timer_wait_time
+            try:
+                timer = context.window_manager.event_timer_add(
+                    get_timer_wait_time(), window=context.window)
+            except RuntimeError:
+                timer = None  # Keep receiving events from the existing timer.
+            if timer is not None:
+                try:
+                    context.window_manager.event_timer_remove(self._timer)
+                except (RuntimeError, ReferenceError):
+                    pass
+                self._timer = timer
+            self._stage_timer_interval = None
         # Submission has transferred ownership to the engine/worker queue.
         # Build completion needs only receipts, never the original bytes.
         self._payload = {}
@@ -915,7 +1137,16 @@ class SOLVER_OT_Transfer(AsyncOperator):
     def cleanup_modal(self, context):
         # Also release locally retained bytes after refusal/cancel/timeout.
         # Queued or in-flight upload commands keep their own references.
+        from ..core.encoder import cancel_upload_steps, upload_steps_active
+        steps = getattr(self, "_upload_steps", None)
+        self._upload_steps = None
+        if upload_steps_active(steps):
+            cancel_upload_steps()
         self._payload = {}
+        stage = getattr(self, "_bone_stage", None)
+        if stage is not None:
+            stage.close()
+            self._bone_stage = None
         _remove_transfer_upload_listener(self)
         super().cleanup_modal(context)
 
@@ -1441,6 +1672,10 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
     _mode = None
     timeout: float = 120.0
     auto_redraw: bool = True
+    _update_statuses = (
+        RemoteStatus.WAITING_FOR_BUILD, RemoteStatus.READY,
+        RemoteStatus.RESUMABLE, RemoteStatus.SIMULATION_FAILED,
+    )
 
     @classmethod
     def poll(cls, context):
@@ -1449,15 +1684,8 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         status = com.info.status
         response = com.info.response
         base = (
-            (
-                status == RemoteStatus.WAITING_FOR_BUILD
-                or status
-                in (
-                    RemoteStatus.READY,
-                    RemoteStatus.RESUMABLE,
-                    RemoteStatus.SIMULATION_FAILED,
-                )
-            )
+            status in cls._update_statuses
+            and not com.busy()
             and not _staged_encode_active()
             and com.is_connected()
             and com.is_server_running()
@@ -1472,68 +1700,210 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         if error:
             self.report({"ERROR"}, error)
             return {"CANCELLED"}
-        remote_root = com.normalized_remote_root()
-        if not remote_root:
+        self._remote_root = com.normalized_remote_root()
+        if not self._remote_root:
             self.report({"ERROR"}, iface_("Not connected; cannot send parameters"))
             return {"CANCELLED"}
-        if _has_bone_checkpoint_authoring(context) and com.saved_state_frames():
-            # A checkpoint owns its original sealed parameters and generation.
-            # A horizon request is validated locally and sent only by Resume.
-            from ..core.resume_horizon import prepare_request
-            try:
-                from_frame = _latest_nonzero_checkpoint()
-                _validate_checkpoint_geometry(context)
-                target_frame = prepare_request(context, com.info.response, from_frame)
-                if target_frame is None:
-                    raise ValueError(
-                        "CHECKPOINT_PARAMETERS_IMMUTABLE: no horizon extension; "
-                        "use Resume without Update Params, or Transfer/Run a fresh generation")
-            except (Cbor2NotInstalledError, ValueError) as e:
-                com.set_error(str(e))
-                self.report({"ERROR"}, str(e))
-                return {"CANCELLED"}
-            self.report({"INFO"},
-                        f"Resume target {target_frame + 1} samples validated locally; "
-                        "click Resume. Remote sealed parameters remain unchanged.")
-            return {"FINISHED"}
+
+        self._stage_communicator = com
+        self._mode = "local"
+        self._source_frame = (context.scene.frame_current, context.scene.frame_subframe)
+        self._source_generation = self._remote_generation()
+        self._bone_stage = None
+        self._param_payload = None
+        self._stage_next_tick = 0.0
+        has_bones = _has_bone_checkpoint_authoring(context)
+        self._checkpoint = has_bones and bool(com.saved_state_frames())
+        self._stage_timer_interval = None
+        if self._checkpoint:
+            stages = [
+                (iface_("Validating checkpoint geometry..."), self._stage_checkpoint_geometry),
+                (iface_("Validating checkpoint parameters..."), self._stage_checkpoint_parameters),
+            ]
+        else:
+            from ..core.encoder.transfer_bone_stage import can_slice_bone_motion
+            if has_bones and can_slice_bone_motion(context):
+                self._stage_timer_interval = 0.02
+                stages = [
+                    (iface_("Preparing bone motion..."), self._stage_bone_motion),
+                    (iface_("Encoding parameters..."), self._stage_parameters),
+                    (iface_("Uploading parameters..."), self._stage_submit),
+                ]
+            else:
+                stages = [(iface_("Encoding parameters..."), self._stage_parameters)]
+        self.start_stages(context, stages)
+        return {"RUNNING_MODAL"}
+
+    @staticmethod
+    def _remote_generation():
+        from ..core.facade import engine
+        remote = engine.state
+        return (remote.server_upload_id, remote.server_data_hash, remote.server_param_hash,
+                com.info.response.get("sealed_target_frame"))
+
+    def _require_current_inputs(self, context, *, check_frame=True):
+        if self._origin_changed(context):
+            raise StageAbort(iface_("Scene, project or connection changed before parameter update"), "WARNING")
+        if check_frame and (context.scene.frame_current, context.scene.frame_subframe) != self._source_frame:
+            raise StageAbort(iface_("Timeline changed before parameter update; start again"), "WARNING")
+        if (com.busy() or com.info.status not in self._update_statuses
+                or is_running(com.info.response)
+                or self._remote_generation() != self._source_generation):
+            raise StageAbort(iface_("Remote solver state changed before parameter update; start again"), "WARNING")
+        checkpoint = bool(com.saved_state_frames()) and _has_bone_checkpoint_authoring(context)
+        if checkpoint != self._checkpoint:
+            raise StageAbort(iface_("Checkpoint availability changed before parameter update; start again"), "WARNING")
+
+    def _stage_checkpoint_geometry(self, context):
+        self._require_current_inputs(context)
+        self._checkpoint_frame = _latest_nonzero_checkpoint()
+        _validate_checkpoint_geometry(context)
+
+    def _stage_checkpoint_parameters(self, context):
+        self._require_current_inputs(context)
+        if _latest_nonzero_checkpoint() != self._checkpoint_frame:
+            raise StageAbort(iface_("Latest checkpoint changed before parameter validation; start again"), "WARNING")
+        from ..core.resume_horizon import prepare_request
         try:
-            _, param_data, _, param_hash = prepare_upload(
-                context, want_data=False, want_param=True,
+            target_frame = prepare_request(context, com.info.response, self._checkpoint_frame)
+        except (Cbor2NotInstalledError, ValueError) as exc:
+            com.set_error(str(exc))
+            raise StageAbort(str(exc)) from exc
+        if target_frame is None:
+            raise StageAbort(
+                "CHECKPOINT_PARAMETERS_IMMUTABLE: no horizon extension; "
+                "use Resume without Update Params, or Transfer/Run a fresh generation"
             )
-        except (Cbor2NotInstalledError, ValueError) as e:
-            self.report({"ERROR"}, str(e))
-            return {"CANCELLED"}
-        # An identical update would replace the upload ID and drop the
-        # native launch status needed to resume existing checkpoints.
+        self._require_current_inputs(context)
+        self._mode = "local-finished"
+        self.report({"INFO"},
+                    f"Resume target {target_frame + 1} samples validated locally; "
+                    "click Resume. Remote sealed parameters remain unchanged.")
+
+    def _stage_bone_motion(self, context):
+        from ..core import encode_progress
+        from ..core.async_op import STAGE_PENDING
+        from ..core.encoder.transfer_bone_stage import BoneSamplingRequiresLegacy, SlicedBoneStage
+        self._require_current_inputs(context, check_frame=self._bone_stage is None)
+        if self._bone_stage is None:
+            self._bone_stage = SlicedBoneStage(context)
+        try:
+            if self._bone_stage.tick(context):
+                stage = self._bone_stage
+                label = iface_("Sampling bone motion: {done}/{total} frames")
+                encode_progress.update(0, label.format(done=stage.next, total=stage.count))
+                return STAGE_PENDING
+        except BoneSamplingRequiresLegacy:
+            # The sampler has not produced a payload. Restore the source
+            # before evaluating this supported authoring in its original order.
+            self._close_bone_stage()
+
+    def _stage_parameters(self, context):
+        from ..core.encoder.transfer_bone_stage import BoneSamplingRequiresLegacy
+        self._require_current_inputs(context)
+        stage = self._bone_stage
+        if stage is not None:
+            try:
+                with stage.encoding(context):
+                    _, param, _, param_hash = prepare_upload(
+                        context, want_data=False, bone_motion=stage,
+                    )
+            except BoneSamplingRequiresLegacy:
+                self._close_bone_stage()
+            else:
+                self._param_payload = (param, param_hash)
+                return
+
+        # Preserve the original evaluation order with third-party callbacks
+        # or author proxy synchronization. Queue in the same main-thread turn.
+        _, param, _, param_hash = prepare_upload(context, want_data=False)
+        self._submit_parameters(context, param, param_hash)
+
+    def _stage_submit(self, context):
+        if self._param_payload is None:
+            return  # The original-order path already handled its payload.
+        self._require_current_inputs(context)
+        self._bone_stage.require_upload_ready(context)
+        self._close_bone_stage()
+        param, param_hash = self._param_payload
+        self._param_payload = None
+        self._submit_parameters(context, param, param_hash)
+
+    def _submit_parameters(self, context, param, param_hash):
+        self._require_current_inputs(context)
+        from ..core.effect_runner import ConnectionOriginChanged
         from ..core.facade import engine
         remote = engine.state
         if (com.info.status in (RemoteStatus.READY, RemoteStatus.RESUMABLE)
-                and remote.remote_root.rstrip("/") == remote_root
+                and remote.remote_root.rstrip("/") == self._remote_root
                 and remote.server_upload_id
                 and param_hash
                 and param_hash == remote.server_param_hash):
+            self._mode = "local-finished"
             self.report({"INFO"}, "参数未更改，保留当前解算结果。")
-            return {"FINISHED"}
-        # Upload param-only atomically + auto-build. data_size=0 tells
-        # the server to keep the existing data.pickle untouched while a
-        # fresh upload_id is minted against the new param. The param
-        # hash rides along so the server's next status response echoes
-        # the new fingerprint and ``poll`` re-disables this button. We
-        # leave ``data_hash`` empty here: param-only uploads don't
-        # touch the server's data fingerprint, so omitting it
-        # preserves whatever's already on disk.
-        com.build_pipeline(
-            data=b"", param=param_data,
-            param_hash=param_hash,
-            preserve_output=True,
-            message="Updating parameters...",
-        )
+            return
+        try:
+            com.build_pipeline(
+                data=b"", param=param,
+                param_hash=param_hash,
+                preserve_output=True,
+                message="Updating parameters...",
+                expected_connection_ticket=getattr(self, "_stage_connection_ticket", None),
+            )
+        except ConnectionOriginChanged as exc:
+            raise StageAbort(str(exc), "WARNING") from exc
         self._mode = "pipeline"
-        self.setup_modal(context)
         self.mark_remote_requested()
-        return {"RUNNING_MODAL"}
+        if self._stage_timer_interval:
+            from ..core.utils import get_timer_wait_time
+            try:
+                timer = context.window_manager.event_timer_add(
+                    get_timer_wait_time(), window=context.window)
+            except RuntimeError:
+                return  # Keep the existing timer for remote polling.
+            try:
+                context.window_manager.event_timer_remove(self._timer)
+            except (RuntimeError, ReferenceError):
+                pass
+            self._timer = timer
+            self._stage_timer_interval = None
+
+    def modal(self, context, event):
+        if not getattr(self, "_remote_request_started", False):
+            from ..core.encoder.transfer_bone_stage import active
+            if event.type == "ESC" and event.value == "PRESS":
+                self.cancel(context)
+                return {"CANCELLED"}
+            if self._bone_stage is not None and not active():
+                self.cancel(context)
+                return {"CANCELLED"}
+            if event.type != "TIMER":
+                return {"RUNNING_MODAL"}
+            now = time.monotonic()
+            if self._stage_timer_interval and now < self._stage_next_tick:
+                return {"PASS_THROUGH"}
+            if self._stage_timer_interval:
+                self._stage_next_tick = now + self._stage_timer_interval
+            if time.time() - self._start_time > self.timeout:
+                self.cancel(context)
+                self.on_timeout(context)
+                return {"CANCELLED"}
+        return super().modal(context, event)
+
+    def _close_bone_stage(self):
+        if self._bone_stage is not None:
+            self._bone_stage.close()
+            self._bone_stage = None
+
+    def cleanup_modal(self, context):
+        self._close_bone_stage()
+        self._param_payload = None
+        super().cleanup_modal(context)
+
 
     def is_complete(self) -> bool:
+        if self._mode == "local-finished":
+            return True
         if self._mode != "pipeline":
             return False
         if com.busy():
@@ -1544,6 +1914,8 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         return com.is_aborting()
 
     def on_complete(self, context):
+        if self._mode == "local-finished":
+            return
         report_build_outcome(self)
         if (com.info.status == RemoteStatus.READY
                 and com.info.response.get("resume_block_reason") == "CHECKPOINTS_FROM_PREVIOUS_BUILD"):
@@ -1694,10 +2066,9 @@ def _recapture_pin_queue_identity(scene, specs):
 
 class SOLVER_OT_RecaptureAllDeformations(Operator):
     """Re-capture deformation for every deforming STATIC collider and every
-    animated pin in one pass, so you don't have to capture each one by hand
-    before Transfer. Runs the static-collider captures first, then the pin
-    captures (the two share the depsgraph and can't run at once); progress
-    and an Abort button appear below while it runs."""
+    animated pin with one action, so you don't have to capture each one by hand
+    before Transfer. When batching is enabled, one timeline pass samples both
+    Static and Pin. Shows the actual capture mode, progress and an Abort button."""
 
     bl_idname = "solver.recapture_all_deformations"
     bl_label = "Re-capture All Deformations"
@@ -1711,7 +2082,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         # "no capturable objects" case) when nothing across the active
         # groups needs a deformation capture. Cheap, draw-safe predicates
         # only: this runs on every panel redraw.
-        if is_bake_running() or is_capture_running() or is_pin_capture_running():
+        if is_bake_running() or is_capture_running() or is_pin_capture_running() or bone_capture_active():
             return False
         # Fast stateless poll: early-returns on the first capturable static
         # via the cached uuid resolver (no per-object name reconciliation),
@@ -1727,6 +2098,23 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         self._capture_cancelled = False
         self._capture_sampling_targets = None
         self._capture_ranges = None
+        # Snapshot the UI choice once, so it cannot change an active capture.
+        self._capture_frame_batch_requested = bool(
+            getattr(context.window_manager, "ppf_capture_frame_batch", False)
+        )
+        self._capture_frame_batch_active = False
+        self._joint_capture = None
+        if self._capture_frame_batch_requested:
+            if not bpy.data.filepath:
+                self.report({"ERROR"}, iface_("Save the project before using mixed capture"))
+                return {"CANCELLED"}
+            try:
+                from ..core.capture_provenance import _assert_group_idle
+                from ..core.pc2 import get_pc2_dir
+                _assert_group_idle(get_pc2_dir())
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
         from .dynamics.static_deform_ops import collect_capturable_static_objects
         from .dynamics.pin_capture_ops import collect_capturable_pins, validate_pin_capture_specs
 
@@ -1774,9 +2162,38 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
             return {"CANCELLED"}
         self._phase = None
         self._summary = {"objs": 0, "pins": 0}
-        if not self._start_next(context):
+        self._bulk_display = {"scene": _bulk_capture_scene_key(context), "phases": {}}
+        _bulk_capture_display.clear()
+        _bulk_capture_display.update(self._bulk_display)
+        if self._capture_frame_batch_requested:
+            try:
+                from .dynamics.capture_joint_schedule import JointCapture
+                from .dynamics.bone_capture import BoneSampling
+                sampling = None
+                if context.window_manager.ppf_capture_bones_in_batch and has_bones(context):
+                    if context.mode != "OBJECT" or com.busy() or is_running(com.info.response):
+                        raise RuntimeError(iface_("Bone sampling requires Object Mode and an idle solver"))
+                    sampling = BoneSampling(context)
+                self._joint_capture = JointCapture(context, static_objs, pin_specs, bone_sampling=sampling)
+                self._joint_capture._timer_owner = self
+                self._queue = []
+                self._capture_frame_batch_active = True
+                self._phase = "JOINT"
+                for kind, _, _, _, rows in self._joint_capture.jobs:
+                    self._bulk_display["phases"][kind] = {
+                        "active": True, "batch": True, "reason": "", "targets": len(rows),
+                        "objects": len({row["obj_uuid"] for row in rows}),
+                        "frame": None, "frame_objects": 0,
+                    }
+                self._update_joint_capture_display()
+            except Exception as exc:
+                self._cleanup_active(context)
+                self.report({"ERROR"}, iface_("Frame batch could not start: {error}").format(error=exc))
+                return self._end_timer(context, {"CANCELLED"})
+        elif not self._start_next(context):
             self._capture_sampling_targets = None
-            self.report({"WARNING"}, iface_("Nothing to capture"))
+            if not self._capture_cancelled:
+                self.report({"WARNING"}, iface_("Nothing to capture"))
             return {"CANCELLED"}
         wm = context.window_manager
         self._capture_wm = wm
@@ -1827,19 +2244,64 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                     self._phase = None
                     self.report({"WARNING"}, "Queued capture Pin changed; capture cancelled")
                     return False
-            if kind == self._PHASE_STATIC:
-                ok, err = sd.start_capture_for_objects(context, payload)
-            else:
-                ok, err = pc.start_capture_for_pins(context, payload, strict=True)
+            module = sd if kind == self._PHASE_STATIC else pc
+            old_token = module._capture_job.get("token")
+            try:
+                if kind == self._PHASE_STATIC:
+                    ok, err = sd.start_capture_for_objects(context, payload)
+                else:
+                    ok, err = pc.start_capture_for_pins(context, payload, strict=True)
+            except Exception as exc:
+                if not self._capture_frame_batch_requested:
+                    raise
+                self._capture_cancelled = True
+                self._queue = []
+                job = module._capture_job
+                if job.get("active") and job.get("token") is not old_token and job.get("owner") is None:
+                    self._capture_module = module
+                    self._capture_token = job["token"]
+                    job["owner"] = self
+                    self._phase = kind
+                    self._cleanup_active(context)
+                self._phase = None
+                self._bulk_display["phases"][kind] = {
+                    "active": False, "batch": True, "reason": str(exc), "objects": 0,
+                    "targets": 0, "frame": None, "frame_objects": 0,
+                }
+                self.report({"ERROR"}, iface_("Frame batch could not start: {error}").format(error=exc))
+                return False
             if ok:
-                self._capture_module = sd if kind == self._PHASE_STATIC else pc
+                self._capture_module = module
                 self._capture_token = self._capture_module._capture_job["token"]
                 self._capture_module._capture_job["owner"] = self
                 self._phase = kind
+                self._capture_frame_batch_active = False
+                job = self._capture_module._capture_job
+                entries = job["entries" if kind == self._PHASE_PIN else "objects"]
+                phase = self._bulk_display["phases"][kind] = {
+                    "active": True, "batch": self._capture_frame_batch_requested,
+                    "reason": "", "targets": len(entries),
+                    "objects": len({row["obj_uuid"] for row in entries}),
+                    "frame": None, "frame_objects": 0,
+                }
+                if self._capture_frame_batch_requested:
+                    try:
+                        from .dynamics import capture_frame_batch
+                        if not capture_frame_batch.admit(context, self._capture_module):
+                            raise RuntimeError(iface_("No valid capture work to start"))
+                        self._capture_frame_batch_active = True
+                    except Exception as exc:
+                        phase["reason"] = str(exc)
+                        phase["active"] = False
+                        self._capture_cancelled = True
+                        self._queue = []
+                        self._cleanup_active(context)
+                        self.report({"ERROR"}, iface_("Frame batch could not start: {error}").format(error=exc))
+                        return False
                 return True
             if err:
                 self.report({"WARNING"}, err)
-            if kind == self._PHASE_PIN:
+            if kind == self._PHASE_PIN or self._capture_frame_batch_requested:
                 self._capture_cancelled = True
                 self._queue = []
                 self._phase = None
@@ -1847,7 +2309,78 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         self._phase = None
         return False
 
+    def _advance_phase(self, context, module, legacy_advance):
+        job = module._capture_job
+        before = job["total_frames_processed"]
+        if self._capture_frame_batch_requested:
+            if not self._capture_frame_batch_active:
+                raise RuntimeError(iface_("Frame batch lost its active job"))
+            from .dynamics import capture_frame_batch
+            result = capture_frame_batch.tick(context, module)
+        else:
+            result = legacy_advance(context)
+        if job["total_frames_processed"] > before:
+            phase = self._bulk_display["phases"][self._phase]
+            frame = context.scene.frame_current
+            phase["frame"] = frame
+            if phase["batch"]:
+                entries = job["entries" if self._phase == self._PHASE_PIN else "objects"]
+                phase["frame_objects"] = len({row["obj_uuid"] for row in entries
+                                              if row["frame_start"] <= frame <= row["frame_end"]})
+        if not result[0] or result[1]:
+            self._bulk_display["phases"][self._phase]["active"] = False
+        return result
+
+    def _update_joint_capture_display(self):
+        joint = self._joint_capture
+        counters = {"STATIC": (0, 0), "PIN": (0, 0)}
+        for kind, _, job, _, _ in joint.jobs:
+            counters[kind] = (job["total_frames_processed"], job["total_frames"])
+        sd, st = counters["STATIC"]
+        pd, pt = counters["PIN"]
+        bone = joint.bone_sampling
+        bd, bt = (bone.processed, bone.total) if bone else (0, 0)
+        self._bulk_display["joint"] = {
+            "active": True, "frame": joint.seeded, "done": sd + pd + bd, "total": st + pt + bt,
+            "bone_done": bd, "bone_total": bt,
+            "st_done": sd, "st_total": st, "pin_done": pd, "pin_total": pt,
+        }
+        _bulk_capture_display["joint"] = self._bulk_display["joint"]
+
+    def _modal_joint_capture(self, context, event):
+        if event.type != "TIMER" or getattr(event, "timer", self._timer) != self._timer:
+            return {"PASS_THROUGH"}
+        joint = self._joint_capture
+        try:
+            more = joint.tick(context)
+            self._update_joint_capture_display()
+            if more:
+                redraw_all_areas(context)
+                return {"RUNNING_MODAL"}
+            from ..core.capture_batch_commit import commit_batch_capture
+            tasks = joint.tasks(context)
+            commit_batch_capture(context.scene, tasks, recheck=lambda: joint.tasks(context))
+            self._summary["objs"] = sum(kind == "STATIC" for kind, *_ in tasks)
+            self._summary["pins"] = sum(kind == "PIN" for kind, *_ in tasks)
+            if joint.bone_sampling is not None:
+                self._summary["bone"] = len(joint.bone_sampling.document["bindings"])
+            self._cleanup_active(context)
+            return self._finish(context)
+        except Exception as exc:
+            for phase in self._bulk_display["phases"].values():
+                phase["reason"] = str(exc)
+            try:
+                self._cleanup_active(context)
+            finally:
+                self.report({"ERROR"}, iface_("Re-capture failed: {error}").format(error=exc))
+                self._end_timer(context, {"CANCELLED"})
+            redraw_all_areas(context)
+            return {"CANCELLED"}
+
     def modal(self, context, event):
+        joint = getattr(self, '_joint_capture', None)
+        if joint is not None:
+            return self._modal_joint_capture(context, event)
         from ..core.capture_origin import owns_capture_job
         module = getattr(self, '_capture_module', None)
         if module is None or not owns_capture_job(module._capture_job, getattr(self, '_capture_token', None)):
@@ -1861,7 +2394,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
 
         try:
             if self._phase == self._PHASE_STATIC:
-                more, aborted, err = sd.advance_capture(context)
+                more, aborted, err = self._advance_phase(context, sd, sd.advance_capture)
                 if aborted:
                     return self._abort(context, err)
                 if not more:
@@ -1873,7 +2406,7 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                 redraw_all_areas(context)
                 return {"RUNNING_MODAL"}
             elif self._phase == self._PHASE_PIN:
-                more, aborted, err = pc.advance_pin_capture(context)
+                more, aborted, err = self._advance_phase(context, pc, pc.advance_pin_capture)
                 if aborted:
                     return self._abort(context, err)
                 if not more:
@@ -1886,12 +2419,21 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
                 return {"RUNNING_MODAL"}
             return self._finish(context)
         except Exception as exc:  # noqa: BLE001 — must restore state
+            phase = self._bulk_display["phases"].get(self._phase)
+            if phase:
+                phase["reason"] = str(exc)
             self._cleanup_active(context)
             redraw_all_areas(context)
             self.report({"ERROR"}, iface_("Re-capture failed: {error}").format(error=exc))
             return self._end_timer(context, {"CANCELLED"})
 
     def _cleanup_active(self, context):
+        joint = getattr(self, '_joint_capture', None)
+        if joint is not None:
+            self._joint_capture = None
+            self._phase = None
+            joint.close()
+            return
         from ..core.capture_origin import owns_capture_job
         module = getattr(self, '_capture_module', None)
         if module is None or not owns_capture_job(module._capture_job, getattr(self, '_capture_token', None)):
@@ -1907,6 +2449,9 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         self._phase = None
 
     def _abort(self, context, err):
+        phase = self._bulk_display["phases"].get(self._phase)
+        if phase and err:
+            phase["reason"] = str(err)
         self._cleanup_active(context)
         redraw_all_areas(context)
         if err:
@@ -1924,6 +2469,8 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
             parts.append(iface_("{count} object(s)").format(count=self._summary["objs"]))
         if self._summary["pins"]:
             parts.append(iface_("{count} pin(s)").format(count=self._summary["pins"]))
+        if self._summary.get("bone"):
+            parts.append(f'{self._summary["bone"]} bone bindings (preview)')
         target = ", ".join(parts) if parts else iface_("nothing")
         self.report({"INFO"}, iface_("Re-captured deformation for {target}").format(target=target))
         return self._end_timer(context, {"FINISHED"})
@@ -1932,6 +2479,10 @@ class SOLVER_OT_RecaptureAllDeformations(Operator):
         from ..core.capture_origin import detach_capture_timer
         self._capture_sampling_targets = None
         self._capture_ranges = None
+        for phase in self._bulk_display["phases"].values():
+            phase["active"] = False
+        if self._bulk_display.get("joint"):
+            self._bulk_display["joint"]["active"] = False
         detach_capture_timer(self, context)
         return retval
 
@@ -1972,9 +2523,8 @@ class SOLVER_OT_ClearAllDeformations(Operator):
         # clear" case) when no cache exists across the active groups.
         if is_bake_running() or is_capture_running() or is_pin_capture_running():
             return False
-        # Stateless and fast: a global static-deform-cache check (in-memory +
-        # one directory scan) instead of resolving every STATIC object by
-        # UUID and stat-ing its PC2 per redraw. The pin side is already cheap.
+        # The static predicate checks ownership only for existing PC2 files
+        # or in-memory arrays. Clear revalidates the caches when it runs.
         from ..core.pc2 import scene_has_static_deform_cache
         from .dynamics.pin_capture_ops import collect_pins_with_captured_anim
         return bool(
@@ -2173,7 +2723,7 @@ class SOLVER_OT_FetchData(AsyncOperator):
 
     def execute(self, context):
         if context.scene.get("ppf_single_bake_session_stale"):
-            self.report({"ERROR"}, iface_("Single Frame Bake committed the author scene; transfer it again before fetching animation from a new session."))
+            self.report({"ERROR"}, iface_("Baked results were kept and the previous simulation session expired; transfer again before fetching animation."))
             return {"CANCELLED"}
         try:
             stop_for_edit(context)
@@ -2407,6 +2957,8 @@ classes = (
     SOLVER_OT_DiscardSingleBakeRecovery,
     SOLVER_OT_RemoveStaleCaches,
     SOLVER_OT_RecaptureAllDeformations,
+    SOLVER_OT_CaptureBoneMotion,
+    SOLVER_OT_AbortBoneCapture,
     SOLVER_OT_ClearAllDeformations,
     SOLVER_OT_MigratePC2Folder,
     SOLVER_OT_UpdateParams,
@@ -2416,10 +2968,30 @@ classes = (
 
 
 def register():
+    bpy.types.WindowManager.ppf_capture_bones_in_batch = BoolProperty(
+        name="Include Bone Preview", description="Share frame evaluation with authored bone input checks. "
+        "Preview only; Transfer still evaluates live inputs", default=False, options={"SKIP_SAVE"},
+    )
+    bpy.types.WindowManager.ppf_capture_frame_batch = BoolProperty(
+        name="Batch capture by frame",
+        description=(
+            "On: sample Static and Pin in one timeline pass; errors stop capture. "
+            "Off: sample sequentially. Stateful scenes may differ; keep a project copy"
+        ),
+        default=False,
+        options={"SKIP_SAVE"},
+    )
     for cls in classes:
         _ppf_i18n.register_class(cls)
 
 
 def unregister():
+    from ..core.encoder.transfer_bone_stage import cancel as cancel_transfer_slice
+    cancel_transfer_slice()
+    from .dynamics.bone_capture import cancel_active
+    cancel_active()
+    del bpy.types.WindowManager.ppf_capture_bones_in_batch
+    _bulk_capture_display.clear()
+    del bpy.types.WindowManager.ppf_capture_frame_batch
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

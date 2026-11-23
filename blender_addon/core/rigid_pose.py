@@ -19,14 +19,18 @@ _busy = False
 _cache = {}
 _scene_cache_keys = {}
 _completion = {}
+_verified_playback = {}
+_capture_for_bake = None
 _completion_serial = 0
 
 
 def clear_pose_completion(scene=None):
     if scene is None:
         _completion.clear()
+        _verified_playback.clear()
     else:
         _completion.pop(scene.as_pointer(), None)
+        _verified_playback.pop(scene.as_pointer(), None)
 
 
 def pose_completion(scene):
@@ -41,6 +45,54 @@ def pose_completion(scene):
         return None
     return packet
 
+
+
+
+@contextmanager
+def capture_verified_playback_for_bake(scene, key, frame_index, digest):
+    global _capture_for_bake
+    previous = _capture_for_bake
+    _capture_for_bake = (scene.as_pointer(), key, frame_index, digest)
+    try:
+        yield
+    except BaseException:
+        _verified_playback.pop(scene.as_pointer(), None)
+        raise
+    finally:
+        _capture_for_bake = previous
+
+
+def _evaluated_packet_matrices(scene, packet, depsgraph):
+    rows = []
+    for name, session_uid, _arm_uuid, bone_name, _bone_uuid, _body_uuid, _kind, _expected in packet[9]:
+        arm = scene.objects.get(name)
+        if arm is None or arm.session_uid != session_uid:
+            return None
+        evaluated = arm.evaluated_get(depsgraph)
+        pb = evaluated.pose.bones.get(bone_name)
+        if pb is None:
+            return None
+        world = evaluated.matrix_world @ pb.matrix
+        rows.append(tuple(float(world[i][j]) for i in range(4) for j in range(4)))
+    return tuple(rows) if rows else None
+
+def verified_playback_matches(scene, key, frame_index, digest, depsgraph, receipt):
+    """Prove the last verified handler result survived later frame handlers."""
+    packet = pose_completion(scene)
+    proof = _verified_playback.pop(scene.as_pointer(), None)
+    if packet is None or proof is None:
+        return False
+    try:
+        if (proof[:4] != (packet[1], key, frame_index, digest)
+                or proof[6] != json.dumps(receipt, sort_keys=True, separators=(',', ':'))):
+            return False
+        path = _io_path(Path(key).parent / f'pose_{frame_index}.cbor')
+        stat = path.stat()
+        if (stat.st_size, stat.st_mtime_ns) != proof[4]:
+            return False
+        return _evaluated_packet_matrices(scene, packet, depsgraph) == proof[5]
+    except (OSError, ValueError, RuntimeError, ReferenceError, AttributeError):
+        return False
 
 def _publish_pose_completion(scene, receipt, pose, targets, plan):
     """Observer only: failed serialization must never roll back a committed pose."""
@@ -289,15 +341,19 @@ def _resolve_armatures(scene, receipt, *, current):
 
 def _targets(scene, receipt, *, current=True):
     from .fem_pose import binding_kind, FEM
+    from .encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
     arms=_resolve_armatures(scene,receipt,current=current)
     # Resolve once within this read-only call. No RNA reference survives the
     # call, so Edit-mode rebuilds/Undo and later author changes still revalidate.
     by_arm = {}
+    pmx_pairs_by_arm = {}
     for uid, arm in arms.items():
         by_uuid = {}
         for pb in arm.pose.bones:
             by_uuid.setdefault(pb.bone.ppf_bone_physics.bone_uuid, []).append(pb)
         by_arm[uid] = by_uuid
+        if current:
+            pmx_pairs_by_arm[uid] = parent_joint_pairs(arm)
     checked_transforms = set()
     targets = []
     for row in receipt["bindings"]:
@@ -306,11 +362,13 @@ def _targets(scene, receipt, *, current=True):
         if len(bones) != 1 or (current and (not bones[0].bone.ppf_bone_physics.enabled or bones[0].bone.ppf_bone_physics.body_uuid != row["body_uuid"])):
             raise ValueError("bone pose: author binding changed; transfer again")
         pb = bones[0]
-        has_physical_parent = (pb.bone.ppf_bone_physics.use_hierarchy_joint and pb.parent is not None
-                               and pb.parent.bone.ppf_bone_physics.enabled)
-        parent = pb.parent.bone.ppf_bone_physics.bone_uuid if has_physical_parent else None
-        if current and parent != row.get("parent_bone_uuid"):
-            raise ValueError("bone pose: parent binding changed")
+        if current:
+            has_physical_parent = (pb.bone.ppf_bone_physics.use_hierarchy_joint and pb.parent is not None
+                                   and pb.parent.bone.ppf_bone_physics.enabled
+                                   and effective_parent_joint_pair(pb.bone, pmx_pairs_by_arm[row["armature_uuid"]]) is None)
+            parent = pb.parent.bone.ppf_bone_physics.bone_uuid if has_physical_parent else None
+            if parent != row.get("parent_bone_uuid"):
+                raise ValueError("bone pose: parent binding changed")
         if current and any(c.mute is False for c in pb.constraints):
             raise ValueError(f"{pb.name}: disable pose constraints before applying physical frames")
         if current:
@@ -1098,6 +1156,7 @@ def _fem_parent_anchor_target(target, material_tail, parent_matrix, parent_rest_
 
 
 def _authored_flags(scene, targets, index=None):
+    from .encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
     records = _connect_records(scene)
     legacy = (index or {}).get(CONNECT_KEY) or {}
     flags = {}
@@ -1105,7 +1164,8 @@ def _authored_flags(scene, targets, index=None):
         record = (records.get(_armature_key(arm)) or {}).get(row['bone_uuid'])
         connected = _author_connection(records, legacy, arm, row, pb)
         connected = bool(pb.bone.use_connect) if connected is None else connected
-        connected = bool(connected and pb.bone.ppf_bone_physics.use_hierarchy_joint)
+        connected = bool(connected and pb.bone.ppf_bone_physics.use_hierarchy_joint
+                         and effective_parent_joint_pair(pb.bone, parent_joint_pairs(arm)) is None)
         if (connected and (not isinstance(record, dict) or 'inherit_scale' not in record)
                 and scene.get(CACHE_KEY) and pb.bone.inherit_scale == 'NONE'):
             raise ValueError('connected bone pose: legacy author inherit_scale is unknown: '+pb.name)
@@ -1303,6 +1363,8 @@ def _apply_in_scope(scene, receipt, pose, *, prepared=None):
                 flags = _authored_flags(scene, targets, item[1])
         _commit_pose_display(scene, targets, desired, diagnostics, plan, flags)
         _publish_pose_completion(scene, receipt, pose, targets, plan)
+        if item:
+            _scene_cache_keys.setdefault(scene.as_pointer(), set()).add(item[0])
     except BaseException:
         rollback = {}
         for arm, name, connected, _inherit, _basis in previous:
@@ -1724,10 +1786,60 @@ def migrate_bone_poses_on_save(*_args):
 
 
 @contextmanager
+def _preserve_author_start_pose():
+    """Keep an idle Pose Mode edit through the encoder's frame sampling."""
+    import bpy
+    from .encoder import resolve_start_frame_or_default
+    from .playback import is_playing, is_scrubbing
+
+    context = bpy.context
+    scene = context.scene
+    if (scene is None or context.mode != 'POSE' or scene.frame_subframe
+            or scene.frame_current != resolve_start_frame_or_default(scene)
+            or has_bone_pose_cache(scene) or _detached_display_pending(scene)
+            or is_playing(context) or is_scrubbing(context)):
+        yield
+        return
+    start = scene.frame_current
+    channels = [(pb, _capture_native_channels(pb))
+                for arm in context.objects_in_mode if arm.type == 'ARMATURE'
+                for pb in arm.pose.bones]
+
+    def restore(evaluated_scene, _depsgraph=None):
+        if (evaluated_scene != scene or scene.frame_current != start
+                or scene.frame_subframe):
+            return
+        changed = False
+        for pb, saved in channels:
+            if _capture_native_channels(pb) != saved:
+                _restore_native_channels(pb, saved)
+                changed = True
+        if changed:
+            context.view_layer.update()
+
+    handlers = bpy.app.handlers.frame_change_post
+    handlers.append(restore)
+    try:
+        yield
+    finally:
+        handlers.remove(restore)
+        restore(scene)
+
+
+@contextmanager
 def suspend_playback():
+    """Restore source bases while transfer samples authored motion."""
+    if _suspended:
+        yield
+        return
+    with _preserve_author_start_pose(), _suspend_playback():
+        yield
+
+
+@contextmanager
+def _suspend_playback():
     from .frame_time import set_scene_frame
     clear_pose_completion()
-    """Restore source bases while transfer samples authored motion."""
     import bpy
     from mathutils import Matrix
     global _suspended
@@ -1736,6 +1848,7 @@ def suspend_playback():
     try:
         if _suspended == 1:
             for scene in bpy.data.scenes:
+                had_cache = has_bone_pose_cache(scene)
                 item = _index(scene)
                 # The display matrices are captured BEFORE any Edit-mode work, so
                 # the pose that resumes after the suspension is the one the
@@ -1756,14 +1869,10 @@ def suspend_playback():
                     restore_authored_connections(scene, index, targets)
                     for row, _arm, pb in targets:
                         _restore_author_pose(pb, index, row["bone_uuid"])
-                else:
-                    # NO USABLE EXTERNAL INDEX. A live Transfer samples the rig
-                    # right now, and the durable local records are the authored
-                    # state, so they are restored here as well: otherwise the
-                    # display pose would be encoded as if it were the source.
-                    # Nothing is recorded for restoration, because there is no
-                    # display pose left to resume from.
-                    restore_records_now(scene)
+                elif not had_cache and not _restore_detached_display(scene):
+                    # Recovery records can outlive playback. Reusing them on
+                    # an already-authored rig would replace newer pose edits.
+                    continue
                 set_scene_frame(scene, scene.frame_current, scene.frame_subframe)
         yield
     finally:
@@ -1803,10 +1912,23 @@ def bone_pose_frame_change(scene, _depsgraph=None):
         n = scene.frame_current - receipt["start_frame"]
         if scene.frame_subframe or str(n) not in index["frames"]:
             return  # Missing downloaded frames are not generated or duplicated.
-        raw = _io_path(Path(key).parent / f"pose_{n}.cbor").read_bytes()
-        if hashlib.sha256(raw).hexdigest() != index["frames"][str(n)]:
+        path = _io_path(Path(key).parent / f"pose_{n}.cbor")
+        requested = _capture_for_bake == (scene.as_pointer(), key, n, index["frames"][str(n)])
+        before = path.stat() if requested else None
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != index["frames"][str(n)]:
             raise ValueError("bone pose: cached frame digest mismatch")
         _apply(scene, receipt, _load(raw))
+        if requested:
+            import bpy
+            packet = pose_completion(scene)
+            after = path.stat()
+            if packet is not None and (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                bpy.context.view_layer.update()
+                matrices = _evaluated_packet_matrices(scene, packet, bpy.context.evaluated_depsgraph_get())
+                if matrices is not None:
+                    _verified_playback[scene.as_pointer()] = (packet[1], key, n, digest, (after.st_size, after.st_mtime_ns), matrices, json.dumps(receipt, sort_keys=True, separators=(',', ':')))
     except Exception as exc:
         from ..models.console import console
         console.write(f"bone pose playback: {exc}")
@@ -1846,19 +1968,16 @@ def flush_cached_refresh():
             _reevaluate_current_frame(scene)
     return None
 
+def _detached_display_pending(scene):
+    return bool(_scene_cache_keys.get(scene.as_pointer()))
+
+
 def _restore_detached_display(scene):
-    if scene.get(CACHE_KEY):
-        return
-    records = _connect_records(scene)
-    pending = bool(_scene_cache_keys.get(scene.as_pointer()))
-    for arm in (obj for obj in scene.objects if obj.type == 'ARMATURE'):
-        for entry in (records.get(_armature_key(arm)) or {}).values():
-            if isinstance(entry, dict) and 'inherit_scale' in entry:
-                bone = arm.data.bones.get(entry.get('name', ''))
-                pending = pending or (bone is not None and bone.inherit_scale != entry['inherit_scale'])
-    if pending:
-        restore_records_now(scene)
-        _scene_cache_keys.pop(scene.as_pointer(), None)
+    if scene.get(CACHE_KEY) or not _detached_display_pending(scene):
+        return False
+    restore_records_now(scene)
+    _scene_cache_keys.pop(scene.as_pointer(), None)
+    return True
 
 
 def bone_pose_undo_redo(*_args):

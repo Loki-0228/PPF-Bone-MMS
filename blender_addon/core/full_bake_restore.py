@@ -84,12 +84,83 @@ def _validate_full_source_graph_proofs(tx):
         copy = dict(proof.items());copy['owners'] = rows;proofs.append(copy)
     if len(matched)!=len(created):raise ValueError('Mesh Key original graph proof is missing')
     view = dict(tx.items());view['source_graph_proofs'] = proofs
-    single._validate_source_graph_proofs(view)
+    single._validate_source_graph_proofs(view, original_meshes=_original_meshes(tx))
+
+
+def _original_meshes(tx):
+    """Bind detached originals to the exact pre-bake Mesh and Key IDs."""
+    originals = {}
+    for row in tx.get('items', []):
+        if not row.get('retains_original_mesh'):
+            continue
+        obj, backup = row.get('obj'), row.get('backup')
+        key = row.get('original_mesh_key')
+        if (obj is None or not isinstance(backup, bpy.types.Mesh)
+                or key is None or backup.shape_keys != key
+                or obj.data != row.get('data') or obj.data == backup
+                or obj in originals):
+            raise ValueError('Original mesh or its working bake binding changed; recovery retained')
+        originals[obj] = backup
+    return originals
+
+
+def prepare_working_mesh(obj, entry):
+    """Create the bake output without touching the original mesh or its Key."""
+    row = entry['original_mesh_row']
+    source = row['backup']
+    if obj != row['obj'] or obj.data != source or source.shape_keys != row['original_mesh_key']:
+        raise ValueError('Original mesh changed before preparing the bake output')
+    working = source.copy()
+    if working.shape_keys is None or working.shape_keys == source.shape_keys:
+        if working.users == 0:
+            bpy.data.meshes.remove(working)
+        raise ValueError('Could not create an independent bake mesh')
+    try:
+        temporary = bpy.data.objects.new("PPF bake mesh preparation", working)
+        try:
+            temporary.shape_key_clear()
+        finally:
+            bpy.data.objects.remove(temporary)
+        if working.shape_keys is not None:
+            raise ValueError('Could not clear the copied mesh shape keys')
+        entry['working_base_signature'] = data_signature(working, legacy=False)
+    except BaseException:
+        if working.users == 0:
+            bpy.data.meshes.remove(working)
+        raise
+    row['data'] = working
+    obj.data = working
+
+
+def working_mesh_unchanged(entry):
+    row = entry['original_mesh_row']
+    working = row['data']
+    obj = row.get('obj')
+    return (obj is not None and obj.data == working and working != row['backup']
+            and data_signature(working, include_shape_keys=False, legacy=not entry.get('working_base_signature', '').startswith(('mesh-v2:', 'mesh-v3:')), compact_version=2 if entry.get('working_base_signature', '').startswith('mesh-v2:') else 3) == entry.get('working_base_signature'))
+
+
+def rollback_working_mesh(row):
+    """Rebind only while the transaction still owns the object binding."""
+    source, obj = row['backup'], row.get('obj')
+    if obj is not None and obj.data == row['data'] and obj.data != source:
+        obj.data = source
+    if obj is not None and obj.data == source:
+        source.use_fake_user = row['original_mesh_fake_user']
 
 
 def begin(scene, queue):
+    steps = begin_steps(scene, queue)
+    try:
+        while True:
+            next(steps)
+    except StopIteration as completed:
+        return completed.value
+
+
+def begin_steps(scene, queue):
     rows=[]
-    try:return _begin(scene,queue,rows)
+    try:return (yield from _begin(scene,queue,rows))
     except BaseException:
         discard_pending({'items':rows})
         raise
@@ -303,20 +374,29 @@ def _begin(scene, queue, rows):
     from .uuid_registry import get_object_by_uuid
     if available(scene):raise ValueError('请先恢复或保留上一次完整烘焙。')
     bone_arms=single._validate_bone_source_snapshots([e for e in queue if e['obj_type']=='BONE'])
+    yield
     owners,proofs,graph=single._preflight_source_owners([get_object_by_uuid(e['obj_uuid']) for e in queue if e['obj_type'] in {'MESH','CURVE'}]+bone_arms)
+    yield
     actions=single.source_action_flags(get_object_by_uuid(e['obj_uuid']) for e in queue if e['obj_type'] in {'MESH','CURVE'})
     for entry in queue:
         if entry['obj_type'] not in {'MESH','CURVE'}:continue
         obj=get_object_by_uuid(entry['obj_uuid'])
         if obj is None:raise ValueError('烘焙对象已删除。')
-        single._recheck_source_owners(owners,proofs,graph)
-        backup=obj.data.copy();backup.use_fake_user=True
+        retain_original = bool(entry.get('use_working_mesh'))
+        backup = obj.data if retain_original else obj.data.copy()
+        original_fake_user = backup.use_fake_user
+        backup.use_fake_user=True
         action=obj.animation_data.action if obj.animation_data else None
         was_fake=actions.get(action.as_pointer(),False) if action else False
         row=dict(obj=obj,data=obj.data,backup=backup,mods=[dict(name=m.name,view=m.show_viewport,render=m.show_render) for m in obj.modifiers])
         if action:row['action']=action;row['action_was_fake']=was_fake
         rows.append(row)
-        key_binding=_capture_source_key_binding(obj,backup)
+        if retain_original:
+            row['retains_original_mesh'] = True
+            row['original_mesh_key'] = backup.shape_keys
+            row['original_mesh_fake_user'] = original_fake_user
+            entry['original_mesh_row'] = row
+        key_binding=None if retain_original else _capture_source_key_binding(obj,backup)
         if key_binding is not None:row['key_source_binding']=key_binding
         curve_binding=_capture_curve_source_binding(obj,backup)
         if curve_binding is not None:row['curve_source_binding']=curve_binding
@@ -331,7 +411,8 @@ def _begin(scene, queue, rows):
         if action:row['action']=action;row['action_was_fake']=was_fake
         slot=single._slot(obj)
         if slot:row['slot_handle']=slot[0];row['slot_identifier']=slot[1]
-        row['source_signature']=data_signature(backup)
+        row['source_signature']=_source_mesh_signature(row)
+        yield
     from .facade import runner
     from . import recovery_anim_graph
     graphs=[graph]
@@ -340,6 +421,8 @@ def _begin(scene, queue, rows):
         for snap in entry.get('snapshots',[]):
             if 'source_graph_proof' not in snap:raise ValueError('骨骼动画依赖证明缺失；未提交烘焙。')
             graphs.append(snap['source_graph_proof'])
+    # The backup loop runs synchronously and only creates recovery copies.
+    # Check the full source set once before handing it to the bake writer.
     single._recheck_source_owners(owners,proofs,graph)
     return dict(working_action_signature_schema=2, source_action_proof_schema=2, source_action_proofs=proofs, source_graph_proof_schema=2, source_graph_proofs=graphs, items=rows, groups=single._group_bindings(scene),
                 fetched=get_addon_data(scene).state.convert_fetched_frames_to_list(),
@@ -392,16 +475,120 @@ def _author_layers(data):
     return result
 
 
-def data_signature(data):
+def _animated_shape_paths(key):
+    if key.animation_data is None:
+        return set()
+    from ..ui.dynamics.bake_ops import _single_animation_channels
+    return {curve.data_path for _, curve in _single_animation_channels(key) if not curve.mute} | {
+        curve.data_path for curve in key.animation_data.drivers if not curve.mute
+    }
+
+
+def _shape_settings(key, animated):
+    properties = _rna_values(key)
+    if 'eval_time' in animated:
+        properties.pop('eval_time', None)
+    blocks = []
+    for block in key.key_blocks:
+        settings = _rna_values(block)
+        if block.path_from_id('value') in animated:
+            settings.pop('value', None)
+        blocks.append({'properties': settings, 'relative': block.relative_key.name if block.relative_key else None,
+                       'custom': _custom_values(block)})
+    return {'properties': properties, 'custom': {k: _plain_value(key[k]) for k in key.keys()}, 'blocks': blocks}
+
+
+def _source_mesh_signature(row, expected=None):
+    backup = row['backup']
+    return data_signature(backup, source_shape_graph=bool(row.get('retains_original_mesh')), legacy=expected is not None and not expected.startswith(('mesh-v2:', 'mesh-v3:')), compact_version=2 if expected and expected.startswith('mesh-v2:') else 3)
+
+
+def _bulk_fingerprint(collection, field, code, width=1):
+    """Return a compact exact fingerprint of a native RNA collection field."""
+    from array import array
+    import hashlib
+    values = array(code, [0]) * (len(collection) * width)
+    collection.foreach_get(field, values)
+    return [len(collection), width, code, hashlib.sha256(values.tobytes()).hexdigest()]
+
+
+def _bulk_attribute_values(attribute):
+    data = attribute.data
+    if not data:
+        return []
+    sample = data[0]
+    fields = _rna_values(sample)
+    result = {}
+    try:
+        for name, value in fields.items():
+            prop = sample.bl_rna.properties[name]
+            if prop.type not in {'FLOAT', 'INT', 'BOOLEAN'}:
+                raise ValueError('unsupported attribute field')
+            code = {'FLOAT': 'f', 'INT': 'i', 'BOOLEAN': 'b'}[prop.type]
+            width = len(value) if isinstance(value, list) else 1
+            result[name] = _bulk_fingerprint(data, name, code, width)
+        return result
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return [_rna_values(item) for item in data]
+
+
+def mesh_author_snapshot(data):
+    """Capture mesh author metadata with native bulk reads when supported."""
+    return {'properties': _rna_values(data),
+            'materials': [_plain_value(m) for m in data.materials],
+            'custom': {k: _plain_value(data[k]) for k in data.keys()},
+            'attributes': [(a.name, a.data_type, a.domain, _bulk_attribute_values(a)) for a in data.attributes],
+            'uv_layers': [(u.name, u.active_render, u.active_clone) for u in data.uv_layers],
+            'polygons': [_bulk_fingerprint(data.polygons, 'material_index', 'i'),
+                         _bulk_fingerprint(data.polygons, 'use_smooth', 'b')],
+            'edges': _bulk_fingerprint(data.edges, 'use_seam', 'b'),
+            'weights': [[(g.group, g.weight) for g in v.groups] for v in data.vertices]}
+
+
+def _bulk_mesh_topology(data):
+    return [len(data.vertices), _bulk_fingerprint(data.edges, 'vertices', 'i', 2),
+            _bulk_fingerprint(data.loops, 'vertex_index', 'i'),
+            _bulk_fingerprint(data.polygons, 'loop_start', 'i'),
+            _bulk_fingerprint(data.polygons, 'loop_total', 'i')]
+
+
+def _compact_mesh_signature(data, shape, animated, *, version=3):
+    """Stream mesh coordinates in native batches; retain existing metadata checks."""
+    import hashlib
+    from array import array
+    digest = hashlib.sha256()
+    def part(value):
+        payload = json.dumps(value, sort_keys=True, ensure_ascii=True).encode('utf-8')
+        digest.update(len(payload).to_bytes(8, 'big'))
+        digest.update(payload)
+    def coords(collection):
+        values = array('f', [0.0]) * (len(collection) * 3)
+        collection.foreach_get('co', values)
+        digest.update(len(values).to_bytes(8, 'big'))
+        digest.update(values.tobytes())
+    part(_bulk_mesh_topology(data) if version == 3 else single._mesh_topology(data))
+    coords(data.vertices)
+    part(len(shape.key_blocks) if shape else 0)
+    if shape:
+        for block in shape.key_blocks:
+            part(block.name)
+            coords(getattr(block, 'points', block.data))
+    part(single._action_signature(shape) if shape else '')
+    part(_shape_settings(shape, animated) if shape else {})
+    part(mesh_author_snapshot(data) if version == 3 else _author_layers(data))
+    return f'mesh-v{version}:' + digest.hexdigest()
+
+
+def data_signature(data, *, source_shape_graph=False, include_shape_keys=True, legacy=True, compact_version=3):
     if isinstance(data,bpy.types.Mesh):
-        shape=data.shape_keys
+        shape=data.shape_keys if include_shape_keys else None
+        animated = _animated_shape_paths(shape) if shape and source_shape_graph else ()
+        if not legacy:
+            return _compact_mesh_signature(data, shape, animated, version=compact_version)
         return json.dumps([single._mesh_topology(data),[list(v.co) for v in data.vertices],
             [[k.name,[list(v.co) for v in k.data]] for k in shape.key_blocks] if shape else [],
             single._action_signature(shape) if shape else '',
-            {'properties':_rna_values(shape),'custom':{k:_plain_value(shape[k]) for k in shape.keys()},
-             'blocks':[{'properties':_rna_values(k),'relative':k.relative_key.name if k.relative_key else None,
-                        'custom':_custom_values(k)}
-                       for k in shape.key_blocks]} if shape else {},_author_layers(data)],sort_keys=True)
+            _shape_settings(shape, animated) if shape else {},_author_layers(data)],sort_keys=True)
     rows=[]
     for s in data.splines:
         rows.append([s.type,[[list(v.co),list(v.handle_left),list(v.handle_right),v.handle_left_type,v.handle_right_type] for v in s.bezier_points]
@@ -469,6 +656,11 @@ def _validated_commit_bindings(queue):
 
 
 def preflight_sources(tx, queue):
+    for _ in preflight_source_steps(tx, queue):
+        pass
+
+
+def preflight_source_steps(tx, queue):
     """Read-only source admission before any target is finalized.
 
     Plan permitted writer bindings on independent row dictionaries only. Keep
@@ -477,6 +669,7 @@ def preflight_sources(tx, queue):
     bones=[entry for entry in queue if entry['obj_type']=='BONE']
     for entry in bones:single._validate_bone_commit_snapshot(tx,entry)
     single._validate_bone_source_snapshots(bones)
+    yield
     bindings=_validated_commit_bindings(queue)
     view=dict(tx.items());rows=[]
     for original in tx.get('items',[]):
@@ -520,8 +713,10 @@ def commit(scene, tx, queue):
     scene.frame_set(scene.frame_current,subframe=scene.frame_subframe)
     bpy.context.view_layer.update()
     bone=next((e for e in queue if e['obj_type']=='BONE'),None)
-    tx['bone']=single._bone_row(bone) if bone else {}
+    tx['bone']=single._bone_row(bone, compact=True) if bone else {}
     relevant=single._recovery_owners([r['obj'] for r in tx['items']]+[r['arm'] for r in tx['bone'].get('arms',[])])
+    for backup in _original_meshes(tx).values():
+        relevant.extend((backup, backup.shape_keys))
     tx['source_action_proofs']=[p for p in tx['source_action_proofs'] if p['obj'] in relevant]
     for row in tx['bone'].get('arms', []):
         row['static_scale_proof_schema']=1
@@ -535,13 +730,28 @@ def commit(scene, tx, queue):
                 and _is_zero_curve_cache(row.get('cache_path'), _curve_point_count(obj))):
             row['curve_no_output_schema'] = 1
             row['curve_no_output_points'] = _curve_point_count(obj)
-        row['signature']=data_signature(obj.data)
+        row['signature']=data_signature(obj.data, legacy=False)
         row['object_action']=single._action_signature(obj)
         if obj.animation_data and obj.animation_data.action:row['current_action']=obj.animation_data.action
         row['mod_signatures']=[single._modifier_signature(m) for m in obj.modifiers]
     tx['validation_frame']=scene.frame_current
     tx['validation_subframe']=scene.frame_subframe
-    scene[KEY]=tx
+    # Bones now follow the baked Action. Owned rigid proxy display must leave
+    # the old simulation cache at the same transaction boundary.
+    from . import bake_proxy_display
+    proxy_rows = bake_proxy_display.suspend(scene, bone) if bone and bone.get('committed') else []
+    if proxy_rows:
+        tx['proxy_display'] = proxy_rows
+    try:
+        scene[KEY]=tx
+    except BaseException:
+        if proxy_rows:
+            bake_proxy_display.restore(scene, proxy_rows)
+            tx.pop('proxy_display', None)
+        raise
+    if proxy_rows:
+        from ..ui import bone_overlay
+        bone_overlay._invalidate_snapshots()
     get_addon_data(scene).state.clear_fetched_frames()
     from .facade import runner
     from .effects import DoClearAnimation
@@ -570,7 +780,12 @@ def _validate_current_key_graph(tx):
 
 def _validate_backup_key_graph(tx):
     """Do not restore or release an uncertified backup Key animation graph."""
+    originals = _original_meshes(tx)
     for row in tx.get('items', []):
+        if row.get('obj') in originals:
+            # An exact retained original is verified against the source graph
+            # and is never released as a generated backup.
+            continue
         backup = row.get('backup')
         key = getattr(backup, 'shape_keys', None) if backup is not None else None
         ad = key.animation_data if key is not None else None
@@ -590,7 +805,7 @@ def _validate_backup_source_signatures(tx):
         backup=row.get('backup');expected=row.get('source_signature')
         if backup is None or not isinstance(expected,str) or not expected:
             raise ValueError('原始备份或数据指纹缺失；未修改场景。')
-        if data_signature(backup)!=expected:
+        if _source_mesh_signature(row, expected)!=expected:
             raise ValueError('原始备份数据或作者动画已改变；未进入恢复或切换帧。')
 
 
@@ -599,6 +814,9 @@ def _validation_backup_signatures(tx):
     from .utils import get_id_fcurves
     result = []
     for row in tx['items']:
+        if row['source_signature'].startswith(('mesh-v2:', 'mesh-v3:')):
+            result.append(row['source_signature'])
+            continue
         expected = json.loads(row['source_signature'])
         backup = row['backup']
         binding = row.get('curve_source_binding')
@@ -631,7 +849,7 @@ def _validation_backup_signatures(tx):
 
 
 def restore(scene):
-    from . import bone_bake
+    from . import bake_proxy_display, bone_bake
     frame,sub=scene.frame_current,scene.frame_subframe
     tx=scene.get(KEY)
     if not tx:raise ValueError('没有可恢复的完整烘焙。')
@@ -648,6 +866,7 @@ def restore(scene):
         if row.get('arm') is not None:single._validate_static_scales(row)
     _validate_backup_source_signatures(tx)
     validation_signatures = _validation_backup_signatures(tx)
+    proxy_flags = bake_proxy_display.snapshot(scene, tx.get('proxy_display', []))
     saved_tx=tx.to_dict()
     objects=[]
     arms=[]
@@ -683,6 +902,14 @@ def restore(scene):
                 for name,basis in bases.items():
                     if name in arm.pose.bones:arm.pose.bones[name].matrix_basis=basis
             except Exception as rollback_error:errors.append(str(rollback_error))
+        for proxy, filepath, view, render in proxy_flags:
+            try:
+                mod = proxy.modifiers.get(pc2.MODIFIER_NAME)
+                if mod is None or mod.filepath != filepath:
+                    raise ValueError('Baked rigid proxy cache changed during Restore')
+                mod.show_viewport, mod.show_render = view, render
+            except Exception as rollback_error:
+                errors.append(str(rollback_error))
         if bone_key:scene[rigid_pose.CACHE_KEY]=bone_key
         elif rigid_pose.CACHE_KEY in scene:del scene[rigid_pose.CACHE_KEY]
         state.clear_fetched_frames();state.fetch_frames_from_list(fetched)
@@ -700,10 +927,14 @@ def _restore(scene, validation_signatures):
     tx=scene.get(KEY)
     if not tx:raise ValueError('没有可恢复的完整烘焙。')
     if tx.get('invalidated'):raise ValueError('代理几何已改变，不能恢复旧缓存。')
-    scene.frame_set(tx['validation_frame'],subframe=tx['validation_subframe'])
-    bpy.context.view_layer.update()
-    single._validate_source_action_proofs(tx,permitted_bindings=_validated_restore_key_bindings(tx)+_validated_restore_curve_bindings(tx))
-    _validate_full_source_graph_proofs(tx)
+    if (scene.frame_current, scene.frame_subframe) != (tx['validation_frame'], tx['validation_subframe']):
+        # Frame evaluation may run author handlers: recheck source proofs after it.
+        # At the receipt frame no evaluation is needed, so restore's immediately
+        # preceding full source checks remain valid in this synchronous call.
+        scene.frame_set(tx['validation_frame'],subframe=tx['validation_subframe'])
+        bpy.context.view_layer.update()
+        single._validate_source_action_proofs(tx,permitted_bindings=_validated_restore_key_bindings(tx)+_validated_restore_curve_bindings(tx))
+        _validate_full_source_graph_proofs(tx)
     if single._group_bindings(scene)!=tx['groups']:raise ValueError('物理组已改绑，未覆盖当前工程。')
     single._validate_proxy_snapshot(tx.get('proxies',[]))
     for index,row in enumerate(tx['items']):
@@ -711,13 +942,13 @@ def _restore(scene, validation_signatures):
         if obj is None or backup is None or obj.data!=row['data']:raise ValueError('烘焙对象或数据已替换，未覆盖当前工程。')
         if 'action' in row and row.get('action') is None:raise ValueError('原物体动画已删除，未修改场景。')
         if not single._valid_action_slot(row.get('action'),row):raise ValueError('原物体动画槽已删除，未修改场景。')
-        if data_signature(backup)!=validation_signatures[index]:raise ValueError('原始数据或作者动画已改变，未修改场景。')
+        if _source_mesh_signature(row, validation_signatures[index])!=validation_signatures[index]:raise ValueError('原始数据或作者动画已改变，未修改场景。')
         if row.get('cache_path') and not __import__('os').path.isfile(row['cache_path']):raise ValueError('原模拟缓存已被删除，未修改当前工程。')
         if row.get('cache_path'):
             expected=row.get('cache_sha256')
             if not expected:raise ValueError('旧恢复记录没有缓存内容指纹，无法安全恢复；原烘焙与记录已保留。')
             if _cache_digest(row['cache_path'])!=expected:raise ValueError('原模拟缓存内容已改变，未覆盖当前工程。')
-        if data_signature(obj.data)!=row['signature'] or single._action_signature(obj)!=row['object_action']:
+        if data_signature(obj.data, legacy=not row['signature'].startswith(('mesh-v2:', 'mesh-v3:')), compact_version=2 if row['signature'].startswith('mesh-v2:') else 3)!=row['signature'] or single._action_signature(obj)!=row['object_action']:
             raise ValueError('烘焙后对象或动画已编辑，未覆盖作者修改。')
         action=obj.animation_data.action if obj.animation_data else None
         if action!=row.get('current_action'):raise ValueError('烘焙后动画已改绑，未覆盖作者修改。')
@@ -735,12 +966,16 @@ def _restore(scene, validation_signatures):
         if arm is None or any(name not in arm.pose.bones or arm.data.bones[name].ppf_bone_physics.bone_uuid!=uid for name,uid in row['bone_ids'].items()):raise ValueError('目标骨骼已删除或改绑，未修改场景。')
         if 'action' in row and row.get('action') is None:raise ValueError('原骨骼动画已删除，未修改场景。')
         if not single._valid_action_slot(row.get('action'),row):raise ValueError('原骨骼动画槽不可用，未修改场景。')
-        if arm is None or not arm.animation_data or arm.animation_data.action!=row.get('baked_action') or single._action_signature(arm)!=row['baked_signature']:
+        if arm is None or not arm.animation_data or arm.animation_data.action!=row.get('baked_action') or single._action_signature(arm, compact=row['baked_signature'].startswith('curves-v3:'))!=row['baked_signature']:
             raise ValueError('烘焙后骨骼动画已修改，未覆盖作者修改。')
         single._validate_static_scales(row)
+    from . import bake_proxy_display
+    proxy_rows = tx.get('proxy_display', [])
+    bake_proxy_display.validate(scene, proxy_rows)
     # Everything is admitted before any source data is reassigned.
     for row in tx['items']:
-        obj=row['obj'];obj.data=row['backup'];row['backup'].use_fake_user=False
+        obj=row['obj'];obj.data=row['backup']
+        row['backup'].use_fake_user=bool(row.get('original_mesh_fake_user', False))
         if row.get('action') is not None or obj.animation_data is not None:
             single._assign(obj,row.get('action'),single._slot_row(row))
         if row.get('action'):row['action'].use_fake_user=row['action_was_fake']
@@ -752,6 +987,10 @@ def _restore(scene, validation_signatures):
         for name,values in row['basis'].items():
             if name not in arm.pose.bones:raise ValueError('目标骨骼已删除。')
             arm.pose.bones[name].matrix_basis=Matrix([values[i:i+4] for i in range(0,16,4)])
+    if proxy_rows:
+        bake_proxy_display.restore(scene, proxy_rows)
+        from ..ui import bone_overlay
+        bone_overlay._invalidate_snapshots()
     if tx['bone_key']:scene[rigid_pose.CACHE_KEY]=tx['bone_key']
     state=get_addon_data(scene).state;state.clear_fetched_frames();state.fetch_frames_from_list(list(tx['fetched']))
     from .facade import runner
@@ -837,6 +1076,8 @@ def _keep_curve_outputs(scene, tx):
             if legacy:obj[curve_output.LEGACY_DETACHED_KEY]=key
             else:curve_output.mark_detached(obj)
             pc2.unload_curve_cache(key)
+        for source in _original_meshes(tx).values():
+            source.use_fake_user = True
         scene['ppf_single_bake_session_stale']=True
         del scene[KEY]
     except BaseException as exc:
@@ -871,8 +1112,8 @@ def _keep_curve_outputs(scene, tx):
 def discard(scene):
     tx=scene.get(KEY)
     if tx:single._validate_restore_ownership(scene, tx)
-    if tx:_validate_backup_key_graph(tx)
     if tx and any(row.get('obj') is not None and row['obj'].type == 'CURVE' for row in tx.get('items', [])):
+        _validate_backup_key_graph(tx)
         return _keep_curve_outputs(scene, tx)
     frame,sub=scene.frame_current,scene.frame_subframe
     try:return _discard(scene)
@@ -893,20 +1134,24 @@ def _discard(scene):
             from .uuid_registry import resolve_assigned
             obj=resolve_assigned(group.assigned_objects[i])
             if obj is not None and obj.as_pointer() in targets:group.assigned_objects.remove(i)
+    # The recovery record may be the last user of an original Action. Keep its
+    # datablock alive after consuming the record, including old proof schemas.
+    source_actions=[row.get('action') for row in tx.get('items', [])]
+    source_actions.extend(row.get('action') for row in tx.get('bone', {}).get('arms', []))
+    source_actions.extend(row.get('action') for row in tx.get('source_action_proofs', []))
+    for action in source_actions:
+        if isinstance(action, bpy.types.Action):action.use_fake_user=True
     for row in tx['items']:
+        # Keep must not consume the retained author graph merely to release a
+        # disposable snapshot. Preserve every backup, including legacy rows
+        # whose Action proofs would require rebuilding very large JSON.
         if row.get('backup'):
-            row['backup'].use_fake_user=not single._release_backup_safe(scene,tx,row['backup'],own_key=KEY)
+            row['backup'].use_fake_user=True
         obj=row.get('obj')
         if obj is None:continue
-        unchanged=(obj.data==row['data'] and data_signature(obj.data)==row['signature'] and single._action_signature(obj)==row['object_action'])
-        if obj.type=='CURVE':
-            if unchanged:
-                from .curve_output import mark_detached
-                mark_detached(obj)
-        else:
-            mod=obj.modifiers.get(pc2.MODIFIER_NAME)
-            expected=next((signature for signature in row['mod_signatures'] if json.loads(signature).get('name')==pc2.MODIFIER_NAME),None)
-            if mod is not None and not mod.show_viewport and expected is not None and single._modifier_matches(mod,expected,row.get('cache_path')):obj.modifiers.remove(mod)
+        mod=obj.modifiers.get(pc2.MODIFIER_NAME)
+        expected=next((signature for signature in row['mod_signatures'] if json.loads(signature).get('name')==pc2.MODIFIER_NAME),None)
+        if mod is not None and not mod.show_viewport and expected is not None and single._modifier_matches(mod,expected,row.get('cache_path')):obj.modifiers.remove(mod)
     scene['ppf_single_bake_session_stale']=True
     del scene[KEY]
 
@@ -921,5 +1166,9 @@ def suspend_object(obj):
 
 def discard_pending(tx, *, restore_source_flags=True):
     for row in tx.get('items',[]):
-        single.release_backup(row.get('backup'))
+        if row.get('retains_original_mesh'):
+            if row.get('obj') is not None and row['obj'].data == row['backup']:
+                row['backup'].use_fake_user = row['original_mesh_fake_user']
+        else:
+            single.release_backup(row.get('backup'))
         if restore_source_flags and row.get('action'):row['action'].use_fake_user=row['action_was_fake']

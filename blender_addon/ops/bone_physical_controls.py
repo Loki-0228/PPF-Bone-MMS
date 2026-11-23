@@ -2,6 +2,7 @@
 import copy,json,uuid,math
 import bpy
 from ..core.bone_physical_units import CHANNELS,to_display,to_si,linear_constants,resolved_channels,trusted_build
+from ..core.bone_restoring_preview import angular_constants, angular_metrics, angular_input_signature, angular_mass_pending
 from ..models import restoring_curves as curves
 from .restoring_curve_operators import read_state,write_state
 
@@ -9,28 +10,59 @@ from .restoring_curve_operators import read_state,write_state
 # from a property callback, panel draw, or the selection timer.
 _refresh_depth=0
 _refresh_key=None
+_AUTO_PREVIEW_LABEL='代理惯量预览'
+_AUTO_MASS_PENDING='等待有效代理惯量'
 
 
 def _author_key(context,bone):
     s=bone.ppf_bone_physics;author=context.scene.ppf_restoring_curves
     return (context.scene.as_pointer(),bone.as_pointer(),s.bone_uuid,s.joint_uuid,
-            author.mode,author.document_json,tuple(s.angular_stiffness),tuple(s.angular_damping),s.anchor_stiffness)
+            author.mode,author.document_json,tuple(s.angular_stiffness),tuple(s.angular_damping),
+            s.anchor_stiffness,s.angular_restoring_mode,s.mmd_auto_epoch,curves.mmd_automatic_angular_channels(s))
+
+
+def _mmd_auto_channels(context, bone, state):
+    if state['mode']=='LEGACY' and state['document'] is not None:
+        return ()
+    channels=curves.mmd_automatic_angular_channels(bone.ppf_bone_physics)
+    if not channels:
+        return ()
+    from ..models.bone_bindings import active_armature, has_physical_joint_parent
+    arm=active_armature(context)
+    return channels if arm is not None and has_physical_joint_parent(bone, arm=arm) else ()
+
+
+def _preview_metrics(context, bone):
+    from ..models.bone_bindings import active_armature
+    return angular_metrics(context, active_armature(context), bone)
 
 
 def refresh(context,bone):
+    return _refresh(context, bone, _preview_metrics(context, bone))
+
+
+def _refresh(context,bone,metrics):
     global _refresh_depth
     _refresh_depth+=1
     try:
         owner,state=_initialize(context,bone)
         s=bone.ppf_bone_physics; available=[]; labels=[]; custom=[]
+        auto_channels=_mmd_auto_channels(context, bone, state)
         for index,channel in enumerate(CHANNELS):
             saved=_channel_state(state,s.joint_uuid,channel);value=None
-            if state['mode']=='LEGACY' or saved is None or not saved['binding']['enabled']:
+            implicit=saved is None and channel in auto_channels
+            if implicit:
+                saved=curves.mmd_automatic_angular_curve(s.joint_uuid, channel, frequency_hz=curves.mmd_automatic_frequency(s))
+            if not implicit and (state['mode']=='LEGACY' or saved is None or not saved['binding']['enabled']):
                 value=(s.anchor_stiffness,0.) if channel=='anchor' else (s.angular_stiffness[index],s.angular_damping[index])
                 label='固定 SI（旧线性）'
             elif saved['binding']['mode']=='ABSOLUTE_SI':
                 value=linear_constants(saved['table'],saved['binding']['damping'])
                 label='固定 SI' if value is not None else '自定义曲线'
+            elif index < 3:
+                value=angular_constants(metrics[index] if metrics is not None else None,saved)
+                label=(_AUTO_PREVIEW_LABEL if value is not None else
+                       '自动自定义曲线' if linear_constants(saved['table'],0.) is None else _AUTO_MASS_PENDING)
             else:
                 from ..core.bone_physical_units import display_auto_value
                 value=display_auto_value(context,s.joint_uuid,channel,saved)
@@ -43,34 +75,57 @@ def refresh(context,bone):
         owner.physical_channel_labels=json.dumps(labels,ensure_ascii=False)
         owner.physical_loaded_values=json.dumps(_values(owner))
         owner.physical_live=True
-        owner.physical_status='固定数值修改即生效；自适应曲线保留质量适配'
+        owner.physical_status=''
         return owner
     finally:_refresh_depth-=1
 
 
 def refresh_active():
-    """Registered main-thread timer: no draw writes, file IO or Build lookup."""
+    """Refresh author controls when the selected joint or cached mass changes."""
     global _refresh_key
+    from ..core import encode_progress
+    context = bpy.context
+    if encode_progress.is_active() or (context.screen is not None and context.screen.is_animation_playing):
+        return .3
     try:
         from ..models.bone_bindings import active_armature,active_bone
         from .bone_chain_presets import _joint_parent_status
-        context=bpy.context;arm=active_armature(context);bone=active_bone(context)
+        arm=active_armature(context);bone=active_bone(context)
         if arm is None or bone is None or context.mode not in {'OBJECT','POSE'}:
             _refresh_key=None;return .3
         s=bone.ppf_bone_physics
-        if not s.enabled or not s.proxy or s.joint_mode in {'HINGE','D6'} or not _joint_parent_status(bone)[0]:
+        if not s.enabled or not s.proxy or s.joint_mode in {'HINGE','D6'} or not _joint_parent_status(bone, arm)[0]:
             _refresh_key=None;return .3
         from ..core.bone_physical_units import display_build_key
-        key=(_author_key(context,bone),display_build_key(context))
+        from ..models.bone_bindings import has_physical_joint_parent
+        author_key=_author_key(context,bone)
+        if (_refresh_key is not None and _refresh_key[0] == author_key
+                and bone.ppf_bone_restoring_controls.physical_live
+                and angular_mass_pending(context,arm,bone)):
+            return .3
+        key=(author_key,display_build_key(context),has_physical_joint_parent(bone, arm=arm),angular_input_signature(context,arm,bone))
         if key!=_refresh_key:
-            refresh(context,bone);_refresh_key=key
+            owner=bone.ppf_bone_restoring_controls
+            if (not owner.physical_live and owner.physical_draft_loaded
+                    and owner.loaded_joint_uuid==s.joint_uuid and owner.loaded_bone_uuid==s.bone_uuid
+                    and (any(owner.physical_force_replace)
+                         or (owner.physical_loaded_values
+                             and _values(owner)!=json.loads(owner.physical_loaded_values)))):
+                return .3
+            _refresh(context,bone,angular_metrics(context,arm,bone));_refresh_key=key
     except (ValueError,RuntimeError,ReferenceError,AttributeError,KeyError,TypeError):
         _refresh_key=None
     return .3
 
 
 def direct_commit(context,bone,channel,k,c,*,replace=False,component=None):
-    """Plan all scoped targets, then commit one channel atomically."""
+    """Single-channel entry point used by the explicit custom mode switch."""
+    count,skipped,_state=_direct_commit_many(context,bone,{channel:(k,c,component)},replace=replace)
+    return count,skipped
+
+
+def _direct_commit_many(context,bone,edits,*,replace=False):
+    """Plan every axis for every scoped joint before one document write."""
     from .bone_chain_presets import _active_physical_bone,_targets_for_bone
     from .bone_proxy import selected_bones,_owner_animation_paths
     from .bone_proxy_editor import editor_active,editor_scope
@@ -79,16 +134,18 @@ def direct_commit(context,bone,channel,k,c,*,replace=False,component=None):
     from . import restoring_curve_presets as presets
     arm,active=_active_physical_bone(context)
     if active!=bone:raise ValueError('活动骨骼已改变，恢复参数未写入')
+    if not context.scene.is_editable or not arm.data.is_editable:
+        raise ValueError('场景或骨架不可编辑')
     proxy._facade_communicator().assert_bone_body_switch_idle()
     if proxy.stale_simulation_output(context):raise ValueError('请先 Clear 已有模拟帧，再修改恢复力')
-    k=to_si(k,channel);c=to_si(c,channel)
+    converted={ch:(to_si(k,ch),to_si(c,ch),component) for ch,(k,c,component) in edits.items()}
     scope=editor_scope(context) if editor_active(context) else 'SELECTED'
     _arm,bones=selected_bones(context,scope=scope)
     if bone not in bones:raise ValueError('活动骨骼不在当前操作范围')
     state=read_state(context.scene)
     if state['mode']=='LEGACY' and state.get('document') is not None:
         raise ValueError('保留中的旧自定义曲线尚未启用，不能自动替换')
-    targets=[];skipped=[];constants={}
+    targets=[];skipped=[];tables=[];bindings=[];joint_ids=set()
     paths=[p for block,label in ((context.scene,'scene'),(arm.data,'armature data'),(arm,'armature object')) for p in _owner_animation_paths(block,label)]
     for target_bone in bones:
         rows=_targets_for_bone(arm,target_bone)
@@ -100,29 +157,32 @@ def direct_commit(context,bone,channel,k,c,*,replace=False,component=None):
         validate_proxy_owner(arm,target_bone)
         prefix=target_bone.path_from_id()+'.ppf_bone_restoring_controls.'
         if any(p.startswith(prefix) for p in paths):raise ValueError(target_bone.name+': 恢复参数有动画，不能直接改写')
-        target=next((t for t in rows if t['channel']==channel), None)
-        if target is None:
-            skipped.append(target_bone.name);continue
-        saved=_channel_state(state,target['joint_uuid'],channel)
-        # Only an explicit mode switch may replace AUTO/nonlinear intent.
-        if not replace and saved and saved['binding']['enabled'] and state['mode']!='LEGACY':
-            if saved['binding']['mode']!='ABSOLUTE_SI' or linear_constants(saved['table'],saved['binding']['damping']) is None:
-                raise ValueError(target_bone.name+': 此通道仍为自适应或自定义曲线，请先显式选择固定 SI')
-        pair=(k,c)
-        if component is not None:
-            original=(settings.anchor_stiffness,0.) if channel=='anchor' else (settings.angular_stiffness[CHANNELS.index(channel)],settings.angular_damping[CHANNELS.index(channel)])
+        matched=[t for t in rows if t['channel'] in converted]
+        if not matched:
+            skipped.append(target_bone.name)
+            continue
+        if len(matched)!=len(converted):
+            raise ValueError(target_bone.name+': 当前关节缺少选中的恢复通道')
+        for target in matched:
+            channel=target['channel']
+            k,c,component=converted[channel]
+            saved=_channel_state(state,target['joint_uuid'],channel)
             if saved and saved['binding']['enabled'] and state['mode']!='LEGACY':
-                original=linear_constants(saved['table'],saved['binding']['damping'])
-            pair=(k,original[1]) if component=='k' else (original[0],c)
-        constants[target['joint_uuid']]=pair
-        targets.append(target)
+                if not replace and (saved['binding']['mode']!='ABSOLUTE_SI'
+                                    or linear_constants(saved['table'],saved['binding']['damping']) is None):
+                    raise ValueError(target_bone.name+': 此通道仍为自适应或自定义曲线，请先显式选择固定 SI')
+            if component is not None:
+                original=(settings.anchor_stiffness,0.) if channel=='anchor' else (settings.angular_stiffness[CHANNELS.index(channel)],settings.angular_damping[CHANNELS.index(channel)])
+                if saved and saved['binding']['enabled'] and state['mode']!='LEGACY':
+                    original=linear_constants(saved['table'],saved['binding']['damping'])
+                if component=='k':c=original[1]
+                else:k=original[0]
+            tid='physical_'+uuid.uuid4().hex
+            tables.append(dict(table_id=tid,domain='RADIAL' if channel=='anchor' else 'ODD',tail='LINEAR',nodes=[[0.,0.],[1.,k]]))
+            bindings.append(dict(target=target,enabled=True,table_id=tid,mode='ABSOLUTE_SI',damping=c))
+            joint_ids.add(target['joint_uuid'])
+            targets.append(target)
     if not targets:raise ValueError('当前范围无可写父关节')
-    tables=[];bindings=[]
-    for target in targets:
-        tid='physical_'+uuid.uuid4().hex
-        target_k,target_c=constants[target['joint_uuid']]
-        tables.append(dict(table_id=tid,domain='RADIAL' if channel=='anchor' else 'ODD',tail='LINEAR',nodes=[[0.,0.],[1.,target_k]]))
-        bindings.append(dict(target=target,enabled=True,table_id=tid,mode='ABSOLUTE_SI',damping=target_c))
     doc=curves.validate_author_map(dict(version=1,tables=tables,bindings=bindings,stitch_pairs=[]))
     author.apply_preset(state,presets.named_preset('物理刚度',doc),[dict(source=t,destination=t) for t in targets],targets,[])
     owner=context.scene.ppf_restoring_curves
@@ -131,7 +191,7 @@ def direct_commit(context,bone,channel,k,c,*,replace=False,component=None):
     except Exception:
         owner.document_json,owner.mode,owner.requested_mode=raw
         raise
-    return len(targets),skipped
+    return len(joint_ids),skipped,state
 
 
 def field_changed(owner,context):
@@ -146,19 +206,29 @@ def field_changed(owner,context):
         if bone.ppf_bone_restoring_controls!=owner or owner.loaded_joint_uuid!=bone.ppf_bone_physics.joint_uuid:
             raise ValueError('活动关节已改变，未写入恢复力')
         changed=[i for i in range(4) if values[i]!=old[i]]
-        if len(changed)!=1:raise ValueError('请一次修改一个恢复通道')
-        i=changed[0]
-        if i<3 and not owner.physical_custom[i]:raise ValueError('请先开启该轴自定义恢复力')
         snapshot=json.loads(owner.physical_channel_snapshot or '{}')
         current=read_state(context.scene)
-        if current['mode']!=snapshot.get('__author_mode__',current['mode']) or _channel_state(current,owner.loaded_joint_uuid,CHANNELS[i])!=snapshot.get(CHANNELS[i]):
+        if current['mode']!=snapshot.get('__author_mode__',current['mode']) or any(
+                _channel_state(current,owner.loaded_joint_uuid,CHANNELS[i])!=snapshot.get(CHANNELS[i])
+                for i in changed):
             raise ValueError('作者通道已改变，已恢复当前值')
         settings=bone.ppf_bone_physics
         if current['mode']=='LEGACY' and snapshot.get('__legacy_values__')!=[list(settings.angular_stiffness),list(settings.angular_damping),settings.anchor_stiffness]:
             raise ValueError('旧线性作者参数已改变，请等待刷新')
-        component='k' if values[i][0]!=old[i][0] and values[i][1]==old[i][1] else 'c' if values[i][0]==old[i][0] else None
-        count,skipped=direct_commit(context,bone,CHANNELS[i],*values[i],component=component)
-        refresh(context,bone)
+        edits={}
+        for i in changed:
+            if not owner.physical_available[i] or (i<3 and not owner.physical_custom[i]):
+                raise ValueError('请先开启该轴自定义恢复力')
+            k,c=values[i];old_k,old_c=old[i]
+            edits[CHANNELS[i]]=(k,c,'k' if c==old_c else 'c' if k==old_k else None)
+        # Blender's native multi-number gesture stages values before RNA update callbacks.
+        # Commit all changed components once, without rewriting the vector inside a callback.
+        count,skipped,state=_direct_commit_many(context,bone,edits)
+        for channel in edits:
+            snapshot[channel]=_channel_state(state,owner.loaded_joint_uuid,channel)
+        snapshot['__author_mode__']=state['mode']
+        owner.physical_channel_snapshot=json.dumps(snapshot,sort_keys=True)
+        owner.physical_loaded_values=json.dumps(values)
         owner.physical_status=f'已修改 {count} 个父关节'+('；跳过无父关节：'+', '.join(skipped) if skipped else '')
         _refresh_key=None
     except Exception as error:
@@ -214,12 +284,13 @@ def load(context,bone):
     old_values=_values(owner)
     old_loaded=owner.physical_loaded_values
     s=bone.ppf_bone_physics
-    dirty=bool(owner.physical_draft_loaded and owner.loaded_bone_uuid==s.bone_uuid and
-               owner.loaded_joint_uuid==s.joint_uuid and (any(owner.physical_force_replace) or
-               (old_loaded and old_values!=json.loads(old_loaded))))
+    dirty=[]
+    if owner.physical_draft_loaded and owner.loaded_bone_uuid==s.bone_uuid and owner.loaded_joint_uuid==s.joint_uuid:
+        baseline=json.loads(old_loaded) if old_loaded else old_values
+        dirty=[i for i in range(4) if owner.physical_force_replace[i] or old_values[i]!=baseline[i]]
     try:
         result=_load(context,bone)
-        if dirty and not all(result.physical_available):
+        if any(not result.physical_available[i] for i in dirty):
             restore_rna(owner,snapshot)
             owner.physical_status='部分数值不可读取；保留未应用草稿'
         return owner
@@ -230,31 +301,42 @@ def load(context,bone):
 
 def _load(context,bone):
     owner,state=_initialize(context,bone);s=bone.ppf_bone_physics
-    last=None;source=None;sources={};attempted=False;available=[];has_auto=False;has_custom=False;used_build=False;pending_auto=False
+    last=None;snapshot=None;source=None;sources={};preview_sources={};attempted=False;available=[];has_custom=False;used_build=False;pending_auto=False
+    auto_channels=_mmd_auto_channels(context, bone, state)
+    metrics=_preview_metrics(context,bone)
     for index,channel in enumerate(CHANNELS):
         saved=_channel_state(state,s.joint_uuid,channel)
         value=None
-        if state['mode']=='LEGACY' or saved is None or not saved['binding']['enabled']:
+        implicit=saved is None and channel in auto_channels
+        if implicit:
+            saved=curves.mmd_automatic_angular_curve(s.joint_uuid, channel, frequency_hz=curves.mmd_automatic_frequency(s))
+        if not implicit and (state['mode']=='LEGACY' or saved is None or not saved['binding']['enabled']):
             value=(s.anchor_stiffness,0.) if channel=='anchor' else (s.angular_stiffness[index],s.angular_damping[index])
         elif saved['binding']['mode']=='ABSOLUTE_SI':
             value=linear_constants(saved['table'],saved['binding']['damping'])
             has_custom=has_custom or value is None
         else:
-            has_auto=True
             # Enabled exact-zero AUTO curves are already known without a Build.
             if all(float(f)==0. for _x,f in saved['table']['nodes']) and saved['binding']['damping_ratio']==0:
                 value=(0.,0.)
             elif linear_constants(saved['table'],0.) is None:
                 has_custom=True
+            elif index < 3 and metrics is not None:
+                value=angular_constants(metrics[index],saved)
+                preview_sources[channel]=metrics[index]
             else:
                 if not attempted:
                     attempted=True
                     try:
                         snapshot,source=_last_build(context)
                         last=resolved_channels(snapshot,s.joint_uuid)
-                    except (ValueError,OSError,TypeError,KeyError):
+                    except (ImportError,ValueError,OSError,TypeError,KeyError):
                         last=None
-                value=(last or {}).get(channel)
+                if implicit:
+                    from ..core.bone_physical_units import resolved_auto_value
+                    value=resolved_auto_value(snapshot,s.joint_uuid,channel,saved)
+                else:
+                    value=(last or {}).get(channel)
                 if value is not None:sources[channel]=source
                 used_build=used_build or value is not None
                 pending_auto=pending_auto or value is None
@@ -262,10 +344,12 @@ def _load(context,bone):
         if value is not None:_set_value(owner,index,to_display(value[0],channel),to_display(value[1],channel))
     snapshots=json.loads(owner.physical_channel_snapshot)
     snapshots['__auto_resolved_sources__']=sources
+    snapshots['__auto_preview_sources__']=preview_sources
     owner.physical_channel_snapshot=json.dumps(snapshots,sort_keys=True)
     owner.physical_available=tuple(available)
+    owner.physical_channel_labels='[]'
     owner.physical_loaded_values=json.dumps(_values(owner))
-    owner.physical_status=('自动适配质量（待构建）' if pending_auto else '保留自定义曲线' if has_custom else '上次构建实际值' if used_build else '已载入物理参数')
+    owner.physical_status=('已载入代理惯量预览' if preview_sources else '部分自动值等待有效质量或构建' if pending_auto else '保留自定义曲线' if has_custom else '上次构建实际值' if used_build else '已载入物理参数')
     return owner
 
 
@@ -273,11 +357,13 @@ def new_draft(context,bone,channel):
     owner=bone.ppf_bone_restoring_controls;s=bone.ppf_bone_physics
     valid=owner.physical_draft_loaded and owner.loaded_bone_uuid==s.bone_uuid and owner.loaded_joint_uuid==s.joint_uuid
     if not valid:owner,_state=_initialize(context,bone)
+    owner.physical_live=False
     baseline=json.loads(owner.physical_loaded_values) if valid and owner.physical_loaded_values else _values(owner)
     state=read_state(context.scene);index=CHANNELS.index(channel)
     snapshots=json.loads(owner.physical_channel_snapshot or '{}')
     snapshots[channel]=_channel_state(state,s.joint_uuid,channel)
     snapshots.get('__auto_resolved_sources__',{}).pop(channel,None)
+    snapshots.get('__auto_preview_sources__',{}).pop(channel,None)
     owner.physical_channel_snapshot=json.dumps(snapshots,sort_keys=True)
     # Explicit replacement draft, not a claim about active AUTO/custom values.
     k,c=(s.anchor_stiffness,0.) if channel=='anchor' else (s.angular_stiffness[index],s.angular_damping[index])
@@ -325,7 +411,10 @@ def apply(context,bone):
             if current!=previous:
                 raise ValueError('该通道的旧线性作者参数已改变，请重新载入')
     sources=snapshots.get('__auto_resolved_sources__',{})
+    preview_sources=snapshots.get('__auto_preview_sources__',{})
+    current_metrics=_preview_metrics(context,bone) if preview_sources else None
     derived=[]
+    auto_channels=_mmd_auto_channels(context, bone, state)
     for channel in changed:
         if owner.physical_force_replace[CHANNELS.index(channel)]:continue
         saved=_channel_state(state,s.joint_uuid,channel)
@@ -333,7 +422,12 @@ def apply(context,bone):
                    and saved['binding']['mode']=='AUTO_FREQUENCY'
                    and not (all(float(f)==0. for _x,f in saved['table']['nodes'])
                             and saved['binding']['damping_ratio']==0))
-        if dependent:
+        if dependent or (saved is None and channel in auto_channels):
+            if channel in preview_sources:
+                if current_metrics is None or not math.isclose(
+                        current_metrics[CHANNELS.index(channel)],preview_sources[channel],rel_tol=1e-6):
+                    raise ValueError('代理惯量在载入后已改变，请重新载入数值')
+                continue
             if channel not in sources:
                 raise ValueError('旧恢复力草稿缺少当前构建来源，请重新载入数值')
             derived.append(channel)
@@ -375,6 +469,7 @@ def apply(context,bone):
         snapshots[channel]=_channel_state(state,s.joint_uuid,channel)
         owner.physical_force_replace[index]=False
         sources.pop(channel,None)
+        preview_sources.pop(channel,None)
     # A forced replacement after an external mode change refreshes only its
     # own channels. Do not legitimize untouched drafts from the old mode.
     for channel in CHANNELS:
@@ -444,7 +539,14 @@ def custom_changed(owner,context):
                     tables.append(table);bindings.append(binding)
                 else:
                     from .bone_chain_presets import _linear_frequency_document
-                    strength=control.twist_strength if i==0 else control.bend_strength
+                    field='twist_strength' if i==0 else 'bend_strength'
+                    strength=getattr(control,field)
+                    settings=b.ppf_bone_physics
+                    if (settings.joint_control_mode == 'NATIVE' and settings.proxy
+                            and not settings.proxy.get('ppf_mmd_source')
+                            and not control.is_property_set(field)):
+                        from .restoring_curves import NEW_NATIVE_ANGULAR_HZ
+                        strength=(NEW_NATIVE_ANGULAR_HZ[channel]/10.)**2
                     doc=_linear_frequency_document(rows,{channel:dict(frequency_hz=strength_to_frequency(strength),damping_ratio=control.damping_ratio,enabled=True,zero_effort=strength==0)})
                     tables.extend(doc['tables']);bindings.extend(doc['bindings'])
             doc=curves.validate_author_map(dict(version=1,tables=tables,bindings=bindings,stitch_pairs=[]))
@@ -459,19 +561,47 @@ def custom_changed(owner,context):
         finally:_refresh_depth-=1
 
 
-def draw_inline(layout,context,bone,owner,physical_loaded):
-    """Read-only panel rendering; automatic values never invented by drawing."""
-    for index,label in enumerate(('X扭转','Y弯曲','Z弯曲')):
+def _format_auto_angular(value):
+    """Expose small nonzero estimates that a fixed precision RNA widget hides."""
+    return format(float(value), '.6g')
+
+
+def draw_inline(layout, context, bone, owner, physical_loaded, *, show_swing_mode=True):
+    """Draw restoring parameters in their original locations."""
+    settings = bone.ppf_bone_physics
+    if show_swing_mode:
+        layout.prop(settings, 'angular_restoring_mode', text='摆动恢复')
+    cone = show_swing_mode and settings.angular_restoring_mode == 'CONE'
+    axes = ('X扭转',) if cone else ('X扭转', 'Y弯曲', 'Z弯曲')
+    labels=json.loads(owner.physical_channel_labels or '[]') if physical_loaded else []
+    def unavailable(index):
+        if not physical_loaded:
+            return '等待选择父关节'
+        return labels[index] if index < len(labels) else _AUTO_MASS_PENDING
+
+    for index, label in enumerate(axes):
         row=layout.row(align=True);row.label(text=label)
         switch=row.row(align=True);switch.enabled=physical_loaded
         switch.prop(owner,'physical_custom',index=index,text='自定义')
         value=row.row(align=True);value.enabled=physical_loaded and owner.physical_custom[index] and owner.physical_available[index]
-        if physical_loaded and owner.physical_available[index]:value.prop(owner,'angular_stiffness_degree',index=index,text='')
-        else:value.label(text='自动值待构建' if physical_loaded else '等待选择父关节')
+        if physical_loaded and owner.physical_available[index]:
+            if index < len(labels) and labels[index] == _AUTO_PREVIEW_LABEL:
+                value.enabled=True;value.label(text=_format_auto_angular(owner.angular_stiffness_degree[index])+' N·mm/°')
+            else:
+                value.prop(owner,'angular_stiffness_degree',index=index,text='')
+        else:value.label(text=unavailable(index))
+    if cone:
+        layout.prop(settings, 'swing_restoring_stiffness_degree', text='圆锥刚度 N·mm/°')
     header,body=layout.panel('ppf_bone_physical_damping',default_closed=True)
     header.label(text='角向阻尼 N·mm·s/°')
     if body is not None:
-        for index,label in enumerate(('X扭转','Y弯曲','Z弯曲')):
+        for index, label in enumerate(axes):
             row=body.row(align=True);row.enabled=physical_loaded and owner.physical_custom[index] and owner.physical_available[index]
-            if physical_loaded and owner.physical_available[index]:row.prop(owner,'angular_damping_degree',index=index,text=label)
-            else:row.label(text=label+'：自动值待构建')
+            if physical_loaded and owner.physical_available[index]:
+                if index < len(labels) and labels[index] == _AUTO_PREVIEW_LABEL:
+                    row.enabled=True;row.label(text=label+'：'+_format_auto_angular(owner.angular_damping_degree[index]))
+                else:
+                    row.prop(owner,'angular_damping_degree',index=index,text=label)
+            else:row.label(text=label+'：'+unavailable(index))
+        if cone:
+            body.prop(settings, 'swing_restoring_damping_degree', text='圆锥阻尼')

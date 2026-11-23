@@ -18,6 +18,40 @@ MAX_TABLES = 4096
 MAX_BINDINGS = 65536
 MAX_NODES = 262144
 ID_PATTERN = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
+COMMON_ANGULAR_FREQUENCY_HZ = 1.0
+MMD_DEFAULT_ANGULAR_FREQUENCY_HZ = 10.0
+COMMON_DAMPING_RATIO = .7
+
+
+def mmd_automatic_angular_channels(settings):
+    """Default channels on an imported, generated compliant joint."""
+    if (settings.physical_model != 'RIGID' or settings.joint_mode != 'SOFT'
+            or settings.root_mode != 'FREE'
+            or not settings.proxy or not settings.proxy.get('ppf_mmd_source')
+            or settings.is_property_set('angular_stiffness')
+            or settings.is_property_set('angular_damping')):
+        return ()
+    if settings.angular_restoring_mode == 'CONE':
+        return ('twist_x',)
+    return ('twist_x', 'swing_y', 'swing_z')
+
+
+def mmd_automatic_frequency(settings):
+    return MMD_DEFAULT_ANGULAR_FREQUENCY_HZ if getattr(settings, 'mmd_auto_epoch', '') == 'MMD_AUTO_V2' else COMMON_ANGULAR_FREQUENCY_HZ
+
+
+def mmd_automatic_angular_curve(joint_uuid, channel, *, frequency_hz=COMMON_ANGULAR_FREQUENCY_HZ):
+    """Use the standard linear angular frequency on native rest inertia."""
+    return {
+        'table': {'table_id': 'mmd_default_angular', 'domain': 'ODD',
+                  'tail': 'LINEAR', 'nodes': [[0, 0], [1, 1]]},
+        'binding': {
+            'target': {'kind': 'JOINT', 'joint_uuid': joint_uuid, 'channel': channel},
+            'enabled': True, 'table_id': 'mmd_default_angular', 'mode': 'AUTO_FREQUENCY',
+            'frequency_hz': frequency_hz, 'damping_ratio': COMMON_DAMPING_RATIO,
+            'coordinate_scale': 1, 'mass_policy': 'LOCAL_REST_V1',
+        },
+    }
 
 
 class CurveError(ValueError):
@@ -281,7 +315,9 @@ def state_from_scene(scene):
     return {'mode':owner.mode,'document':document}
 
 
-def export_scene(scene, ordered_pair_ids=None, active_joint_ids=None):
+def export_scene(scene, ordered_pair_ids=None, active_joint_ids=None, *,
+                 cone_restoring_joint_ids=(), mmd_automatic_channels=(), mmd_v2_joints=(),
+                 pre_mmd_default=None):
     """Export the author library entries consumed by this payload only.
 
     The scene document is an authoring library and can retain records for
@@ -290,10 +326,13 @@ def export_scene(scene, ordered_pair_ids=None, active_joint_ids=None):
     The projection is read-only: it never retires or rewrites author records.
     """
     state=state_from_scene(scene)
-    if state['mode']=='LEGACY':return None
+    owner=getattr(scene, 'ppf_restoring_curves', None)
+    if state['mode']=='LEGACY' and (not mmd_automatic_channels or getattr(owner, 'document_json', '')):
+        return None
     # Strictly validate every authored record, including inactive library
     # entries, before selecting the entries consumed by this payload.
-    document=validate_author_map(state['document'])
+    document=(validate_author_map(state['document']) if state['document'] is not None else
+              {'version': VERSION, 'tables': [], 'bindings': [], 'stitch_pairs': []})
     joint_ids={canonical_uuid(value,'active_joint_id') for value in (active_joint_ids or ())}
     if ordered_pair_ids is None:
         from .groups import get_addon_data
@@ -302,6 +341,9 @@ def export_scene(scene, ordered_pair_ids=None, active_joint_ids=None):
     bindings=[]
     for binding in document['bindings']:
         target=binding['target']
+        if (target['kind'] == 'JOINT' and target['joint_uuid'] in cone_restoring_joint_ids
+                and target['channel'] in ('swing_y', 'swing_z')):
+            continue  # Circular swing uses the native linear fallback on both axes.
         if (target['kind']=='JOINT' and target['joint_uuid'] in joint_ids
                 or target['kind']=='STITCH_PAIR' and target['pair_id'] in active_pair_ids):
             bindings.append(copy.deepcopy(binding))
@@ -314,8 +356,59 @@ def export_scene(scene, ordered_pair_ids=None, active_joint_ids=None):
         'bindings':bindings,
         'stitch_pairs':stitch_mapping(ordered_pair_ids,referenced_pairs),
     }
-    state['document']=validate_author_map(projected)
-    return export_author(state)
+    if not mmd_automatic_channels:
+        return export_author({'mode': state['mode'], 'document': projected})
+    # A disabled author record is still an explicit choice and takes precedence.
+    occupied={target_key(binding['target']) for binding in document['bindings']}
+    v2_joints=set(mmd_v2_joints)
+    generated=[mmd_automatic_angular_curve(joint_uuid, channel, frequency_hz=(MMD_DEFAULT_ANGULAR_FREQUENCY_HZ if joint_uuid in v2_joints else COMMON_ANGULAR_FREQUENCY_HZ))
+               for joint_uuid, channel in mmd_automatic_channels
+               if joint_uuid in joint_ids and ('JOINT', joint_uuid, channel) not in occupied]
+    if not generated:
+        return export_author({'mode': state['mode'], 'document': projected})
+    if pre_mmd_default is not None:
+        pre_mmd_default.append(export_author({'mode': state['mode'], 'document': projected}))
+    table=generated[0]['table']
+    reserved_ids={entry['table_id'] for entry in document['tables']}
+    if table['table_id'] in reserved_ids:
+        table['table_id']=next(f"mmd_default_angular_{i}" for i in range(len(reserved_ids)+1)
+                               if f"mmd_default_angular_{i}" not in reserved_ids)
+    projected['tables'].append(table)
+    projected['bindings'].extend(dict(row['binding'], table_id=table['table_id']) for row in generated)
+    return export_author({'mode': 'ADVANCED', 'document': projected})
+
+
+def scale_angular_export(document, multipliers):
+    """Scale consumed native angular curves without changing the author library."""
+    if document is None or not multipliers:
+        return document
+    result = copy.deepcopy(document)
+    tables = {table['table_id']: table for table in result['tables']}
+    derived = {}
+    for binding in result['bindings']:
+        target = binding['target']
+        if target['kind'] != 'JOINT' or target['channel'] == 'anchor':
+            continue
+        multiplier = multipliers.get(target['joint_uuid'], 1.0)
+        if multiplier == 1.0:
+            continue
+        key = (binding['table_id'], multiplier)
+        if key not in derived:
+            table = copy.deepcopy(tables[key[0]])
+            index = len(derived)
+            while 'ppf_mult_%d' % index in tables:
+                index += 1
+            table['table_id'] = 'ppf_mult_%d' % index
+            table['nodes'] = [[x, effort * multiplier] for x, effort in table['nodes']]
+            tables[table['table_id']] = table
+            result['tables'].append(table)
+            derived[key] = table['table_id']
+        binding['table_id'] = derived[key]
+    if not derived:
+        return document
+    used = {binding['table_id'] for binding in result['bindings']}
+    result['tables'] = [table for table in result['tables'] if table['table_id'] in used]
+    return validate_author_map(result)
 
 
 def preview_table(table, coordinate):

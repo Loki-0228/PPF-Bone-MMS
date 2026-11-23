@@ -5,7 +5,7 @@ import struct
 import uuid
 from contextlib import contextmanager
 import bpy
-from bpy.props import FloatProperty, StringProperty
+from bpy.props import FloatProperty, StringProperty, EnumProperty
 from mathutils import Matrix, Vector
 from . import bone_proxy
 from ..models.bone_bindings import bone_world_matrix
@@ -174,7 +174,7 @@ def _helper_scope(context, keep=False):
             mmd_helper_bones.remove(context, arm, list(created.values()))
 
 
-def _plan(context, helpers=None):
+def _plan(context, helpers=None, *, include_joints=True, matched=None):
     arm, bones = bone_proxy.selected_bones(context)
     root = _root(arm)
     if not root:
@@ -196,10 +196,10 @@ def _plan(context, helpers=None):
             if name in bodies:
                 raise ValueError('多个刚体缺少独立辅助骨骼：' + name)
             bodies[name] = obj
-        elif typ == 'JOINT' and obj.rigid_body_constraint:
+        elif include_joints and typ == 'JOINT' and obj.rigid_body_constraint:
             joints.append(obj)
-    joint_endpoints = {endpoint for j in joints for endpoint in
-                       (j.rigid_body_constraint.object1, j.rigid_body_constraint.object2) if endpoint is not None}
+    if matched is not None:
+        matched.update(bodies.keys())
     missing = original_names - bodies.keys()
     bones = [b for b in bones if b.name in bodies]
     if not bones:
@@ -208,11 +208,10 @@ def _plan(context, helpers=None):
     for bone in bones:
         s = bone.ppf_bone_physics
         if s.proxy or s.enabled:
-            if not (s.proxy and s.proxy.get('ppf_mmd_source') and s.custom_object == bodies[bone.name]):
+            if not s.proxy:
                 raise ValueError('Existing PPF proxy conflicts with MMD body: ' + bone.name)
             existing.append(bone.name)
     bones = [b for b in bones if b.name not in existing]
-    new_names = {b.name for b in bones}
     by_obj = {obj: name for name, obj in bodies.items()}
     rows = {}
     deps = context.evaluated_depsgraph_get()
@@ -225,8 +224,10 @@ def _plan(context, helpers=None):
         typ = str(rigid.type)
         if typ not in {'0', '1', '2'}:
             raise ValueError('Unknown MMD body type: ' + obj.name)
-        isolated_dynamic = typ in {'1', '2'} and bone.parent is not None and obj not in joint_endpoints
-        settings = dict(shape='CUSTOM', custom_object=obj, physical_model='RIGID', new_binding_physical_model='RIGID', auto_follow_parent=isolated_dynamic, use_hierarchy_joint=isolated_dynamic,
+        # Imported PMX parent connections are enabled through pmx_parent_joint_enabled.
+        # Keep the generated PPF fallback restricted to isolated dynamic bodies.
+        follow_parent = typ in {'1', '2'} and bone.parent is not None
+        settings = dict(shape='CUSTOM', custom_object=obj, physical_model='RIGID', new_binding_physical_model='RIGID', auto_follow_parent=follow_parent, use_hierarchy_joint=True,
             root_mode='KINEMATIC' if typ == '0' else 'FREE', root_motion_source='POSE',
             collision_filter_enabled=True,
             collision_group_layers=tuple(i == group for i in range(16)),
@@ -237,7 +238,7 @@ def _plan(context, helpers=None):
         if not _body_follows_bone(obj, arm, source_bone):
             world = _pose_delta(arm, source_bone, deps) @ world
         rows[bone.name] = {'settings': settings, 'geometry': _geometry(deps, obj, world),
-                           'source': obj.name, 'hybrid': typ == '2'}
+                           'source': obj.name, 'hybrid': typ == '2', 'joints': joints}
     plans = []
     for joint in joints:
         c = joint.rigid_body_constraint
@@ -266,13 +267,62 @@ def _plan(context, helpers=None):
     return arm, bones, rows, plans, len(existing), len(missing)
 
 
-def _apply(context, arm, bones, rows, plans):
+def _parent_default_snapshot(context, settings):
+    from ..core.bone_preset_apply import _read, _capture_curves
+    from .restoring_curve_operators import snapshot_rna
+    fields = (
+        'anchor_stiffness', 'angular_stiffness', 'angular_damping', 'soft_limits_enabled',
+        'soft_lower', 'soft_upper', 'soft_stiffness', 'soft_limit_mode', 'swing_cone_half_angle',
+        'swing_cone_stiffness', 'soft_limit_policy', 'soft_limit_frequency_hz', 'soft_limit_strength',
+        'collide_connected', 'auto_follow_parent', 'joint_mode', 'hinge_twist_mode', 'hinge_lower',
+        'hinge_upper', 'use_auto_frames', 'joint_axis_euler', 'angular_restoring_mode',
+        'swing_restoring_stiffness', 'swing_restoring_damping')
+    fields += ('parent_frame_translation', 'parent_frame_quaternion', 'child_frame_translation', 'child_frame_quaternion')
+    groups = ('drive_twist_x', 'drive_swing_y', 'drive_swing_z', 'd6_translation_x',
+              'd6_translation_y', 'd6_translation_z', 'd6_rotation_x', 'd6_rotation_y', 'd6_rotation_z')
+    curves = _capture_curves(context.scene, settings.joint_uuid)
+    if not any(curves['channels'].values()):
+        curves = None
+    return json.dumps({'fields': _read(settings, fields),
+                       'groups': {k: snapshot_rna(getattr(settings, k)) for k in groups},
+                       'curves': curves}, sort_keys=True)
+
+
+def _mark_parent_defaults(context, arm, bones, rows):
+    for bone in bones:
+        if bone.parent is None:
+            continue
+        source = rows[bone.name]['settings']['custom_object']
+        direct = []
+        for joint in rows[bone.name]['joints']:
+            c = getattr(joint, 'rigid_body_constraint', None)
+            if getattr(joint, 'mmd_type', '') != 'JOINT' or c is None:
+                continue
+            other = c.object2 if c.object1 == source else c.object1 if c.object2 == source else None
+            if other and getattr(other, 'mmd_type', '') == 'RIGID_BODY' and other.mmd_rigid.bone == bone.parent.name:
+                direct.append(joint)
+        if direct:
+            proxy = bone.ppf_bone_physics.proxy
+            proxy['ppf_mmd_pending_parent_sources'] = {str(i): j for i, j in enumerate(direct)}
+            proxy['ppf_mmd_pending_parent_snapshot'] = _parent_default_snapshot(context, bone.ppf_bone_physics)
+
+
+def _pending_parent_source(bone, joint):
+    proxy = bone.ppf_bone_physics.proxy
+    if not proxy:
+        return False
+    sources = proxy.get('ppf_mmd_pending_parent_sources')
+    return bool(sources and joint in sources.values())
+
+
+def _apply(context, arm, bones, rows, plans, mode_targets=()):
     from ..core import cross_links
     stored = json.loads(arm.get('ppf_mmd_joints_v1', '[]'))
     sources = dict(arm.get('ppf_mmd_joint_sources_v1', {}).items())
     source_ids = {obj: key for key, obj in sources.items() if obj is not None}
     indices = {r['joint_uuid']: i for i, r in enumerate(stored)}
     additions = []
+    disable_parent = []
     migrated_pairs = set()
     old_links = cross_links._records(arm)
     for _kind, joint, a, b, child_name, frames in plans:
@@ -281,10 +331,12 @@ def _apply(context, arm, bones, rows, plans):
         joint_id = source_ids.get(joint)
         record = _mmd_joint_record(joint, ba, bb, frames, joint_id or str(uuid.uuid4()))
         if joint_id in indices:
-            stored[indices[joint_id]] = record
             continue
-        if child_name and arm.data.bones[child_name].ppf_bone_physics.use_hierarchy_joint:
-            raise ValueError('骨骼“' + child_name + '”已有层级关节，无法判断是否包含手工修改。请先备份场景；如需保留修改，请保留旧设置并暂不导入该关节；如需按 MMD 原关节重建，请在 PPF 骨骼物理中关闭该骨骼的层级关节后重新导入。')
+        child = arm.data.bones[child_name] if child_name else None
+        pending = bool(child and _pending_parent_source(child, joint))
+        unchanged = bool(pending and child.ppf_bone_physics.proxy.get('ppf_mmd_pending_parent_snapshot') == _parent_default_snapshot(context, child.ppf_bone_physics))
+        if pending and not child.ppf_bone_physics.use_hierarchy_joint:
+            disable_parent.append(child.ppf_bone_physics)
         migrated_pairs.add(frozenset(pair))
         additions.append(record)
         sources[record['joint_uuid']] = joint
@@ -297,12 +349,28 @@ def _apply(context, arm, bones, rows, plans):
                 frozenset((r['bone_a_uuid'], r['bone_b_uuid'])) in migrated_pairs)]
     old_joint_json = arm.get('ppf_mmd_joints_v1')
     old_sources = dict(arm.get('ppf_mmd_joint_sources_v1', {}).items())
+    old_parent = [(s, s.pmx_parent_joint_enabled, s.is_property_set('pmx_parent_joint_enabled')) for s in disable_parent]
+    old_modes = [(s, s.joint_control_mode, s.is_property_set('joint_control_mode')) for s in mode_targets if s.enabled and s.proxy]
+    mode_changed = any(value != 'MMD' for _, value, _ in old_modes)
+    changed = bool(additions or len(retained) != len(old_links) or disable_parent or mode_changed)
+    if not changed:
+        return {'hierarchy': 0, 'cross': 0, 'skipped': len(plans), 'changed': False}
     try:
+        for settings, _, _ in old_modes:
+            if settings.joint_control_mode != 'MMD': settings.joint_control_mode = 'MMD'
+        for settings, _, _ in old_parent:
+            settings.pmx_parent_joint_enabled = False
         if len(retained) != len(old_links):
             cross_links._replace(arm, retained)
         arm['ppf_mmd_joints_v1'] = json.dumps(stored + additions, ensure_ascii=False)
         arm['ppf_mmd_joint_sources_v1'] = sources
     except Exception:
+        for settings, value, was_set in old_modes:
+            settings.joint_control_mode = value
+            if not was_set: settings.property_unset('joint_control_mode')
+        for settings, value, was_set in old_parent:
+            if was_set: settings.pmx_parent_joint_enabled = value
+            else: settings.property_unset('pmx_parent_joint_enabled')
         if old_joint_json is None:
             if 'ppf_mmd_joints_v1' in arm: del arm['ppf_mmd_joints_v1']
         else:
@@ -314,7 +382,7 @@ def _apply(context, arm, bones, rows, plans):
         if len(retained) != len(old_links):
             cross_links._replace(arm, old_links)
         raise
-    return {'hierarchy': 0, 'cross': len(additions), 'skipped': len(plans) - len(additions)}
+    return {'hierarchy': 0, 'cross': len(additions), 'skipped': len(plans) - len(additions), 'changed': changed}
 
 def _mass_analysis(context, rows):
     """Use the same strict closed-shell measurement as the proxy transaction."""
@@ -397,6 +465,7 @@ class PPF_OT_ImportMMDPhysics(bpy.types.Operator):
     bl_label = '导入选中骨骼的 MMD 物理'
     bl_options = {'REGISTER', 'UNDO'}
 
+    import_mode: EnumProperty(items=[('NATIVE', '原生', ''), ('MMD', 'MMD Joint', '')], default='NATIVE', options={'SKIP_SAVE'})
     mass_multiplier: FloatProperty(name='统一质量倍率', default=1., min=1.e-20, max=1.e20, precision=8, options={'SKIP_SAVE'},
         description='按同一倍率调整本次导入的 MMD 质量；源刚体和代理几何不变')
     mass_warning: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -412,7 +481,7 @@ class PPF_OT_ImportMMDPhysics(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             with _helper_scope(context) as helpers:
-                arm, _bones, rows, _plans, _existing, _missing = _plan(context, helpers)
+                arm, _bones, rows, _plans, _existing, _missing = _plan(context, helpers, include_joints=self.import_mode == 'MMD')
                 if failure.armature_name != arm.name or failure.bone_name not in rows:
                     raise ValueError(str(failure))
                 lower, upper, details = _mass_analysis(context, rows)
@@ -446,12 +515,25 @@ class PPF_OT_ImportMMDPhysics(bpy.types.Operator):
             return self._run_impl(context, preflight, helpers)
 
     def _run_impl(self, context, preflight, helpers):
-        arm, bones, rows, plans, existing, missing = _plan(context, helpers)
+        matched = set()
+        arm, bones, rows, plans, existing, missing = _plan(context, helpers, include_joints=self.import_mode == 'MMD', matched=matched)
         expected = getattr(self, '_mmd_selection_identity', None)
         if expected is not None and _selection_identity(context, arm, rows) != expected:
             raise ValueError('确认期间骨架、选中骨骼或 MMD 刚体已变化；请重新导入')
+        mode_targets = [arm.data.bones[name].ppf_bone_physics for name in matched]
         if not rows:
-            result = _apply(context, arm, [], {}, plans)
+            if self.import_mode == 'MMD':
+                com = bone_proxy._facade_communicator()
+                com.assert_bone_body_switch_idle()
+                if bone_proxy.stale_simulation_output(context):
+                    raise ValueError('请先 Clear 已有模拟帧，再导入 MMD 关节')
+                result = _apply(context, arm, [], {}, plans, mode_targets)
+                if result['changed']:
+                    from ..core.single_bake_restore import invalidate
+                    invalidate(context.scene)
+                    com.bone_physical_body_changed()
+            else:
+                result = {'cross': 0, 'skipped': 0}
             self.report({'INFO'}, f"{existing} existing bodies; {result['cross']} joints added, {result['skipped']} already present")
             return {'FINISHED'}
         if preflight:
@@ -465,18 +547,84 @@ class PPF_OT_ImportMMDPhysics(bpy.types.Operator):
             settings = row['settings']
             if settings.get('mass_mode') == 'MASS':
                 settings['target_mass_kg'] *= self.mass_multiplier
+        # Capture the creation boundary before the proxy transaction assigns
+        # UUIDs or creates its default author document; existing data is never
+        # migrated by a repeated MMD import.
+        from .restoring_curve_operators import read_state, write_state
+        from ..models import restoring_curves as restoring
+        curve_owner=context.scene.ppf_restoring_curves
+        dormant=curve_owner.mode=='LEGACY' and bool(curve_owner.document_json or curve_owner.editor_target_json or len(curve_owner.nodes))
+        previous_curves={'document':None} if dormant else read_state(context.scene)
+        old_targets={restoring.target_key(b['target']) for b in (previous_curves.get('document') or {}).get('bindings', [])}
+        fresh_names={bone.name for bone in bones
+                     if not bone.ppf_bone_physics.enabled and not bone.ppf_bone_physics.proxy
+                     and not any(getattr(bone.ppf_bone_physics,k) for k in ('bone_uuid','body_uuid','joint_uuid','group_uuid'))
+                     and not any(bone.ppf_bone_physics.is_property_set(k) for k in (
+                         'angular_stiffness', 'angular_damping', 'angular_restoring_multiplier',
+                         'angular_restoring_mode', 'swing_restoring_stiffness', 'swing_restoring_damping',
+                         'soft_limit_mode', 'swing_cone_half_angle', 'swing_cone_stiffness',
+                         'soft_limits_enabled', 'soft_lower', 'soft_upper', 'soft_stiffness',
+                         'soft_limit_policy', 'soft_limit_frequency_hz', 'soft_limit_strength',
+                         'anchor_stiffness', 'material_preset', 'mmd_auto_epoch'))
+                     and not (bone.is_property_set('ppf_bone_restoring_controls') and any(
+                         bone.ppf_bone_restoring_controls.is_property_set(k) for k in (
+                             'bend_strength', 'twist_strength', 'damping_ratio',
+                             'anchor_strength', 'anchor_damping_ratio')))}
         result = {}
         def after_apply(a, bs):
-            result.update(_apply(context, a, bs, rows, plans))
+            if self.import_mode == 'MMD':
+                result.update(_apply(context, a, bs, rows, plans, mode_targets))
+            else:
+                result.update({'cross': 0, 'skipped': 0})
+            fresh_ids=set()
+            for bone in bs:
+                if bone.name not in fresh_names:continue
+                settings=bone.ppf_bone_physics
+                settings.mmd_auto_epoch='MMD_AUTO_V2'
+                if settings.proxy and not settings.proxy.get('ppf_mmd_source'):
+                    settings.proxy['ppf_mmd_source']=rows[bone.name]['source']
+                fresh_ids.add(settings.joint_uuid)
+            # Only creation-generated, previously absent angular bindings are
+            # calibrated. Existing bindings, tables and all other channels stay.
+            state={'document':None} if dormant else read_state(context.scene)
+            document=state.get('document')
+            changed=False
+            if document:
+                for binding in document['bindings']:
+                    target=binding['target']
+                    if (target.get('kind')=='JOINT' and target.get('joint_uuid') in fresh_ids
+                            and target.get('channel') in ('twist_x','swing_y','swing_z')
+                            and restoring.target_key(target) not in old_targets
+                            and binding.get('mode')=='AUTO_FREQUENCY'
+                            and binding.get('frequency_hz')==restoring.COMMON_ANGULAR_FREQUENCY_HZ):
+                        binding['frequency_hz']=restoring.MMD_DEFAULT_ANGULAR_FREQUENCY_HZ
+                        changed=True
+            if changed:write_state(context.scene,state)
         authoring = {name: {'settings': row['settings'], 'geometry': row['geometry']} for name, row in rows.items()}
         from ..core import cross_links
-        old_link_count = len(arm.ppf_cross_links)
+        old_links = cross_links._records(arm)
+        old_json = arm.get('ppf_mmd_joints_v1')
+        old_sources = dict(arm.get('ppf_mmd_joint_sources_v1', {}).items())
+        old_modes = [(s, s.joint_control_mode, s.is_property_set('joint_control_mode'),
+                      s.pmx_parent_joint_enabled, s.is_property_set('pmx_parent_joint_enabled')) for s in mode_targets]
         try:
             bone_proxy.update_proxies(context, all_bones=bool(helpers), rebuild=True, authoring_rows=authoring, after_apply=after_apply)
         except Exception:
-            while len(arm.ppf_cross_links) > old_link_count:
-                arm.ppf_cross_links.remove(len(arm.ppf_cross_links) - 1)
+            cross_links._replace(arm, old_links)
+            if old_json is None:
+                if 'ppf_mmd_joints_v1' in arm: del arm['ppf_mmd_joints_v1']
+            else: arm['ppf_mmd_joints_v1'] = old_json
+            if old_sources: arm['ppf_mmd_joint_sources_v1'] = old_sources
+            elif 'ppf_mmd_joint_sources_v1' in arm: del arm['ppf_mmd_joint_sources_v1']
+            for settings, mode, mode_set, enabled, enabled_set in old_modes:
+                settings.joint_control_mode = mode
+                if not mode_set: settings.property_unset('joint_control_mode')
+                settings.pmx_parent_joint_enabled = enabled
+                if not enabled_set: settings.property_unset('pmx_parent_joint_enabled')
             raise
+        if self.import_mode == 'MMD':
+            from ..core.single_bake_restore import invalidate
+            invalidate(context.scene)
         hybrid = sum(row['hybrid'] for row in rows.values())
         self.report({'INFO'}, f"MMD: {len(bones)} bodies, {result['cross']} joints, {result['skipped']} existing joints, {hybrid} hybrid, {existing} existing bodies, {missing} unmatched bones; mass multiplier {self.mass_multiplier:.8g}")
         return {'FINISHED'}
@@ -487,7 +635,7 @@ class PPF_OT_ImportMMDPhysics(bpy.types.Operator):
         except DensityOutOfRange as exc:
             try:
                 with _helper_scope(context) as helpers:
-                    arm, _bones, rows, _plans, _existing, _missing = _plan(context, helpers)
+                    arm, _bones, rows, _plans, _existing, _missing = _plan(context, helpers, include_joints=self.import_mode == 'MMD')
                     if exc.armature_name != arm.name or exc.bone_name not in rows:
                         raise ValueError(str(exc))
                     lower, upper, details = _mass_analysis(context, rows)

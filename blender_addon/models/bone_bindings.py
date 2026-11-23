@@ -15,6 +15,8 @@ choice to the original Bone Physics authoring data.
 from .. import i18n as _ppf_i18n
 import math
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import bpy
 from ..i18n import pgettext_iface as iface
@@ -134,7 +136,7 @@ def armature_data_owner_counts():
                    if obj.type == 'ARMATURE')
 
 
-def _owned_group(self, object_type):
+def _owned_group(self, object_type, *, snapshot=None):
     """Only the unique bone/armature may synchronize its dedicated material."""
     if not self.body_uuid or self.proxy is None:return None
     proxy=self.proxy;owner=proxy_parent_armature(proxy)
@@ -142,15 +144,15 @@ def _owned_group(self, object_type):
     if owner is not None and owner.type=='ARMATURE' and owner.data!=self.id_data:return None
     if proxy.get('ppf_bone_uuid')!=self.bone_uuid or proxy.get('_solver_uuid')!=self.body_uuid:return None
     if isinstance(self.id_data,bpy.types.Armature):
-        if sum(b.ppf_bone_physics.proxy==proxy for b in self.id_data.bones)!=1:return None
-    arms=[o for o in bpy.data.objects if o.type=='ARMATURE' and o.data==self.id_data]
+        if (sum(b.ppf_bone_physics.proxy==proxy for b in self.id_data.bones) if snapshot is None else snapshot['proxy_counts'].get(proxy.as_pointer(),0))!=1:return None
+    arms=([o for o in bpy.data.objects if o.type=='ARMATURE' and o.data==self.id_data] if snapshot is None else snapshot['arms_by_data'].get(self.id_data.as_pointer(),()))
     if len(arms)!=1 or len(arms[0].users_scene)!=1:return None
     scene=proxy.users_scene[0];arm=arms[0]
     if scene.objects.get(arm.name)!=arm or proxy.get('ppf_armature_uuid')!=arm.ppf_armature_uuid:return None
-    if sum(o.get('_solver_uuid')==self.body_uuid for o in scene.objects)!=1:return None
+    if (sum(o.get('_solver_uuid')==self.body_uuid for o in scene.objects) if snapshot is None else snapshot['body_counts'].get(scene.as_pointer(),{}).get(self.body_uuid,0))!=1:return None
     if owner is None or owner.type!='ARMATURE':
         if any(o.type=='ARMATURE' and o.data!=self.id_data and
-               o.ppf_armature_uuid==proxy.get('ppf_armature_uuid') for o in bpy.data.objects):return None
+               o.ppf_armature_uuid==proxy.get('ppf_armature_uuid') for o in (bpy.data.objects if snapshot is None else snapshot['arms_by_uuid'].get(proxy.get('ppf_armature_uuid'),()))):return None
     for group in _material_groups_of(self):
         if group.object_type==object_type and len(group.assigned_objects)==1 and group.assigned_objects[0].uuid==self.body_uuid:
             return group
@@ -175,7 +177,7 @@ def proxy_parent_armature(proxy):
     return None
 
 
-def validate_proxy_owner(armature,bone, *, data_owner_counts=None, scene_user_counts=None, proxy_counts=None):
+def validate_proxy_owner(armature,bone, *, data_owner_counts=None, scene_user_counts=None, proxy_counts=None, arms_by_uuid=None):
     """Refuse copied/stale pointers before any authoring mutation."""
     if armature.library or armature.data.library:raise _error('Make the armature local before authoring bone physics')
     arm_scene_users = (len(armature.users_scene) if scene_user_counts is None
@@ -198,7 +200,7 @@ def validate_proxy_owner(armature,bone, *, data_owner_counts=None, scene_user_co
     if owner is not None and owner!=armature:
         raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
     if owner is None and any(
-            o!=armature and o.type=='ARMATURE' and o.ppf_armature_uuid==armature.ppf_armature_uuid for o in bpy.data.objects):
+            o!=armature and o.type=='ARMATURE' and o.ppf_armature_uuid==armature.ppf_armature_uuid for o in (bpy.data.objects if arms_by_uuid is None else arms_by_uuid.get(armature.ppf_armature_uuid, ()))):
         raise _error('Duplicate armature identity; duplicated rigs need independent bindings')
     duplicate = (any(other != bone and other.ppf_bone_physics.proxy == proxy for other in armature.data.bones)
                  if proxy_counts is None else proxy_counts.get(proxy.as_pointer(), 0) > 1)
@@ -457,6 +459,35 @@ def _set_cone_stiffness_degree(self,value):
     self.swing_cone_stiffness=value
 
 
+def _restoring_degree_accessors(field):
+    scale = 1000. * math.pi / 180.
+
+    def get(self):
+        return float(getattr(self, field)) * scale
+
+    def set(self, value):
+        value = float(value) / scale
+        if not math.isfinite(value) or value < 0.:
+            raise ValueError('圆锥回正参数必须为有限非负值')
+        setattr(self, field, value)
+
+    return dict(get=get, set=set)
+
+
+def _angular_control(settings):
+    stiffness = dict(zip(AXES, settings.angular_stiffness))
+    damping = dict(zip(AXES, settings.angular_damping))
+    if settings.angular_restoring_mode == 'CONE':
+        # Equal weights in the swing chart give a radial spring and damping.
+        for axis in AXES[1:]:
+            stiffness[axis] = float(settings.swing_restoring_stiffness)
+            damping[axis] = float(settings.swing_restoring_damping)
+    if settings.joint_control_mode == 'NATIVE':
+        stiffness = {axis: value * settings.angular_restoring_multiplier for axis, value in stiffness.items()}
+    return dict(coordinate_model=MODEL, stiffness_Nm_per_rad=stiffness,
+                damping_Nms_per_rad=damping)
+
+
 def _cancel_recreate_geometry_intent(self, _context):
     # A deliberate edit after Delete cancels the one-shot reconstruction
     # request immediately, even if the author later enters the old value.
@@ -473,6 +504,12 @@ class PPF_BonePhysics(PropertyGroup):
     body_uuid: StringProperty(options=NOT_ANIMATED)
     joint_uuid: StringProperty(options=NOT_ANIMATED)
     use_hierarchy_joint: BoolProperty(name="连接父骨物理", description="使用骨架父级生成物理关节或运动学锚点", default=True, options=NOT_ANIMATED)
+    joint_control_mode: EnumProperty(
+        name="关节控制方式",
+        items=[('NATIVE', '原生', '使用 PPF 原生父骨关节控制', 0),
+               ('MMD', 'MMD', '两端都使用 MMD 时启用导入的 PMX 关节', 1)],
+        default='NATIVE', options=NOT_ANIMATED)
+    pmx_parent_joint_enabled: BoolProperty(name="连接父骨物理", description="启用当前父子骨之间已导入的 PMX 关节", default=True, options=NOT_ANIMATED)
     auto_follow_parent: BoolProperty(name="Follow Nonphysical Parent", description="通过内部运动学锚点跟随父骨骼，保留作者偏移，不改变父骨骼物理状态；跟随时仅支持自由动态，不支持独立接管事件", default=True, options=NOT_ANIMATED)
     group_uuid: StringProperty(options=NOT_ANIMATED)
     proxy: PointerProperty(type=bpy.types.Object, poll=_mesh_only, update=_mark_mass_dirty, options=NOT_ANIMATED)
@@ -515,6 +552,13 @@ class PPF_BonePhysics(PropertyGroup):
     anchor_stiffness: FloatProperty(name="Anchor Stiffness (N/m)", default=200000., min=0., options=NOT_ANIMATED)
     angular_stiffness: FloatVectorProperty(name="Angular Stiffness (Nm/rad)", size=3, default=(.02, .04, .04), min=0., precision=5, options=NOT_ANIMATED)
     angular_damping: FloatVectorProperty(name="Angular Damping (Nms/rad)", size=3, default=(.001, .001, .001), min=0., precision=5, options=NOT_ANIMATED)
+    mmd_auto_epoch: StringProperty(default='', options={'HIDDEN'})
+    angular_restoring_multiplier: FloatProperty(name='恢复刚度倍率', description='缩放原生关节旋转恢复力，保持阻尼不变', default=1.0, min=0.0, options=NOT_ANIMATED)
+    angular_restoring_mode: EnumProperty(name='摆动回正', items=[('AXES','分轴','分别设置 Y/Z 摆动回正'),('CONE','圆锥','各个摆动方向共用回正刚度和阻尼，从中立姿态起生效，X 扭转独立')], default='AXES', options=NOT_ANIMATED)
+    swing_restoring_stiffness: FloatProperty(name='圆锥回正刚度（N·m/rad）', default=.04, min=0., precision=5, options=NOT_ANIMATED)
+    swing_restoring_damping: FloatProperty(name='圆锥回正阻尼（N·m·s/rad）', default=.001, min=0., precision=5, options=NOT_ANIMATED)
+    swing_restoring_stiffness_degree: FloatProperty(name='圆锥回正刚度 N·mm/°', min=0., precision=6, options={'SKIP_SAVE'}, **_restoring_degree_accessors('swing_restoring_stiffness'))
+    swing_restoring_damping_degree: FloatProperty(name='圆锥回正阻尼 N·mm·s/°', min=0., precision=6, options={'SKIP_SAVE'}, **_restoring_degree_accessors('swing_restoring_damping'))
     soft_limit_mode: EnumProperty(name='摆动范围', items=[('AXES','分轴','分别设置Y/Z软角度范围'),('CONE','圆锥','各个摆动方向共用圆形软范围，X扭转独立')], default='AXES', options=NOT_ANIMATED)
     swing_cone_half_angle: FloatProperty(name='圆锥半角', description='相对父关节轴的圆形软范围；超过后额外回弹', subtype='ANGLE', unit='ROTATION', default=math.pi/4, min=1.e-6, max=3.1405, options=NOT_ANIMATED)
     swing_cone_stiffness: FloatProperty(name='圆锥刚度（Nm/rad）', default=.04, min=0., options=NOT_ANIMATED)
@@ -615,6 +659,34 @@ def similarity_frame_scale(matrix, name):
     return rigid_matrix(frame, name), scale
 
 
+_bone_frame_cache = ContextVar('ppf_bone_frame_cache', default=None)
+
+
+@contextmanager
+def bone_frame_cache():
+    """Cache only while the caller guarantees an unchanged evaluation frame."""
+    token = _bone_frame_cache.set({'rest': {}, 'frame': {}})
+    try:
+        yield
+    finally:
+        _bone_frame_cache.reset(token)
+
+
+def _bone_key(bone):
+    pointer = getattr(bone, 'as_pointer', None)
+    return pointer() if callable(pointer) else id(bone)
+
+
+def _cached_rest_frame(bone):
+    cache = _bone_frame_cache.get()
+    if cache is None:
+        return _rest_frame_for_drift(bone.matrix_local)
+    key = _bone_key(bone)
+    if key not in cache['rest']:
+        cache['rest'][key] = _rest_frame_for_drift(bone.matrix_local)
+    return cache['rest'][key]
+
+
 def _rest_frame_for_drift(rest):
     """Admit only the existing narrow finite, near-rigid rest envelope."""
     if (not all(math.isfinite(v) for row in rest for v in row)
@@ -644,7 +716,7 @@ def _animated_rest_drift_frame(armature, bone):
         if current.name in seen:
             return None
         seen.add(current.name)
-        info = _rest_frame_for_drift(current.matrix_local)
+        info = _cached_rest_frame(current)
         if info is None:
             return None
         chain.append((current, info[0], info[1]))
@@ -697,6 +769,11 @@ def _animated_rest_drift_frame(armature, bone):
 
 def bone_world_frame_scale(armature, bone):
     """Return a rigid world head frame and frozen total object/pose scale."""
+    cache = _bone_frame_cache.get()
+    key = (_bone_key(armature), _bone_key(bone))
+    if cache is not None and key in cache['frame']:
+        frame, scale = cache['frame'][key]
+        return frame.copy(), scale
     world, object_scale = similarity_frame_scale(armature.matrix_world, armature.name)
     pose = armature.pose.bones[bone.name].matrix
     rest = bone.matrix_local
@@ -709,7 +786,7 @@ def bone_world_frame_scale(armature, bone):
     repaired = _animated_rest_drift_frame(armature, bone)
     if repaired is not None:
         pose_frame, pose_scale = repaired
-    elif (same_rest_orientation and _rest_frame_for_drift(rest) is not None
+    elif (same_rest_orientation and _cached_rest_frame(bone) is not None
             and all(math.isfinite(v) for row in pose for v in row)
             and all(abs(pose[3][j] - (1. if j == 3 else 0.)) <= 1.e-7 for j in range(4))
             and math.isfinite(gram_error) and gram_error <= 1.e-4
@@ -722,7 +799,10 @@ def bone_world_frame_scale(armature, bone):
     rotation = (world.to_quaternion() @ pose_frame.to_quaternion()).normalized()
     frame = rotation.to_matrix().to_4x4()
     frame.translation = armature.matrix_world @ pose.translation
-    return rigid_matrix(frame, bone.name), object_scale * pose_scale
+    result = rigid_matrix(frame, bone.name), object_scale * pose_scale
+    if cache is not None:
+        cache['frame'][key] = (result[0].copy(), result[1])
+    return result
 
 
 def bone_world_matrix(armature, bone):
@@ -766,10 +846,14 @@ def _frame(settings, prefix):
     return {"translation_m": list(getattr(settings, prefix + "_frame_translation")), "quaternion_wxyz": list(q)}
 
 
-def has_physical_joint_parent(bone, enabled_names=None):
-    """Physical or automatic parent endpoint; a Blender hierarchy alone is not a joint."""
+def has_physical_joint_parent(bone, enabled_names=None, *, arm=None):
+    """Whether this bone authors a generated PPF joint or automatic anchor."""
     if bone is None or bone.parent is None or not getattr(bone.ppf_bone_physics, 'use_hierarchy_joint', True):
         return False
+    if arm is not None:
+        from ..core.encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
+        if effective_parent_joint_pair(bone, parent_joint_pairs(arm), enabled_names=enabled_names) is not None:
+            return False
     parent_enabled = (bone.parent.name in enabled_names if enabled_names is not None
                       else bool(bone.parent.ppf_bone_physics.enabled))
     return bool(parent_enabled or getattr(bone.ppf_bone_physics, 'auto_follow_parent', True))
@@ -869,6 +953,7 @@ def collect_bindings(context):
     from ..core.uuid_registry import get_object_uuid
     from mathutils import Euler
     from .bone_collision import settings_record
+    from ..core.encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
     out = {"schema": "PPF_BLENDER_BONES_V1", "coordinate_space": "BLENDER_Z_UP", "scene_unit_scale_m": float(context.scene.unit_settings.scale_length), "frame_start": int(context.scene.frame_current), "armatures": [], "bindings": []}
     # Preserve legacy enum values for old files, but refuse their transfer.
     for arm in context.scene.objects:
@@ -896,6 +981,7 @@ def collect_bindings(context):
             raise _error("Duplicate armature identity; duplicated rigs need independent bindings")
         seen_armatures.add(arm.ppf_armature_uuid)
         out["armatures"].append({"armature_uuid": arm.ppf_armature_uuid, "object_name": arm.name, "matrix_world_blender": _matrix_rows(arm.matrix_world)})
+        stored_pmx_pairs = parent_joint_pairs(arm)
         for bone in sorted(enabled, key=lambda b: b.name):
             s = bone.ppf_bone_physics; proxy = s.proxy
             if not proxy or proxy.type != "MESH" or context.scene.objects.get(proxy.name) != proxy:
@@ -905,7 +991,7 @@ def collect_bindings(context):
             if s.bone_uuid in seen_bones or s.body_uuid in seen_bodies:
                 raise _error("Duplicate bone or body identity; do not share a proxy between bones")
             seen_bones.add(s.bone_uuid);seen_bodies.add(s.body_uuid)
-            hierarchy_parent = bone.parent if s.use_hierarchy_joint else None
+            hierarchy_parent = bone.parent if s.use_hierarchy_joint and effective_parent_joint_pair(bone, stored_pmx_pairs) is None else None
             parent = hierarchy_parent if hierarchy_parent and hierarchy_parent.ppf_bone_physics.enabled else None
             nonphysical_parent = hierarchy_parent if hierarchy_parent and parent is None else None
             auto_parent = bool(nonphysical_parent and getattr(s, 'auto_follow_parent', True))
@@ -939,7 +1025,7 @@ def collect_bindings(context):
             bone_world, author_scale = bone_world_frame_scale(arm, bone)
             proxy_world = rigid_matrix(proxy.matrix_world.copy(), proxy.name)
             axis = Matrix.Rotation(math.pi/2, 4, 'Z') @ Euler(tuple(s.joint_axis_euler)).to_matrix().to_4x4()
-            physics = {"density_kg_per_m3": float(s.density if s.is_property_set("density") else (group.solid_density if expected_type == "SOLID" else group.pdrd_density)), "anchor_stiffness_N_per_m": float(s.anchor_stiffness), "collide_connected": bool(s.collide_connected), "angular_control_v1": {"coordinate_model": MODEL, "stiffness_Nm_per_rad": dict(zip(AXES, s.angular_stiffness)), "damping_Nms_per_rad": dict(zip(AXES, s.angular_damping))}, "angular_soft_limits_v1": {"coordinate_model": MODEL, **{a: {"enabled": bool(s.soft_limits_enabled[i]), "lower_rad": float(s.soft_lower[i]), "upper_rad": float(s.soft_upper[i]), "stiffness_Nm_per_rad": float(s.soft_stiffness[i])} for i, a in enumerate(AXES)}}}
+            physics = {"density_kg_per_m3": float(s.density if s.is_property_set("density") else (group.solid_density if expected_type == "SOLID" else group.pdrd_density)), "anchor_stiffness_N_per_m": float(s.anchor_stiffness), "collide_connected": bool(s.collide_connected), "angular_control_v1": _angular_control(s), "angular_soft_limits_v1": {"coordinate_model": MODEL, **{a: {"enabled": bool(s.soft_limits_enabled[i]), "lower_rad": float(s.soft_lower[i]), "upper_rad": float(s.soft_upper[i]), "stiffness_Nm_per_rad": float(s.soft_stiffness[i])} for i, a in enumerate(AXES)}}}
             if s.soft_limit_mode=='CONE':
                 limits=physics['angular_soft_limits_v1']
                 for a in AXES[1:]:limits[a]['enabled']=False

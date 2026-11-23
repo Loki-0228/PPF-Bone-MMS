@@ -378,6 +378,11 @@ fn root_final_budget_exhausted(step:u32,maximum:u32,final_step:bool,active_roots
     (!final_step||active_roots)&&maximum>0&&step>=maximum
 }
 fn initialize_final_clock(final_step:bool,initialized:bool)->bool {final_step&&!initialized}
+fn root_boundary_ready(preserve_boundary:bool,full_sweep_accepted:bool,step:u32,maximum:u32)->bool {
+    // The final iteration uses the same index and still runs its own
+    // shortened solve and CCD. Leave that slot available.
+    !preserve_boundary || full_sweep_accepted || step.saturating_add(1)>=maximum
+}
 // Experimental routing into the existing bounded, fully restored subdivision.
 // A rounded candidate refusal still refuses the entire uncommitted trial.
 fn root_acceptance_retry_enabled()->bool {
@@ -969,8 +974,8 @@ unsafe fn advance_trial<D: Device>(
     // STEP A5. The step size this advance aims at. Host arithmetic on two
     // scalars the scene already carries.
     super::roots::gate_runtime(data,state,prm.playback)?;
-    let root_plan = state.roots.plan_step(prm.time,prm.dt * prm.playback)?;
-    let root_plan = state.fem_roots.plan(prm.time,prm.dt*prm.playback,root_plan)?;
+    let authored_root_plan = state.roots.plan_step(prm.time,prm.dt * prm.playback)?;
+    let root_plan = state.fem_roots.plan(prm.time,prm.dt*prm.playback,authored_root_plan)?;
     let root_plan = if kinematics_shortened.is_some() {
         prepared.ok_or_else(|| Fatal::invariant("KINEMATICS_PLAN: missing prepared endpoint"))?
     } else {
@@ -982,6 +987,11 @@ unsafe fn advance_trial<D: Device>(
     if state.fem_roots.runtime.is_some()&&prm.playback!=1. {return Err(Fatal::invariant("FEM event physical clock requires unit playback"));}
     let mut dt = root_plan.integration_dt_s;
     let mut root_attempt=if state.fem_roots.runtime.is_some(){state.roots.begin_shared(device,root_plan)?}else{state.roots.begin(device,root_plan)?};
+    // Preserve an exact authored root boundary within the existing bounded
+    // Newton loop. B3 otherwise shortens every accepted prefix and can leave
+    // a geometric series of ever smaller trials before the same key.
+    let preserve_root_boundary=prm.max_newton_steps>0 && authored_root_plan.lands_on_boundary
+        && root_plan.end_s==authored_root_plan.end_s && root_attempt.is_some();
     state.fem_roots.begin(root_plan)?;
     state.fem_roots.gate_shared_clock(root_attempt.as_ref())?;
     if state.fem_roots.prepared_end!=Some(root_plan.end_s){state.fem_roots.retarget(device,&mut state.fix)?;}
@@ -1225,6 +1235,7 @@ unsafe fn advance_trial<D: Device>(
     let mut sand_offset_trace=SandOffsetTrace::new(prm.time,vertices);
     if sand_offset_trace.enabled {sand_offset_trace.capture(device,"accepted-current",0,false,dt,0.0,1.0,1.0,state.positions.handle(),state.positions.handle(),None);}
     let mut toi_advanced: f64 = 0.0;
+    let mut full_remaining_sweep_accepted = false;
     let mut step: u32 = 1;
     let mut final_step = false;
     let mut final_clock_initialized = false;
@@ -3316,6 +3327,7 @@ unsafe fn advance_trial<D: Device>(
         // double, because it accumulates across every Newton iteration.
         if !final_step {
             toi_advanced += (1.0 - toi_advanced).max(0.0) * f64::from(toi_recale * toi);
+            full_remaining_sweep_accepted |= toi_recale == 1.0 && toi == 1.0;
         }
         // PRINTED AT EVERY NEWTON ITERATION, so it is a bare transcript line
         // rather than a debug one. It
@@ -3753,7 +3765,8 @@ unsafe fn advance_trial<D: Device>(
             }
             break;
         }
-        if toi_advanced >= f64::from(prm.target_toi) && step >= prm.min_newton_steps {
+        if toi_advanced >= f64::from(prm.target_toi) && step >= prm.min_newton_steps
+            && root_boundary_ready(preserve_root_boundary,full_remaining_sweep_accepted,step,prm.max_newton_steps) {
             final_step = true;
         } else {
             step += 1;
@@ -3777,6 +3790,7 @@ unsafe fn advance_trial<D: Device>(
     let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||analytic_assembly_ledger.cleanup(device)));
     let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||frozen_newton_witness.cleanup(device)));
     if result.success() {
+        let mut reverse_pin_face_edges = Vec::new();
         // STEP C1 and C2. The final AABB refresh and `check_intersection`: the
         // SECOND of the two things that make this solver penetration-free. The
         // ACCD filter refuses a step that would cross; this reports a crossing
@@ -3792,7 +3806,10 @@ unsafe fn advance_trial<D: Device>(
             let SolverState {
                 contact: contact_state,
                 eval_x,
+                positions: last_accepted,
                 prop_vertex,
+                fix,
+                pull,
                 ..
             } = &mut *state;
             let pose = eval_x.handle();
@@ -3830,8 +3847,26 @@ unsafe fn advance_trial<D: Device>(
             // gate costs today.
             let _gate = std::time::Instant::now();
             eval_x.download(device)?;
-            let report =
-                contact.check_intersection(device, data, mesh_refs, pose, eval_x.host(), prop_vertex.host(), windows)?;
+            let mut report =
+                contact.check_intersection(device, data, mesh_refs, pose, last_accepted.handle(), eval_x.host(), prop_vertex.host(), windows, !prm.disable_pin_dof_removal)?;
+            if !prm.disable_pin_dof_removal {
+                reverse_pin_face_edges = super::reverse_pin_contacts::filter_trial(
+                    device, data, last_accepted, eval_x.host(), prop_vertex.host(), fix,
+                    pull.host(), &contact.reverse_pin_face_edges, &mut report,
+                )?;
+                if !reverse_pin_face_edges.is_empty() {
+                    log::message!(
+                        "REVERSE_PIN_FE_SCOPED: start={:.17e} scoped_pairs={} rejected_pairs={}",
+                        prm.time, reverse_pin_face_edges.len(), report.found
+                    );
+                }
+            }
+            if report.scoped_soft_static_fe > 0 {
+                log::message!(
+                    "NARROW_FE_SCOPED: start={:.17e} scoped_pairs={} rejected_pairs={}",
+                    prm.time, report.scoped_soft_static_fe, report.found
+                );
+            }
             if report.is_clean() {
                 // THE CLEAN PATH IS `debug!`, SO THE TRANSCRIPT ONLY SPEAKS
                 // WHEN THE GATE FINDS SOMETHING. A line per committed pose puts
@@ -4055,6 +4090,9 @@ unsafe fn advance_trial<D: Device>(
         let fem_material_commit=if state.joints.soft.material_spin_active(){Some(state.joints.soft.prepare_material_spin_commit((*param).time)?)}else{None};
         state.positions_prev.copy_from(device, &state.positions)?;
         state.positions.copy_from(device, &state.eval_x)?;
+        if let Some(contact) = &mut state.contact {
+            contact.reverse_pin_face_edges = reverse_pin_face_edges;
+        }
         if let Some(accepted)=twist_commit {state.joints.finish_twist_commit(accepted);}
         if let Some(accepted)=material_commit {state.joints.finish_material_spin_commit(accepted);}
         if let Some(accepted)=fem_material_commit {state.joints.soft.finish_material_spin_commit(accepted);}
@@ -4224,6 +4262,15 @@ unsafe fn compute_target<D: Device>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn authored_root_boundary_leaves_the_last_iteration_for_shorter_recertification() {
+        assert!(!super::root_boundary_ready(true, false, 2, 4));
+        assert!(super::root_boundary_ready(true, false, 3, 4));
+        assert!(!super::root_final_budget_exhausted(3, 4, true, true));
+        assert!(super::root_boundary_ready(true, true, 2, 4));
+        assert!(super::root_boundary_ready(false, false, 2, 4));
+    }
+
     #[test]
     fn the_step_delay_defaults_to_zero_and_parses_milliseconds() {
         use std::time::Duration;

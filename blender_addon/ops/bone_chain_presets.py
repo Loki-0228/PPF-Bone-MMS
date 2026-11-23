@@ -6,7 +6,7 @@ import bpy
 from ..i18n.props import EnumProperty,FloatProperty
 
 from ..models import restoring_curves as curves
-from ..models.bone_chain_presets import PRESETS as CHAIN_PRESETS
+from ..models.bone_chain_presets import OPERATOR_PRESET_ITEMS, PRESETS as CHAIN_PRESETS
 from ..models.bone_bindings import active_armature, active_bone, validate_proxy_owner, sync_owned_material
 from ..models.bone_material_presets import PRESETS as MATERIAL_PRESETS, preset_values
 from ..ops import restoring_curves as curve_author
@@ -41,13 +41,19 @@ def strength_to_frequency(strength):
     return 10.0 * math.sqrt(value)
 
 
-def _joint_parent_status(bone):
+def _joint_parent_status(bone, arm=None):
     """Whether this author bone exports a real compliant parent joint."""
     parent = bone.parent
     if parent is None:
         return False, 'bone has no parent'
     parent_settings = parent.ppf_bone_physics
     settings = bone.ppf_bone_physics
+    if arm is not None:
+        from ..core.encoder.pmx_joints import effective_parent_joint_pair, parent_joint_pairs
+        if effective_parent_joint_pair(bone, parent_joint_pairs(arm)):
+            return False, 'parent uses an imported MMD joint'
+    if not settings.use_hierarchy_joint:
+        return False, 'parent joint is disabled'
     if parent_settings.enabled:
         if not parent_settings.proxy or not parent_settings.body_uuid:
             return False, 'enabled parent has no physical proxy/body'
@@ -61,7 +67,7 @@ def _joint_parent_status(bone):
 
 def _targets_for_bone(arm, bone):
     settings = bone.ppf_bone_physics
-    valid_parent, _reason = _joint_parent_status(bone)
+    valid_parent, _reason = _joint_parent_status(bone, arm)
     if not valid_parent:
         return []
     if settings.joint_mode in {'HINGE', 'D6'}:
@@ -122,7 +128,7 @@ def _active_physical_bone(context):
     if not settings.enabled or not settings.proxy:
         raise ValueError(f'{bone.name}: create and enable its physical body first')
     validate_proxy_owner(arm, bone)
-    valid_parent, reason = _joint_parent_status(bone)
+    valid_parent, reason = _joint_parent_status(bone, arm)
     if not valid_parent:
         raise ValueError(f'{bone.name}: no real parent joint is available ({reason})')
     if bone.parent.ppf_bone_physics.enabled:
@@ -138,8 +144,12 @@ def _read_direct_values(context, bone):
     """Return authored normalized controls only for compatible linear AUTO curves."""
     state = read_state(context.scene)
     if state['mode'] == 'LEGACY':
-        return {'bend_strength': frequency_to_strength(curve_author.COMMON_ANGULAR_FREQUENCY_HZ),
-                'twist_strength': frequency_to_strength(curve_author.COMMON_ANGULAR_FREQUENCY_HZ),
+        settings = bone.ppf_bone_physics
+        frequency = (curves.mmd_automatic_frequency(settings)
+                     if curves.mmd_automatic_angular_channels(settings)
+                     else curve_author.COMMON_ANGULAR_FREQUENCY_HZ)
+        return {'bend_strength': frequency_to_strength(frequency),
+                'twist_strength': frequency_to_strength(frequency),
                 'damping_ratio': .7, 'defaults': True}
     document = state['document']
     if document is None:
@@ -437,8 +447,7 @@ class PPF_OT_BoneChainPresetApply(bpy.types.Operator):
     bl_label = '应用骨骼链预设'
     bl_description = '显式应用材质/质量起点和弯曲、扭转、锚点质量/惯量自适应恢复曲线'
     bl_options = {'REGISTER', 'UNDO'}
-    preset: EnumProperty(name='链条预设', items=[(key, value.label, value.evidence)
-                            for key, value in CHAIN_PRESETS.items()], default='LIGHT_HAIR')
+    preset: EnumProperty(name='链条预设', items=OPERATOR_PRESET_ITEMS, default='LIGHT_HAIR')
     scope: EnumProperty(name='骨骼范围', items=SCOPES, default='SELECTED')
 
     def execute(self, context):

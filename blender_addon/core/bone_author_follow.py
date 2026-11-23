@@ -266,7 +266,7 @@ def _load_author_record(settings, proxy):
         return None
 
 
-def read_author_offset(scene, arm, bone):
+def read_author_offset(scene, arm, bone, *, owner_snapshot=None):
     """Read-only raw bone-local proxy offset and its authority for Edit preview.
 
     A legacy fallback describes current placement only; it is never persisted
@@ -277,7 +277,7 @@ def read_author_offset(scene, arm, bone):
         return None, 'rebuilding'
     try:
         from ..models.bone_bindings import validate_proxy_owner
-        validate_proxy_owner(arm, bone)
+        validate_proxy_owner(arm, bone, **(owner_snapshot or {}))
         settings = bone.ppf_bone_physics
         proxy = settings.proxy
         if proxy is None or scene.objects.get(proxy.name) != proxy:
@@ -635,10 +635,12 @@ def _transfer_scale_preflight_applicable(context):
     return _author_scale_checks_enabled(context.scene)
 
 
-def _sync(context, *, transfer=False):
+def _sync_steps(context, *, transfer=False):
     """Stage a whole author batch before writes; Apply Transform preserves shape."""
     global _transfer_deferred
     if context is None or context.scene is None:
+        return 0
+    if not transfer and _transfer_deferred is not None:
         return 0
     if not transfer and getattr(getattr(context, 'screen', None), 'is_animation_playing', False):
         return 0
@@ -671,8 +673,8 @@ def _sync(context, *, transfer=False):
         # Cached physical display is not authored pose. Keep the existing cache
         # and busy gates ahead of this validator and ahead of any mesh bake.
         from ..models.groups import get_addon_data
-        from .encoder.bones import _validate_static_pose_scales
-        _validate_static_pose_scales(context, get_addon_data(scene).state, scene.frame_current)
+        from .encoder.bones import _validate_static_pose_scales_steps
+        yield from _validate_static_pose_scales_steps(context, get_addon_data(scene).state, scene.frame_current)
     from .bone_geometry_edit import active
     if active():
         return 0
@@ -855,6 +857,15 @@ def apply_pending(context):
     return _sync(context)
 
 
+def _sync(context, *, transfer=False):
+    from .utils import finish_encode_steps
+    return finish_encode_steps(_sync_steps(context, transfer=transfer))
+
+
+def sync_for_transfer_steps(context):
+    return (yield from _sync_steps(context, transfer=True))
+
+
 @contextmanager
 def transfer_author_transaction(context):
     """Hold proxy meshes and roll back synchronous encoder failures."""
@@ -926,6 +937,13 @@ def transfer_author_transaction(context):
             mesh.use_fake_user = fake_user
             if not fake_user and mesh.users == 0:
                 bpy.data.meshes.remove(mesh)
+
+
+def transfer_author_geometry_changed():
+    """Whether the open encode transaction moved or rebuilt author proxies."""
+    if _transfer_deferred is None:
+        raise RuntimeError('Author geometry queried outside the transfer transaction')
+    return _transfer_deferred
 
 
 def sync_for_transfer(context):
