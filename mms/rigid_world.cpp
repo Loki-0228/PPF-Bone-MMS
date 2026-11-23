@@ -329,8 +329,11 @@ public:
             body.linear = ReadVector(state.linearVelocity);
             body.angular = ReadVector(state.angularVelocity);
             if (body.definition.motion == MMS_PHYSICS_MOTION_STATIC || !std::isfinite(smallestFeature_)) continue;
+            // A heavy PMX body's gravity force can overflow a squared length
+            // even though its acceleration is only the scene gravity.
+            const auto acceleration = ReadVector(state.force) * body.inverseMass;
             const float travel = (body.linear.length() + body.angular.length() * body.radius +
-                ReadVector(state.force).length() * body.inverseMass * step.seconds) * step.seconds;
+                acceleration.length() * step.seconds) * step.seconds;
             const float required = std::ceil(travel / std::max(1e-6f, .5f * smallestFeature_));
             if (!std::isfinite(required)) return MMS_E_FAILED;
             substeps = std::max(substeps, static_cast<unsigned>(std::min(required, float{maxSubsteps})));

@@ -125,11 +125,11 @@ template<std::size_t N> struct Scene {
 
     ~Scene() { solver.destroy(solver.user, world); }
 
-    void Step(unsigned count = 1) {
+    void Step(unsigned count = 1, const char* message = "step and write in place") {
         const MmsPhysicsStepV1 step{{sizeof(step), 1, 0}, static_cast<uint32_t>(N), 24,
             1.f / 120.f, .2f, 0.f, 0, state.data(), state.data()};
         for (unsigned i = 0; i < count; ++i) {
-            Check(solver.step(solver.user, world, &step) == MMS_OK, "step and write in place");
+            Check(solver.step(solver.user, world, &step) == MMS_OK, message);
         }
     }
 };
@@ -166,6 +166,39 @@ void CheckSynchronization(const MmsPhysicsSolverV1& api) {
     step.input = states.data();
     Check(api.step(api.user, a.world, &step) == MMS_OK && std::abs(output[0].linearVelocity[0] - .06f) < .0001f,
           "retry uses the host snapshot including reset velocities");
+}
+
+void CheckHeavyHairRigids(const MmsPhysicsSolverV1& api) {
+    constexpr float mass = 3e20f;
+    auto hair = Body(2, MMS_PHYSICS_SHAPE_CAPSULE_Y);
+    hair.mass = mass;
+    std::fill_n(hair.inertia, 3, .1f * mass);
+    hair.linearDamping = hair.angularDamping = 1.f;
+    auto initial = Pose(2, 0.f, 17.6f);
+    initial.force[1] = -98.f * mass;
+    initial.torque[2] = mass;
+    Scene damped(api, std::array{hair}, std::array{initial});
+    damped.Step(120, "step fully damped PMX hair with a finite mass-scaled gravity force");
+    Check(damped.state[0].world[13] == initial.world[13] &&
+          damped.state[0].linearVelocity[1] == 0.f && damped.state[0].angularVelocity[2] == 0.f,
+          "fully damped PMX hair stays still under its gravity force and torque");
+
+    hair.linearDamping = hair.angularDamping = 0.f;
+    const auto head = Body(1, MMS_PHYSICS_SHAPE_SPHERE, MMS_PHYSICS_MOTION_KINEMATIC);
+    auto joint = MmsPhysicsJointV1{};
+    joint.bodyB = 1;
+    joint.disableLinkedCollision = joint.useLinearReferenceFrameA = 1;
+    Identity(joint.frameA);
+    Identity(joint.frameB);
+    joint.frameA[13] = -.5f;
+    const auto anchor = Pose(1, 0.f, initial.world[13] + .5f);
+    Scene locked(api, std::array{head, hair}, std::array{anchor, initial}, {&joint, 1});
+    for (int tick = 0; tick < 240; ++tick) {
+        locked.Step(1, "step an undamped heavy PMX hair joint under gravity and torque");
+        Check(std::abs(locked.state[1].world[13] - initial.world[13]) < .001f &&
+              std::abs(locked.state[1].world[1]) < .001f,
+              "a locked PMX hair joint holds its translation and rotation under load");
+    }
 }
 
 void CheckFloor(const MmsPhysicsSolverV1& api) {
@@ -357,6 +390,7 @@ int wmain(int argc, wchar_t** argv) {
           MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF | MMS_PHYSICS_CAP_SOFT_BODY),
           "solver advertises implemented features");
     CheckSynchronization(host.solver);
+    CheckHeavyHairRigids(host.solver);
     CheckFloor(host.solver);
     CheckLinkedCollision(host.solver);
     CheckContactMaterial(host.solver);
