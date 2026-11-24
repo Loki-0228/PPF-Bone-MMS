@@ -1,5 +1,4 @@
 #include "rigid_world.hpp"
-#include "soft_world.hpp"
 
 #include <new>
 
@@ -8,6 +7,7 @@ namespace {
 struct Plugin {
     MmsPhysicsBackendApiV1 physics{};
     MmsHandle solver = 0;
+    bool stepTiming = false;
 };
 
 MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** out) noexcept {
@@ -18,15 +18,21 @@ MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** 
 
     constexpr char id[] = MMS_PHYSICS_BACKEND_SERVICE;
     MmsPhysicsBackendApiV1 physics{};
+    // Prefer the 1.3 service that carries the optional step-timing attributes.
+    // 1.3 is the only timing contract; 1.1 and 1.2 do not describe it, so a host
+    // that cannot answer 1.3 is queried again as a plain 1.0 backend.
     auto result = host->queryService(host->context, {id, sizeof(id) - 1}, 1,
-        MMS_PHYSICS_BACKEND_SOFT_MINOR, sizeof(physics), &physics);
-    if (result == MMS_E_VERSION)
+        MMS_PHYSICS_BACKEND_TIMING_MINOR, sizeof(physics), &physics);
+    const bool stepTiming = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_TIMING_MINOR;
+    if (!stepTiming) {
+        physics = {};
         result = host->queryService(host->context, {id, sizeof(id) - 1}, 1, 0, sizeof(physics), &physics);
-    if (result != MMS_OK) return result;
+        if (result != MMS_OK) return result;
+    }
     if (physics.h.size < sizeof(physics) || physics.h.major != 1) return MMS_E_VERSION;
     if (!physics.registerSolver || !physics.selectSolver || !physics.unregisterSolver) return MMS_E_ARGUMENT;
 
-    *out = new (std::nothrow) Plugin{physics};
+    *out = new (std::nothrow) Plugin{physics, 0, stepTiming};
     return *out ? MMS_OK : MMS_E_MEMORY;
 }
 
@@ -34,12 +40,13 @@ MmsResult MMS_CALL Start(void* user) noexcept {
     auto& plugin = *static_cast<Plugin*>(user);
     auto& api = plugin.physics;
     if (plugin.solver) return api.selectSolver(api.context, plugin.solver);
-    const bool soft = api.h.minor >= MMS_PHYSICS_BACKEND_SOFT_MINOR;
-    const MmsPhysicsSolverV1_1 solver{{{soft ? sizeof(MmsPhysicsSolverV1_1) : sizeof(MmsPhysicsSolverV1),
-        1, static_cast<uint16_t>(soft ? MMS_PHYSICS_BACKEND_SOFT_MINOR : 0)},
-        ppf::mms::capabilities | (soft ? MMS_PHYSICS_CAP_SOFT_BODY : 0), nullptr,
-        ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld}, ppf::mms::StepSoftWorld};
-    auto result = api.registerSolver(api.context, &solver.base, &plugin.solver);
+    // Step timing is an opt-in solver capability, not a scene requirement: only
+    // advertise it when the backend service answered as 1.3.
+    const uint64_t capabilities = ppf::mms::capabilities |
+        (plugin.stepTiming ? MMS_PHYSICS_CAP_STEP_TIMING : uint64_t{0});
+    const MmsPhysicsSolverV1 solver{{sizeof(solver), 1, 0}, capabilities, nullptr,
+        ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};
+    auto result = api.registerSolver(api.context, &solver, &plugin.solver);
     if (result != MMS_OK) return result;
     result = api.selectSolver(api.context, plugin.solver);
     if (result != MMS_OK && api.unregisterSolver(api.context, plugin.solver) == MMS_OK) plugin.solver = 0;

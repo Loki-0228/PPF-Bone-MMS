@@ -1,13 +1,17 @@
 #include <mms/physics_backend.h>
 #include <windows.h>
 
+#include "rigid_world.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <span>
 #include <string_view>
 
@@ -21,24 +25,26 @@ void Check(bool pass, const char* message) {
 
 struct Host {
     MmsPhysicsSolverV1 solver{};
-    decltype(MmsPhysicsSolverV1_1::stepSoft) stepSoft = nullptr;
-    bool supportsSoft = true;
     bool active = false;
     bool closing = false;
+    uint16_t supportedMinor = 0;
+    std::array<uint16_t, 2> requestedMinor{};
+    unsigned queries = 0;
 
     static MmsResult Query(void* context, MmsString name, uint32_t major, uint32_t minor, uint32_t size, void* out) {
-        if (std::string_view(name.data, name.bytes) != MMS_PHYSICS_BACKEND_SERVICE) return MMS_E_NOT_FOUND;
         auto& host = *static_cast<Host*>(context);
-        if (major != 1 || minor > (host.supportsSoft ? MMS_PHYSICS_BACKEND_SOFT_MINOR : 0)) return MMS_E_VERSION;
+        Check(host.queries < host.requestedMinor.size(), "the plugin queries the backend service at most twice");
+        host.requestedMinor[host.queries++] = static_cast<uint16_t>(minor);
+        if (std::string_view(name.data, name.bytes) != MMS_PHYSICS_BACKEND_SERVICE) return MMS_E_NOT_FOUND;
+        if (major != 1 || minor > host.supportedMinor) return MMS_E_VERSION;
         if (size < sizeof(MmsPhysicsBackendApiV1)) return MMS_E_ARGUMENT;
         *static_cast<MmsPhysicsBackendApiV1*>(out) = {{sizeof(MmsPhysicsBackendApiV1), 1, static_cast<uint16_t>(minor)}, context,
             [](void* user, const MmsPhysicsSolverV1* solver, MmsHandle* handle) -> MmsResult {
                 auto& host = *static_cast<Host*>(user);
                 Check(!host.solver.create, "a plugin registers only one solver");
-                Check(solver->h.major == 1 && solver->h.minor == unsigned(host.supportsSoft) &&
-                      solver->h.size == (host.supportsSoft ? sizeof(MmsPhysicsSolverV1_1) : sizeof(*solver)), "solver ABI");
+                Check(solver->h.major == 1 && solver->h.minor == 0 &&
+                      solver->h.size == sizeof(*solver), "rigid solver ABI");
                 host.solver = *solver;
-                if (host.supportsSoft) host.stepSoft = reinterpret_cast<const MmsPhysicsSolverV1_1*>(solver)->stepSoft;
                 *handle = 12;
                 return MMS_OK;
             }, nullptr, [](void* user, MmsHandle handle) -> MmsResult {
@@ -51,7 +57,6 @@ struct Host {
                 if (host.closing) return MMS_E_NOT_READY;
                 if (handle != 12 || !host.solver.create) return MMS_E_NOT_FOUND;
                 host.solver = {};
-                host.stepSoft = nullptr;
                 host.active = false;
                 return MMS_OK;
             }};
@@ -110,6 +115,14 @@ MmsPhysicsJointV1 FreeJoint() {
     return joint;
 }
 
+struct Timing {
+    float seconds;
+    float timelineSpeed;
+    uint32_t stepRateHz;
+    uint32_t referenceRateHz;
+    float frameBudgetSeconds = 0.f;
+};
+
 template<std::size_t N> struct Scene {
     const MmsPhysicsSolverV1& solver;
     std::array<MmsPhysicsStateV1, N> state;
@@ -126,10 +139,35 @@ template<std::size_t N> struct Scene {
     ~Scene() { solver.destroy(solver.user, world); }
 
     void Step(unsigned count = 1, const char* message = "step and write in place") {
+        StepSeconds(count, 1.f / 120.f, message);
+    }
+
+    void StepSeconds(unsigned count, float seconds, const char* message = "step and write in place") {
         const MmsPhysicsStepV1 step{{sizeof(step), 1, 0}, static_cast<uint32_t>(N), 24,
-            1.f / 120.f, .2f, 0.f, 0, state.data(), state.data()};
+            seconds, .2f, 0.f, 0, state.data(), state.data()};
         for (unsigned i = 0; i < count; ++i) {
             Check(solver.step(solver.user, world, &step) == MMS_OK, message);
+        }
+    }
+
+    void StepTimed(unsigned count, const Timing& timing, const char* message = "step the extended record") {
+        MmsPhysicsStepV1_1 step{};
+        step.base.h = {sizeof(step), 1, 1};
+        step.base.stateCount = static_cast<uint32_t>(N);
+        step.base.solverIterations = 24;
+        step.base.seconds = timing.seconds;
+        step.base.erp = .2f;
+        step.base.cfm = 0.f;
+        step.base.reserved = 0;
+        step.base.input = state.data();
+        step.base.output = state.data();
+        step.timelineSpeed = timing.timelineSpeed;
+        step.stepRateHz = timing.stepRateHz;
+        step.referenceRateHz = timing.referenceRateHz;
+        step.frameBudgetSeconds = timing.frameBudgetSeconds;
+        const auto* base = reinterpret_cast<const MmsPhysicsStepV1*>(&step);
+        for (unsigned i = 0; i < count; ++i) {
+            Check(solver.step(solver.user, world, base) == MMS_OK, message);
         }
     }
 };
@@ -216,6 +254,26 @@ void CheckFloor(const MmsPhysicsSolverV1& api) {
     Check(std::abs(scene.state[2].world[13] - 1.f) < .04f, "box rests on translated plane");
     Check(std::abs(scene.state[3].world[13] - 1.25f) < .05f, "Y capsule uses cylinder length");
     Check(scene.state[4].world[13] < -10.f, "collision mask excludes floor");
+}
+
+void CheckProxyOrientation(const MmsPhysicsSolverV1& api) {
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
+        Body(2, MMS_PHYSICS_SHAPE_SPHERE), Body(3, MMS_PHYSICS_SHAPE_SPHERE)};
+    auto states = std::array{Pose(1), Pose(2, -3.f, 3.f), Pose(3, 3.f, 3.f)};
+    for (std::size_t i = 1; i < bodies.size(); ++i) {
+        bodies[i].size[0] = 1.5f;
+        for (auto& inertia : bodies[i].inertia) inertia = 0.f;
+        states[i].force[1] = -19.62f;
+    }
+    // The surface halfway between two rings is lower than the pole. Holding
+    // both orientations isolates the proxy geometry from the angular solver.
+    RotateZ(states[2].world, std::numbers::pi_v<float> / 16);
+    Scene scene(api, bodies, states);
+    scene.Step(240);
+    const float upright = scene.state[1].world[13];
+    const float tilted = scene.state[2].world[13];
+    Check(std::abs(upright - 1.5f) < .01f && std::abs(tilted - 1.47f) < .01f,
+          "sphere contact uses the oriented polyhedral surface");
 }
 
 void CheckLinkedCollision(const MmsPhysicsSolverV1& api) {
@@ -351,23 +409,130 @@ void CheckChain(const MmsPhysicsSolverV1& api) {
     }
 }
 
-void CheckSoft(const Host& host) {
-    const MmsPhysicsSoftNodeV1 nodes[]{
-        {{0,1,0},{0,1,0},0}, {{1.8f,1,0},{1.8f,1,0},1}, {{.4f,2,0},{.4f,2,0},1},
-        {{.5f,-.3f,0},{0,.2f,0},1}, {{0,0,0},{0,0,0},1}};
-    const MmsPhysicsSoftLinkV1 links[]{{{0,1},1,.8f},{{0,2},1,.8f}};
-    const MmsPhysicsSoftFaceV1 faces[]{{{0,1,2},{1,1,1.41421356f},.6f}};
-    const MmsPhysicsSoftAnchorV1 anchors[]{{4,{0,2,0},1}};
-    const MmsPhysicsSoftContactV1 contacts[]{{1,{3},{1},{0,1,0},0,.04f,.6f,{}}};
-    MmsPhysicsSoftPositionV1 positions[5]{};
-    MmsPhysicsSoftReactionV1 anchorReaction{}, contactReaction{};
-    const MmsPhysicsSoftStepV1 step{{sizeof(step),1,0},5,2,1,1,1,64,1.f/60,
-        nodes,links,faces,anchors,contacts,positions,&anchorReaction,&contactReaction};
-    Check(host.stepSoft && host.stepSoft(host.solver.user,&step) == MMS_OK,"solve PPF cloth, floor and anchor together");
-    Check(positions[0].position[1] == 1 && positions[0].position[0] == 0,"keep pin fixed");
-    Check(positions[1].position[0] < 1.2f && positions[2].position[0] < .3f,"PPF elasticity restores stretch and shear");
-    Check(positions[3].position[1] > 0 && contactReaction.impulse[1] < 0,"cubic contact resolves floor and returns a reaction");
-    Check(positions[4].position[1] > 1.99f && anchorReaction.impulse[1] < 0,"soft anchor moves and returns a reaction");
+void CheckStepPacing() {
+    using namespace ppf::mms;
+    constexpr unsigned max = 8;
+    Check(StepWallBudget(60, 0.f) == 1.f / 60.f && StepWallBudget(1, 0.f) == 1.f &&
+          StepWallBudget(0, 0.f) == 0.f,
+          "without a frame budget the host step budget is one over the step rate");
+    Check(StepWallBudget(60, .008f) == .008f, "a smaller frame budget wins over the host step length");
+    Check(StepWallBudget(1000, .008f) == .001f, "a smaller host step length wins over the frame budget");
+    Check(StepWallBudget(60, -1.f) == 1.f / 60.f &&
+          StepWallBudget(60, std::numeric_limits<float>::quiet_NaN()) == 1.f / 60.f,
+          "a non-positive or non-finite frame budget means no per-frame limit");
+    Check(UpdateStepCost(0.f, .01f) == .01f, "the first cost sample initializes the estimate");
+    Check(std::abs(UpdateStepCost(.01f, .02f) - .012f) < 1e-7f, "the cost estimate uses an 0.8/0.2 EMA");
+    Check(UpdateStepCost(.012f, 0.f) == .012f && UpdateStepCost(.012f, -1.f) == .012f,
+          "invalid cost samples keep the estimate");
+    Check(PacedSubsteps(1.f / 60.f, 0.f, 0, max) == max &&
+          PacedSubsteps(1.f / 60.f, -1.f, 2, max) == max,
+          "no cost sample keeps the requested substeps");
+    Check(PacedSubsteps(.1f, .02f, 1, max) == 4, "the 0.85 budget share applies before the floor");
+    Check(PacedSubsteps(1.f / 60.f, .01f, 2, max) == 2, "the pace follows the measured per-substep cost");
+    Check(PacedSubsteps(1.f / 60.f, 1.f / 60.f, 2, max) == 1, "a budget-filling cost paces to one substep");
+    Check(PacedSubsteps(1.f / 60.f, 10.f, 1, max) == 1, "an over-budget step clamps to one substep");
+    Check(PacedSubsteps(1.f, 1e-6f, 8, max) == max, "a huge budget clamps to the substep maximum");
+    Check(SubstepsWithinPace(2, 1, max) == 1 && SubstepsWithinPace(6, 4, max) == 4 &&
+          SubstepsWithinPace(1, 8, max) == 1,
+          "the pace caps the normalized substeps and never drops below one");
+    std::puts("step pacing helper: frame budget, 0.85 budget share, 0.8/0.2 cost EMA, floor and 1..8 clamp verified");
+}
+
+void CheckTiming(const MmsPhysicsSolverV1& api) {
+    static_assert(sizeof(MmsPhysicsStepV1_1) == 64 && offsetof(MmsPhysicsStepV1_1, timelineSpeed) == 48 &&
+        offsetof(MmsPhysicsStepV1_1, stepRateHz) == 52 && offsetof(MmsPhysicsStepV1_1, referenceRateHz) == 56 &&
+        offsetof(MmsPhysicsStepV1_1, frameBudgetSeconds) == 60,
+        "extended step record layout");
+    Check(sizeof(MmsPhysicsStepV1) == 48 && sizeof(MmsPhysicsStepV1_1) == 64,
+          "step record versions keep their ABI sizes");
+
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
+        Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
+    bodies[0].restitution = bodies[1].restitution = 1.f;
+    bodies[0].friction = bodies[1].friction = 0.f;
+    auto states = std::array{Pose(1), Pose(2, 0.f, .6f)};
+    states[1].force[1] = -19.62f;
+
+    const auto deviation = [](const MmsPhysicsStateV1& a, const MmsPhysicsStateV1& b) {
+        float total = 0.f;
+        for (int axis = 0; axis < 3; ++axis) {
+            total = std::max({total, std::abs(a.world[12 + axis] - b.world[12 + axis]),
+                std::abs(a.linearVelocity[axis] - b.linearVelocity[axis]),
+                std::abs(a.angularVelocity[axis] - b.angularVelocity[axis])});
+        }
+        return total;
+    };
+
+    // 30 fps playback: 60 host steps of 1/60 authored seconds.
+    constexpr Timing playback30{1.f / 60.f, 1.f, 60, 60};
+    // 60 fps playback: 30 host steps of 1/30 authored seconds (timelineSpeed 2).
+    constexpr Timing playback60{1.f / 30.f, 2.f, 60, 60};
+    Check(std::abs(playback30.seconds / playback30.timelineSpeed - 1.f / playback30.stepRateHz) < 1e-7f &&
+          std::abs(playback60.seconds / playback60.timelineSpeed - 1.f / playback60.stepRateHz) < 1e-7f,
+          "both playback rates keep one wall-clock step per host step");
+
+    // Before any wall-clock cost sample exists the pace is the substep maximum,
+    // so the first timed step equals the same step through a legacy record, with
+    // or without a host frame budget.
+    constexpr Timing playback30Frame{1.f / 60.f, 1.f, 60, 60, .008f};
+    Scene firstTimed(api, bodies, states), firstLegacy(api, bodies, states);
+    firstTimed.StepTimed(1, playback30Frame, "step the first timed record with a 8 ms frame budget");
+    firstLegacy.StepSeconds(1, playback30.seconds, "step the first legacy record");
+    Check(deviation(firstTimed.state[1], firstLegacy.state[1]) == 0.f,
+          "the first timed step keeps the requested substeps before a cost sample exists");
+
+    // The wall-clock pace must not decide this comparison: both runs use a host
+    // step budget of 1 s (stepRateHz 1), which no short test scene can exhaust, so
+    // only the reference-rate normalization is under test. The realistic 60 Hz
+    // budget is covered by the pacing helper boundaries above.
+    constexpr Timing compared30{1.f / 60.f, 1.f, 1, 60};
+    constexpr Timing compared60{1.f / 30.f, 2.f, 1, 60};
+    Scene reference(api, bodies, states), doubled(api, bodies, states), legacy(api, bodies, states);
+    reference.StepTimed(60, compared30, "step authored 1/60 s records at 30 fps playback");
+    doubled.StepTimed(30, compared60, "step doubled authored records at 60 fps playback");
+    // Control: the legacy record stream an unmodified plugin receives at 60 fps
+    // playback (base.seconds already doubled and no timing attributes). The old
+    // implementation integrates one 1/30 authored second per call and drifts.
+    legacy.StepSeconds(30, 1.f / 30.f, "step the legacy record stream at 60 fps playback");
+
+    const float timingDeviation = deviation(reference.state[1], doubled.state[1]);
+    const float legacyDeviation = deviation(reference.state[1], legacy.state[1]);
+    std::printf("step timing deviation: normalized %.3e, legacy %.3e\n", timingDeviation, legacyDeviation);
+    Check(timingDeviation < 1e-4f, "normalized substeps match the authored 30 fps trajectory");
+    Check(legacyDeviation > timingDeviation * 10.f && legacyDeviation > 1e-3f,
+          "the legacy step timing drifts from the authored trajectory");
+
+    // A timed record whose wall budget is far above the measured cost keeps the
+    // normalized substeps, so the timed path matches legacy records for the same
+    // authored steps. stepRateHz 1 leaves a 1 s budget per host step, which no
+    // short test scene can exhaust, so this assertion is not wall-clock sensitive.
+    constexpr Timing roomyTiming{1.f / 60.f, 1.f, 1, 60, 1.f};
+    Scene paced(api, bodies, states), unpaced(api, bodies, states);
+    paced.StepTimed(30, roomyTiming, "step timed records with a budget above the measured cost");
+    unpaced.StepSeconds(30, 1.f / 60.f, "step the same authored steps through legacy records");
+    Check(deviation(paced.state[1], unpaced.state[1]) == 0.f,
+          "cheap timed steps keep the normalized substep result");
+
+    // Malformed attributes keep the legacy base fields instead of failing the step.
+    Scene invalid(api, bodies, states);
+    invalid.StepTimed(60, Timing{1.f / 60.f, -1.f, 0, 60}, "step an invalid extended record");
+    Check(deviation(reference.state[1], invalid.state[1]) < 1e-6f,
+          "an invalid timing record keeps the legacy substep path");
+
+    // The frame budget is validated as wall-clock seconds in [0, 1]. A valid
+    // frame budget keeps the reference-rate normalization; an out-of-range one
+    // rejects the whole timing record and falls back to the legacy path, which
+    // is observable as the legacy one-step-per-record trajectory. Both runs use
+    // stepRateHz 1 with a 1 s frame budget, so the pace cap cannot interfere.
+    constexpr Timing budgeted60{1.f / 30.f, 2.f, 1, 60, 1.f};
+    constexpr Timing badBudget60{1.f / 30.f, 2.f, 1, 60, 1.5f};
+    Scene budgeted(api, bodies, states), badBudget(api, bodies, states);
+    budgeted.StepTimed(30, budgeted60, "step doubled records with a valid frame budget");
+    badBudget.StepTimed(30, badBudget60, "step doubled records with an invalid frame budget");
+    Check(deviation(reference.state[1], budgeted.state[1]) < 1e-4f,
+          "a valid frame budget keeps the normalized trajectory");
+    Check(deviation(reference.state[1], badBudget.state[1]) > 1e-3f,
+          "an out-of-range frame budget falls back to the legacy step path");
 }
 
 } // namespace
@@ -381,22 +546,26 @@ int wmain(int argc, wchar_t** argv) {
     MmsPluginApiV1 plugin{};
     Check(entry && entry(2, 0, sizeof(plugin), &plugin) == MMS_E_VERSION &&
           entry(1, 0, sizeof(plugin), &plugin) == MMS_OK, "negotiate MMS plugin ABI");
+    CheckStepPacing();
     Host host;
     MmsHostV1 hostApi{{sizeof(hostApi), 1, 0}, &host, Host::Query};
     void* instance = nullptr;
     Check(plugin.create(&hostApi, nullptr, &instance) == MMS_OK && plugin.start(instance) == MMS_OK && host.active,
           "register and activate through the physics service");
-    Check(host.solver.capabilities == (MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
-          MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF | MMS_PHYSICS_CAP_SOFT_BODY),
-          "solver advertises implemented features");
+    Check(host.queries == 2 && host.requestedMinor[0] == MMS_PHYSICS_BACKEND_TIMING_MINOR &&
+          host.requestedMinor[1] == 0,
+          "a 1.0 host is asked for 1.3 before the service falls back to 1.0");
+    constexpr uint64_t implemented = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
+        MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF;
+    Check(host.solver.capabilities == implemented, "solver advertises implemented features");
     CheckSynchronization(host.solver);
     CheckHeavyHairRigids(host.solver);
     CheckFloor(host.solver);
+    CheckProxyOrientation(host.solver);
     CheckLinkedCollision(host.solver);
     CheckContactMaterial(host.solver);
     CheckJoint(host.solver);
     CheckChain(host.solver);
-    CheckSoft(host);
     Check(plugin.stop(instance) == MMS_OK && !host.active && !host.solver.create, "unregister when stopping");
     Check(plugin.start(instance) == MMS_OK, "restart the plugin on the same host");
     host.solver = {};
@@ -404,13 +573,22 @@ int wmain(int argc, wchar_t** argv) {
     host.closing = true;
     Check(plugin.stop(instance) == MMS_OK, "stop after the host revokes solver access");
     plugin.destroy(instance);
-    Host legacy;
-    legacy.supportsSoft = false;
-    hostApi.context = &legacy;
-    Check(plugin.create(&hostApi,nullptr,&instance) == MMS_OK && plugin.start(instance) == MMS_OK,"negotiate with legacy rigid-only host");
-    Check(!(legacy.solver.capabilities & MMS_PHYSICS_CAP_SOFT_BODY) && !legacy.stepSoft,"legacy host keeps its original ABI");
-    Check(plugin.stop(instance) == MMS_OK,"unregister from legacy host");
-    plugin.destroy(instance);
+
+    Host timedHost;
+    timedHost.supportedMinor = MMS_PHYSICS_BACKEND_TIMING_MINOR;
+    MmsHostV1 timedApi{{sizeof(timedApi), 1, 0}, &timedHost, Host::Query};
+    void* timedInstance = nullptr;
+    Check(plugin.create(&timedApi, nullptr, &timedInstance) == MMS_OK && plugin.start(timedInstance) == MMS_OK &&
+          timedHost.active, "register and activate on a 1.3 host");
+    Check(timedHost.queries == 1 && timedHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_TIMING_MINOR,
+          "a 1.3 host answers the timing query directly");
+    Check(timedHost.solver.capabilities == (implemented | MMS_PHYSICS_CAP_STEP_TIMING),
+          "solver advertises step timing on a 1.3 host");
+    CheckTiming(timedHost.solver);
+    Check(plugin.stop(timedInstance) == MMS_OK && !timedHost.active && !timedHost.solver.create,
+          "unregister the timed solver when stopping");
+    plugin.destroy(timedInstance);
+
     Check(FreeLibrary(module), "unload plugin DLL");
-    std::puts("PASS MMS ABI registration, rigid bodies, cloth, filtering, joints, host state synchronization and unloading");
+    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization and unloading");
 }

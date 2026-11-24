@@ -1,9 +1,11 @@
 #include "rigid_world.hpp"
+#include "collision_proxy.hpp"
 #include "ppf_kernels.hpp"
 
 #include <btBulletCollisionCommon.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -15,6 +17,32 @@ namespace {
 
 constexpr float infinity = std::numeric_limits<float>::infinity();
 constexpr unsigned maxSubsteps = 8;
+constexpr uint32_t maxTimingRate = 1000;
+
+// Optional service-1.3 step attributes. The host marks such a step with
+// h.minor >= 1 and a size covering MmsPhysicsStepV1_1; the base fields keep
+// their original meaning (seconds is authored 30 fps timeline time).
+struct StepTiming {
+    float timelineSpeed;
+    uint32_t stepRateHz;
+    uint32_t referenceRateHz;
+    float frameBudgetSeconds;
+};
+
+bool ReadStepTiming(const MmsPhysicsStepV1& step, StepTiming& timing) {
+    if (step.h.minor < 1 || step.h.size < sizeof(MmsPhysicsStepV1_1)) return false;
+    const auto& timed = reinterpret_cast<const MmsPhysicsStepV1_1&>(step);
+    // A malformed record keeps the legacy base fields instead of failing the step.
+    if (!std::isfinite(timed.timelineSpeed) || !(timed.timelineSpeed > 0.f)) return false;
+    if (timed.stepRateHz < 1 || timed.stepRateHz > maxTimingRate) return false;
+    if (timed.referenceRateHz < 1 || timed.referenceRateHz > maxTimingRate) return false;
+    // The host frame budget is wall-clock seconds per catch-up pass; zero means
+    // offline simulation and is valid, negative or over one second is malformed.
+    if (!std::isfinite(timed.frameBudgetSeconds) || timed.frameBudgetSeconds < 0.f ||
+        timed.frameBudgetSeconds > 1.f) return false;
+    timing = {timed.timelineSpeed, timed.stepRateHz, timed.referenceRateHz, timed.frameBudgetSeconds};
+    return true;
+}
 
 btVector3 ReadVector(const float* v) { return {v[0], v[1], v[2]}; }
 
@@ -106,23 +134,17 @@ struct Body {
         switch (source.shape) {
         case MMS_PHYSICS_SHAPE_SPHERE:
             radius = feature = source.size[0];
-            shape = std::make_unique<btSphereShape>(feature);
             break;
         case MMS_PHYSICS_SHAPE_BOX:
             feature = std::min({source.size[0], source.size[1], source.size[2]});
             radius = ReadVector(source.size).length();
-            shape = std::make_unique<btBoxShape>(ReadVector(source.size));
-            shape->setMargin(std::min(source.margin, feature * .5f));
             break;
         case MMS_PHYSICS_SHAPE_CAPSULE_Y:
             feature = source.size[0];
             radius = feature + .5f * source.size[1];
-            shape = std::make_unique<btCapsuleShape>(feature, source.size[1]);
-            break;
-        case MMS_PHYSICS_SHAPE_PLANE:
-            shape = std::make_unique<btStaticPlaneShape>(ReadVector(source.plane), source.plane[3]);
             break;
         }
+        shape = BuildCollisionProxy(source);
         collision.setCollisionShape(shape.get());
         collision.setWorldTransform(ReadPose(state.world));
         collision.setUserIndex(index);
@@ -302,8 +324,10 @@ public:
     explicit World(const MmsPhysicsSceneV1& scene)
         : bodies_(scene.bodyCount), result_(scene.bodyCount), filter_(bodies_), dispatcher_(&configuration_),
           collision_(&dispatcher_, &broadphase_, &configuration_) {
-        if (scene.jointCount) joints_.assign(scene.joints, scene.joints + scene.jointCount);
-        for (const auto& joint : joints_) {
+        joints_.reserve(scene.jointCount);
+        for (uint32_t i = 0; i < scene.jointCount; ++i) {
+            const auto& joint = scene.joints[i];
+            joints_.push_back({joint, ReadPose(joint.frameA), ReadPose(joint.frameB)});
             if (joint.disableLinkedCollision) filter_.disabled.insert(PairKey(joint.bodyA, joint.bodyB));
         }
         broadphase_.getOverlappingPairCache()->setOverlapFilterCallback(&filter_);
@@ -316,6 +340,12 @@ public:
     }
 
     MmsResult Step(const MmsPhysicsStepV1& step) {
+        StepTiming timing{};
+        const bool timed = ReadStepTiming(step, timing);
+        // Wall-clock cost is only tracked for the optional timed record; the
+        // legacy path keeps its original behavior with no pacing.
+        const auto stepStart = timed ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
         if (step.stateCount != bodies_.size() || (step.stateCount && (!step.input || !step.output)) ||
             !std::isfinite(step.seconds) || step.seconds <= 0.f || !std::isfinite(step.erp) ||
             !std::isfinite(step.cfm) || step.cfm < 0.f) return MMS_E_ARGUMENT;
@@ -337,6 +367,28 @@ public:
             const float required = std::ceil(travel / std::max(1e-6f, .5f * smallestFeature_));
             if (!std::isfinite(required)) return MMS_E_FAILED;
             substeps = std::max(substeps, static_cast<unsigned>(std::min(required, float{maxSubsteps})));
+        }
+        if (timed) {
+            // The host calibrates its rate-dependent constants against referenceRateHz
+            // authored steps per authored second, so the solver should also consume its
+            // steps at that rate. Normalizing the substep count keeps the internal dt at
+            // 1/referenceRateHz authored seconds when the playback frame rate changes the
+            // authored step length; a physics rate already above the reference keeps
+            // its own smaller step.
+            constexpr float rateEpsilon = 1e-4f;
+            const float referenceSteps = std::ceil(
+                step.seconds * static_cast<float>(timing.referenceRateHz) - rateEpsilon);
+            const auto normalized = static_cast<unsigned>(
+                std::clamp(referenceSteps, 1.f, float{maxSubsteps}));
+            substeps = std::min(std::max(substeps, normalized), maxSubsteps);
+            // Real-time budget: the host dispatches one step per 1/stepRateHz wall
+            // seconds, independent of the playback frame rate. Cap the substeps to
+            // the measured affordable count so a heavy scene loses precision
+            // instead of stalling the playback clock. Without a cost sample the
+            // pace is maxSubsteps, so the first step keeps the requested precision.
+            const auto pace = PacedSubsteps(StepWallBudget(timing.stepRateHz, timing.frameBudgetSeconds),
+                stepCost_, lastSubsteps_, maxSubsteps);
+            substeps = SubstepsWithinPace(substeps, pace, maxSubsteps);
         }
 
         // The host may seek or replace velocities between calls. Start contact generation from its snapshot.
@@ -374,10 +426,20 @@ public:
             WriteVector(output.angularVelocity, body.angular);
         }
         if (step.stateCount) std::copy(result_.begin(), result_.end(), step.output);
+        if (timed) {
+            stepCost_ = UpdateStepCost(stepCost_,
+                std::chrono::duration<float>(std::chrono::steady_clock::now() - stepStart).count());
+            lastSubsteps_ = substeps;
+        }
         return MMS_OK;
     }
 
 private:
+    struct BoneJoint {
+        MmsPhysicsJointV1 definition;
+        btTransform localA, localB;
+    };
+
     void BuildContacts(float dt, float erp) {
         contacts_.clear();
         collision_.performDiscreteCollisionDetection();
@@ -444,12 +506,13 @@ private:
 
     void BuildJoints(float dt, float erp, float cfm) {
         jointRows_.clear();
-        for (const auto& joint : joints_) {
+        for (const auto& binding : joints_) {
+            const auto& joint = binding.definition;
             auto& a = bodies_[joint.bodyA];
             auto& b = bodies_[joint.bodyB];
             if (!a.inverseMass && !b.inverseMass) continue;
-            const auto frameA = a.Pose() * ReadPose(joint.frameA);
-            const auto frameB = b.Pose() * ReadPose(joint.frameB);
+            const auto frameA = a.Pose() * binding.localA;
+            const auto frameB = b.Pose() * binding.localB;
             const auto& reference = joint.useLinearReferenceFrameA ? frameA : frameB;
             const auto& other = joint.useLinearReferenceFrameA ? frameB : frameA;
             const auto displacement = frameB.getOrigin() - frameA.getOrigin();
@@ -472,10 +535,12 @@ private:
 
     std::vector<Body> bodies_;
     std::vector<MmsPhysicsStateV1> result_;
-    std::vector<MmsPhysicsJointV1> joints_;
+    std::vector<BoneJoint> joints_;
     std::vector<JointRow> jointRows_;
     std::vector<Contact> contacts_;
     float smallestFeature_ = infinity;
+    float stepCost_ = 0.f;
+    unsigned lastSubsteps_ = 0;
     PairFilter filter_;
     btDefaultCollisionConfiguration configuration_;
     btCollisionDispatcher dispatcher_;
@@ -515,7 +580,10 @@ MmsResult MMS_CALL CreateWorld(void*, const MmsPhysicsSceneV1* scene, MmsPhysics
 
 MmsResult MMS_CALL StepWorld(void*, MmsPhysicsWorld world, const MmsPhysicsStepV1* step) noexcept {
     if (!world || !step || step->h.size < sizeof(*step)) return MMS_E_ARGUMENT;
-    if (step->h.major != 1 || step->h.minor != 0) return MMS_E_VERSION;
+    if (step->h.major != 1) return MMS_E_VERSION;
+    // minor 1 carries the optional timing attributes; a solver that did not
+    // advertise MMS_PHYSICS_CAP_STEP_TIMING keeps seeing minor 0 and the legacy
+    // base fields, and a malformed extended record falls back to those fields.
     try {
         return reinterpret_cast<World*>(world)->Step(*step);
     } catch (const std::bad_alloc&) {

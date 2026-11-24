@@ -27,7 +27,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_subdirectory("${PPF_BULLET_SOURCE_DIR}/src/LinearMath" bullet-linear EXCLUDE_FROM_ALL)
 add_subdirectory("${PPF_BULLET_SOURCE_DIR}/src/BulletCollision" bullet-collision EXCLUDE_FROM_ALL)
 
-add_library(MmsPPFBone MODULE plugin.cpp ppf_kernels.cpp rigid_world.cpp soft_world.cpp exports.def)
+add_library(MmsPPFBone MODULE plugin.cpp ppf_kernels.cpp rigid_world.cpp collision_proxy.cpp exports.def)
 target_compile_features(MmsPPFBone PRIVATE cxx_std_20)
 target_include_directories(MmsPPFBone PRIVATE "${MMS_SDK_DIR}/include")
 target_include_directories(MmsPPFBone SYSTEM PRIVATE

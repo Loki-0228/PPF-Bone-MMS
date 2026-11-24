@@ -2,11 +2,53 @@
 
 #include <mms/physics_backend.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace ppf::mms {
 
 inline constexpr uint64_t capabilities = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX |
     MMS_PHYSICS_CAP_CAPSULE_Y | MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC |
     MMS_PHYSICS_CAP_SPRING_6DOF;
+
+// Real-time pacing from the optional service-1.3 step timing. These helpers are
+// pure so the smoke test can assert the decision boundaries without depending on
+// wall-clock jitter.
+inline constexpr float stepBudgetShare = .85f;
+inline constexpr float stepCostSmoothing = .2f;
+
+// Wall-clock seconds available to one solver step: one step of the host step
+// rate, additionally capped by the host per-frame physics budget when it exists.
+// A zero frame budget means offline simulation without a per-frame limit.
+inline float StepWallBudget(uint32_t stepRateHz, float frameBudgetSeconds) {
+    const float stepBudget = stepRateHz ? 1.f / static_cast<float>(stepRateHz) : 0.f;
+    if (!(frameBudgetSeconds > 0.f) || !std::isfinite(frameBudgetSeconds)) return stepBudget;
+    return std::min(stepBudget, frameBudgetSeconds);
+}
+
+// 0.8 old + 0.2 new; the first usable sample initializes the estimate instead
+// of blending it with an unmeasured zero.
+inline float UpdateStepCost(float previous, float sample) {
+    if (!(sample > 0.f) || !std::isfinite(sample)) return previous;
+    if (!(previous > 0.f) || !std::isfinite(previous)) return sample;
+    return previous + stepCostSmoothing * (sample - previous);
+}
+
+// Substep count that fits the host wall budget at the measured cost. A missing
+// sample keeps the full requested precision (maxSubsteps).
+inline unsigned PacedSubsteps(float wallBudget, float emaStepSeconds, unsigned lastSubsteps,
+                              unsigned maxSubsteps) {
+    if (!(lastSubsteps > 0u) || !(emaStepSeconds > 0.f) || !std::isfinite(emaStepSeconds) ||
+        !(wallBudget > 0.f) || !std::isfinite(wallBudget)) return maxSubsteps;
+    const float costPerSubstep = emaStepSeconds / static_cast<float>(lastSubsteps);
+    const float affordable = std::floor(wallBudget * stepBudgetShare / costPerSubstep);
+    return static_cast<unsigned>(std::clamp(affordable, 1.f, static_cast<float>(maxSubsteps)));
+}
+
+// Final count: precision may be reduced to the pace, never below one substep.
+inline unsigned SubstepsWithinPace(unsigned normalized, unsigned pace, unsigned maxSubsteps) {
+    return std::clamp(std::min(normalized, pace), 1u, maxSubsteps);
+}
 
 MmsResult MMS_CALL CreateWorld(void*, const MmsPhysicsSceneV1*, MmsPhysicsWorld*) noexcept;
 MmsResult MMS_CALL StepWorld(void*, MmsPhysicsWorld, const MmsPhysicsStepV1*) noexcept;
