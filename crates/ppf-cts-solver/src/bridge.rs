@@ -154,6 +154,10 @@ pub struct BridgeSession {
     frame: i32,
     fps: f64,
     released: bool,
+    ranges: Vec<(usize, usize)>,
+    masses: Vec<f32>,
+    last_centroids: Vec<[f32; 3]>,
+    last_velocities: Vec<[f32; 3]>,
 }
 
 struct ReleaseGuard {
@@ -183,6 +187,20 @@ impl BridgeSession {
         crate::driver::bridge_acquire_session()?;
         let mut guard = ReleaseGuard::new();
 
+        let ranges = {
+            let mut ranges = Vec::with_capacity(spec.bodies.len());
+            let mut start = 0usize;
+            for body in &spec.bodies {
+                ranges.push((start, body.vertices.len()));
+                start += body.vertices.len();
+            }
+            ranges
+        };
+        let masses: Vec<f32> = spec
+            .bodies
+            .iter()
+            .map(|body| body.density * body.volume)
+            .collect();
         let mut scene = crate::scene::Scene::from_bridge(spec)?;
         let backend_mesh = scene.make_mesh();
         let dataset = Box::new(crate::cli::fresh_authority_dataset(&mut scene));
@@ -202,7 +220,94 @@ impl BridgeSession {
             frame: -1,
             fps: args.fps,
             released: false,
+            ranges,
+            masses,
+            last_centroids: vec![[0.0; 3]; spec.bodies.len()],
+            last_velocities: vec![[0.0; 3]; spec.bodies.len()],
         })
+    }
+
+
+    fn body_centroid_at(&self, body: usize) -> Result<[f32; 3], String> {
+        let &(start, count) = self
+            .ranges
+            .get(body)
+            .ok_or_else(|| format!("body {body} is out of range"))?;
+        if count == 0 {
+            return Err(format!("body {body} has no vertices"));
+        }
+        let vertices = self.vertices();
+        if start + count > vertices.ncols() {
+            return Err(format!("body {body} vertex range is outside the state"));
+        }
+        let mut centroid = [0.0f32; 3];
+        for column in start..start + count {
+            for axis in 0..3 {
+                centroid[axis] += vertices[(axis, column)];
+            }
+        }
+        for value in &mut centroid {
+            *value /= count as f32;
+        }
+        Ok(centroid)
+    }
+
+    /// Translate one body so its centroid lands on the requested target.
+    /// The next attempt rebuilds the hard pins from the updated vertices.
+    pub fn set_body_centroid(&mut self, body: usize, target: [f32; 3]) -> Result<(), String> {
+        if !target.iter().all(|v| v.is_finite()) {
+            return Err("body position is not finite".to_string());
+        }
+        let current = self.body_centroid_at(body)?;
+        let delta = [
+            target[0] - current[0],
+            target[1] - current[1],
+            target[2] - current[2],
+        ];
+        let (start, count) = self.ranges[body];
+        self.scene.bridge_offset_vertices(start, count, delta);
+        Ok(())
+    }
+
+    /// Override the body's velocity before the next advance.
+    pub fn override_body_velocity(&self, body: usize, velocity: [f32; 3], dt: f32) -> Result<(), String> {
+        if !velocity.iter().all(|v| v.is_finite()) {
+            return Err("body velocity is not finite".to_string());
+        }
+        let &(start, count) = self
+            .ranges
+            .get(body)
+            .ok_or_else(|| format!("body {body} is out of range"))?;
+        let indices: Vec<u32> = (start..start + count).map(|v| v as u32).collect();
+        crate::backend::Backend::bridge_override_velocity(&indices, velocity, dt);
+        Ok(())
+    }
+
+    /// Apply an external force as a velocity impulse for one step. This is the
+    /// bridge's explicit force channel until the native per-body force kernel
+    /// is wired; it composes with the tracked body velocity.
+    pub fn apply_body_force(&self, body: usize, force: [f32; 3], dt: f32) -> Result<(), String> {
+        if !force.iter().all(|v| v.is_finite()) || !(dt.is_finite() && dt > 0.0) {
+            return Err("body force or dt is invalid".to_string());
+        }
+        let mass = *self
+            .masses
+            .get(body)
+            .ok_or_else(|| format!("body {body} is out of range"))?;
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(format!("body {body} has invalid mass"));
+        }
+        let base = self
+            .last_velocities
+            .get(body)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let velocity = [
+            base[0] + force[0] / mass * dt,
+            base[1] + force[1] / mass * dt,
+            base[2] + force[2] / mass * dt,
+        ];
+        self.override_body_velocity(body, velocity, dt)
     }
 
     /// Advance exactly one native step of dt seconds.
@@ -234,6 +339,16 @@ impl BridgeSession {
         }
         self.backend
             .bridge_fetch_state(&self.dataset, &self.param);
+        for body in 0..self.ranges.len() {
+            let centroid = self.body_centroid_at(body)?;
+            let previous = self.last_centroids[body];
+            self.last_velocities[body] = [
+                (centroid[0] - previous[0]) / dt,
+                (centroid[1] - previous[1]) / dt,
+                (centroid[2] - previous[2]) / dt,
+            ];
+            self.last_centroids[body] = centroid;
+        }
         self.time = result.time;
         self.frame = (self.time * self.fps).floor() as i32;
         Ok(())

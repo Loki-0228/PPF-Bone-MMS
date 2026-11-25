@@ -134,6 +134,7 @@ pub struct PpfMmsSceneDescV2 {
 struct NativeBody {
     start: usize,
     count: usize,
+    kind: u32,
 }
 
 struct NativeBridge {
@@ -199,11 +200,31 @@ fn step_native(
 ) -> i32 {
     for index in 0..input.body_count as usize {
         let command = unsafe { *input.inputs.add(index) };
-        if command.flags != 0 {
+        let body = command.index as usize;
+        if body >= native.bodies.len() {
+            set_error(format!("ppf_mms_step: input {index} targets an unknown body"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if command.flags & PPF_MMS_INPUT_POSITION != 0 {
             set_error(
-                "ppf_mms_step: the real-core path does not yet accept per-body position/velocity/force commands",
+                "ppf_mms_step: PDRD kinematic pose commands need the root-prescribed channel; a hard penalty pin only tolerates one ghat and cannot move a body to an arbitrary pose yet",
             );
             return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if command.flags & PPF_MMS_INPUT_VELOCITY != 0 {
+            if let Err(message) = native
+                .session
+                .override_body_velocity(body, command.linear_velocity, input.dt)
+            {
+                set_error(format!("ppf_mms_step: {message}"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+        }
+        if command.flags & PPF_MMS_INPUT_FORCE != 0 {
+            if let Err(message) = native.session.apply_body_force(body, command.force, input.dt) {
+                set_error(format!("ppf_mms_step: {message}"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
         }
     }
     if let Err(message) = native.session.step(input.dt) {
@@ -447,7 +468,7 @@ unsafe fn create_v2_impl(
             }
             tetrahedra.push(tet);
         }
-        native_bodies.push(NativeBody { start: vertex_start, count });
+        native_bodies.push(NativeBody { start: vertex_start, count, kind: body.kind });
         vertex_start += count;
         bodies.push(ppf_cts_solver::bridge::BridgeBody {
             kind,

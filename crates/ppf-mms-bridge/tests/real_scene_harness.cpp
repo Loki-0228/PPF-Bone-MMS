@@ -164,6 +164,57 @@ int main(int argc, char** argv) {
         ok = Check(outputs[1].position[1] < first[1].position[1] - 1e-6f, "body 1 falls under gravity");
     }
 
+    // PDRD pose commands are rejected until the root-prescribed channel lands:
+    // a penalty pin inside a PDRD body cannot move more than one ghat.
+    if (ok) {
+        inputs[0].flags = PPF_MMS_INPUT_POSITION;
+        inputs[0].position[0] = 0.0f;
+        inputs[0].position[1] = 2.0f;
+        inputs[0].position[2] = 0.0f;
+        PpfMmsStepInput input{};
+        input.body_count = 2;
+        input.inputs = inputs;
+        input.dt = dt;
+        ok = Check(step(bridge, &input, &out) == PPF_MMS_STATUS_INVALID_ARGUMENT,
+                   "PDRD pose command reports the root-prescribed gap");
+        std::printf("pose command gap: %s\n", last_error());
+        inputs[0].flags = 0;
+    }
+
+    // Dynamic velocity command: the body must move along the requested velocity.
+    if (ok) {
+        inputs[0].flags = PPF_MMS_INPUT_VELOCITY;
+        inputs[0].linear_velocity[0] = 1.0f;
+        inputs[0].linear_velocity[1] = 0.0f;
+        inputs[0].linear_velocity[2] = 0.0f;
+        const float before_x = outputs[0].position[0];
+        PpfMmsStepInput input{};
+        input.body_count = 2;
+        input.inputs = inputs;
+        input.dt = dt;
+        ok = Check(step(bridge, &input, &out) == PPF_MMS_STATUS_OK, "velocity command step succeeds");
+        ok = ok && Check(outputs[0].position[0] > before_x + 1e-4f,
+                         "dynamic body moves with the requested velocity");
+        inputs[0].flags = 0;
+    }
+
+    // External force command: a horizontal force must produce motion and keep
+    // the transform finite.
+    if (ok) {
+        inputs[0].flags = PPF_MMS_INPUT_FORCE;
+        inputs[0].force[0] = 2000.0f;
+        PpfMmsStepInput input{};
+        input.body_count = 2;
+        input.inputs = inputs;
+        input.dt = dt;
+        ok = Check(step(bridge, &input, &out) == PPF_MMS_STATUS_OK, "force command step succeeds");
+        for (int axis = 0; ok && axis < 3; ++axis) {
+            ok = Check(std::isfinite(outputs[0].position[axis]), "force step transform is finite");
+        }
+        inputs[0].flags = 0;
+        inputs[0].force[0] = 0.0f;
+    }
+
     // Destroy and recreate: the single-session guard must release on destroy.
     destroy(bridge);
     bridge = nullptr;

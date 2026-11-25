@@ -936,6 +936,38 @@ mod discrete_input_clock_tests {
 }
 
 impl Scene {
+    /// Add a hard fix pin over one bridge body, used by a kinematic position
+    /// command for the next attempt. The pin is identified by its group id so
+    /// the session can remove it after that attempt.
+    pub(crate) fn bridge_add_fix_pin(&mut self, start: usize, count: usize, group: String) {
+        if count == 0 {
+            return;
+        }
+        self.pin.push(Pin {
+            index: (start..start + count).collect(),
+            operations: Vec::new(),
+            unpin_time: None,
+            pull_w: 0.0,
+            pull_weights: None,
+            pin_group_id: group,
+            allow_intersection: false,
+        });
+    }
+
+    pub(crate) fn bridge_remove_pin_group(&mut self, group: &str) {
+        self.pin.retain(|pin| pin.pin_group_id != group);
+    }
+
+    /// Translate one bridge body's authored vertices in place.
+    pub(crate) fn bridge_offset_vertices(&mut self, start: usize, count: usize, delta: [f32; 3]) {
+        for local in 0..count {
+            let column = &mut self.vert.column_mut(start + local);
+            column[0] += delta[0];
+            column[1] += delta[1];
+            column[2] += delta[2];
+        }
+    }
+
     /// Build a solver scene from an in-memory bridge request.
     ///
     /// Only PDRD rigid bodies are represented. Bodies keep their authored

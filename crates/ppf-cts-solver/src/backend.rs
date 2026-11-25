@@ -974,6 +974,17 @@ impl Backend {
     }
 
     /// Open the native backend for one in-memory bridge session.
+    /// Apply a velocity override to one bridge body's vertices before the
+    /// next attempt. The native override writes prev = curr - v*dt.
+    pub(crate) fn bridge_override_velocity(indices: &[u32], v: [f32; 3], dt: f32) {
+        if indices.is_empty() {
+            return;
+        }
+        unsafe {
+            override_velocity(indices.as_ptr(), indices.len() as u32, v[0], v[1], v[2], dt);
+        }
+    }
+
     pub(crate) fn bridge_initialize(dataset: &DataSet, param: &ParamSet) -> bool {
         unsafe { initialize(dataset, param) }
     }
