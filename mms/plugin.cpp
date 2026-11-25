@@ -1,14 +1,287 @@
 #include "rigid_world.hpp"
 
+#include <cstddef>
+#include <cstring>
 #include <new>
 
 namespace {
+
+using EngineSettings = ppf::mms::EngineSettings;
+
+// Settings schema returned through MmsPhysicsSolverWithSettingsV1. The non-ASCII
+// labels use \u escapes so this stays a valid UTF-8 JSON document regardless of
+// the code page the C++ compiler used for the source file.
+constexpr char settingsSchemaJson[] = R"json({"schemaVersion":1,"items":[{"id":"computeDevice","kind":"enum","label":{"zh":"\u8ba1\u7b97\u8bbe\u5907","en":"Compute device","ja":"\u8a08\u7b97\u30c7\u30d0\u30a4\u30b9"},"default":"cpu","options":[{"value":"cpu","label":{"zh":"CPU","en":"CPU","ja":"CPU"}},{"value":"cuda","label":{"zh":"CUDA","en":"CUDA","ja":"CUDA"},"available":false,"note":{"zh":"\u672c\u6784\u5efa\u672a\u5305\u542b CUDA \u6c42\u89e3\u540e\u7aef","en":"This build has no CUDA backend","ja":"\u3053\u306e\u30d3\u30eb\u30c9\u306b\u306f CUDA \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u304c\u3042\u308a\u307e\u305b\u3093"}}]},{"id":"maxSubsteps","kind":"int","label":{"zh":"\u6700\u5927\u5185\u90e8\u5b50\u6b65","en":"Max internal substeps","ja":"\u5185\u90e8\u30b5\u30d6\u30b9\u30c6\u30c3\u30d7\u4e0a\u9650"},"default":8,"min":1,"max":8}]})json";
+
+constexpr std::size_t maxSettingsJsonBytes = 4096;
+
+// Bounded parser for the flat settings object the host sends back. It accepts
+// string and integer values, skips unknown keys with a JSON value parser, and
+// never allocates or throws. Malformed JSON, a wrong value type or an
+// out-of-range substep limit is MMS_E_ARGUMENT; requesting CUDA is structurally
+// valid but unsupported by this build.
+class SettingsParser {
+public:
+    SettingsParser(const char* data, std::size_t size) noexcept : cursor_(data), end_(data + size) {}
+
+    MmsResult Parse(EngineSettings& settings) noexcept {
+        bool hasDevice = false;
+        bool cuda = false;
+        bool hasMaxSubsteps = false;
+        unsigned maxSubsteps = 0;
+        SkipSpace();
+        if (!Consume('{')) return MMS_E_ARGUMENT;
+        SkipSpace();
+        if (!Consume('}')) {
+            for (;;) {
+                char key[32];
+                if (!ParseString(key, sizeof(key))) return MMS_E_ARGUMENT;
+                SkipSpace();
+                if (!Consume(':')) return MMS_E_ARGUMENT;
+                SkipSpace();
+                if (std::strcmp(key, "computeDevice") == 0) {
+                    char value[8];
+                    if (!ParseString(value, sizeof(value))) return MMS_E_ARGUMENT;
+                    if (std::strcmp(value, "cpu") == 0) {
+                        hasDevice = true;
+                    } else if (std::strcmp(value, "cuda") == 0) {
+                        hasDevice = true;
+                        cuda = true;
+                    } else {
+                        return MMS_E_ARGUMENT;
+                    }
+                } else if (std::strcmp(key, "maxSubsteps") == 0) {
+                    long number = 0;
+                    if (!ParseInteger(number) || number < 1 || number > 8) return MMS_E_ARGUMENT;
+                    hasMaxSubsteps = true;
+                    maxSubsteps = static_cast<unsigned>(number);
+                } else if (!SkipValue(1)) {
+                    return MMS_E_ARGUMENT;
+                }
+                SkipSpace();
+                if (Consume(',')) {
+                    SkipSpace();
+                    continue;
+                }
+                if (Consume('}')) break;
+                return MMS_E_ARGUMENT;
+            }
+        }
+        SkipSpace();
+        if (cursor_ != end_) return MMS_E_ARGUMENT;
+        // Leave every previous value in effect when the requested device is not
+        // built into this solver.
+        if (cuda) return MMS_E_UNSUPPORTED;
+        if (hasDevice) settings.computeDevice = EngineSettings::ComputeDevice::cpu;
+        if (hasMaxSubsteps) settings.maxSubsteps = maxSubsteps;
+        return MMS_OK;
+    }
+
+private:
+    void SkipSpace() noexcept {
+        while (cursor_ != end_ &&
+               (*cursor_ == ' ' || *cursor_ == '\t' || *cursor_ == '\r' || *cursor_ == '\n')) {
+            ++cursor_;
+        }
+    }
+
+    bool Consume(char expected) noexcept {
+        if (cursor_ == end_ || *cursor_ != expected) return false;
+        ++cursor_;
+        return true;
+    }
+
+    static int HexValue(char c) noexcept {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    bool ParseString(char* out, std::size_t capacity) noexcept {
+        if (!Consume('"')) return false;
+        std::size_t length = 0;
+        while (cursor_ != end_) {
+            const char c = *cursor_++;
+            if (c == '"') {
+                if (length >= capacity) return false;
+                out[length] = '\0';
+                return true;
+            }
+            char decoded = c;
+            if (c == '\\') {
+                if (cursor_ == end_) return false;
+                const char escape = *cursor_++;
+                switch (escape) {
+                case '"': decoded = '"'; break;
+                case '\\': decoded = '\\'; break;
+                case '/': decoded = '/'; break;
+                case 'b': decoded = '\b'; break;
+                case 'f': decoded = '\f'; break;
+                case 'n': decoded = '\n'; break;
+                case 'r': decoded = '\r'; break;
+                case 't': decoded = '\t'; break;
+                case 'u': {
+                    if (end_ - cursor_ < 4) return false;
+                    unsigned codePoint = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const int digit = HexValue(*cursor_++);
+                        if (digit < 0) return false;
+                        codePoint = (codePoint << 4) | static_cast<unsigned>(digit);
+                    }
+                    // Only the ASCII control names and values are compared by the
+                    // caller; reject other escapes instead of decoding them.
+                    if (codePoint >= 0x80) return false;
+                    decoded = static_cast<char>(codePoint);
+                    break;
+                }
+                default:
+                    return false;
+                }
+            }
+            if (length + 1 >= capacity) return false;
+            out[length++] = decoded;
+        }
+        return false;
+    }
+
+    bool ParseInteger(long& value) noexcept {
+        bool negative = false;
+        if (Consume('-')) negative = true;
+        if (cursor_ == end_ || *cursor_ < '0' || *cursor_ > '9') return false;
+        long parsed = 0;
+        while (cursor_ != end_ && *cursor_ >= '0' && *cursor_ <= '9') {
+            parsed = parsed * 10 + (*cursor_ - '0');
+            if (parsed > 1000000) return false;
+            ++cursor_;
+        }
+        if (cursor_ != end_ && (*cursor_ == '.' || *cursor_ == 'e' || *cursor_ == 'E')) return false;
+        value = negative ? -parsed : parsed;
+        return true;
+    }
+
+    bool SkipString() noexcept {
+        if (!Consume('"')) return false;
+        while (cursor_ != end_) {
+            const char c = *cursor_++;
+            if (c == '"') return true;
+            if (c != '\\') continue;
+            if (cursor_ == end_) return false;
+            const char escape = *cursor_++;
+            if (escape == 'u') {
+                if (end_ - cursor_ < 4) return false;
+                for (int i = 0; i < 4; ++i) {
+                    if (HexValue(*cursor_++) < 0) return false;
+                }
+            } else if (!(escape == '"' || escape == '\\' || escape == '/' || escape == 'b' || escape == 'f' ||
+                         escape == 'n' || escape == 'r' || escape == 't')) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool SkipNumber() noexcept {
+        if (Consume('-') && cursor_ == end_) return false;
+        if (cursor_ == end_ || *cursor_ < '0' || *cursor_ > '9') return false;
+        while (cursor_ != end_ && *cursor_ >= '0' && *cursor_ <= '9') ++cursor_;
+        if (cursor_ != end_ && *cursor_ == '.') {
+            ++cursor_;
+            if (cursor_ == end_ || *cursor_ < '0' || *cursor_ > '9') return false;
+            while (cursor_ != end_ && *cursor_ >= '0' && *cursor_ <= '9') ++cursor_;
+        }
+        if (cursor_ != end_ && (*cursor_ == 'e' || *cursor_ == 'E')) {
+            ++cursor_;
+            if (cursor_ != end_ && (*cursor_ == '+' || *cursor_ == '-')) ++cursor_;
+            if (cursor_ == end_ || *cursor_ < '0' || *cursor_ > '9') return false;
+            while (cursor_ != end_ && *cursor_ >= '0' && *cursor_ <= '9') ++cursor_;
+        }
+        return true;
+    }
+
+    bool SkipLiteral(const char* literal) noexcept {
+        const std::size_t length = std::strlen(literal);
+        if (static_cast<std::size_t>(end_ - cursor_) < length) return false;
+        if (std::memcmp(cursor_, literal, length) != 0) return false;
+        cursor_ += length;
+        return true;
+    }
+
+    bool SkipValue(int depth) noexcept {
+        if (depth > 8) return false;
+        SkipSpace();
+        if (cursor_ == end_) return false;
+        switch (*cursor_) {
+        case '{': {
+            ++cursor_;
+            SkipSpace();
+            if (Consume('}')) return true;
+            for (;;) {
+                if (!SkipString()) return false;
+                SkipSpace();
+                if (!Consume(':')) return false;
+                if (!SkipValue(depth + 1)) return false;
+                SkipSpace();
+                if (Consume(',')) {
+                    SkipSpace();
+                    continue;
+                }
+                return Consume('}');
+            }
+        }
+        case '[': {
+            ++cursor_;
+            SkipSpace();
+            if (Consume(']')) return true;
+            for (;;) {
+                if (!SkipValue(depth + 1)) return false;
+                SkipSpace();
+                if (Consume(',')) {
+                    SkipSpace();
+                    continue;
+                }
+                return Consume(']');
+            }
+        }
+        case '"': return SkipString();
+        case 't': return SkipLiteral("true");
+        case 'f': return SkipLiteral("false");
+        case 'n': return SkipLiteral("null");
+        default: return SkipNumber();
+        }
+    }
+
+    const char* cursor_;
+    const char* end_;
+};
 
 struct Plugin {
     MmsPhysicsBackendApiV1 physics{};
     MmsHandle solver = 0;
     bool stepTiming = false;
+    bool engineSettings = false;
+    EngineSettings settings;
 };
+
+const char* MMS_CALL SettingsSchema(void*) noexcept { return settingsSchemaJson; }
+
+MmsResult MMS_CALL ApplySettings(void* user, const char* json) noexcept {
+    auto* settings = static_cast<EngineSettings*>(user);
+    if (!settings) return MMS_E_ARGUMENT;
+    if (!json) {
+        *settings = EngineSettings{};
+        return MMS_OK;
+    }
+    std::size_t size = 0;
+    while (size <= maxSettingsJsonBytes && json[size]) ++size;
+    if (size > maxSettingsJsonBytes) return MMS_E_ARGUMENT;
+    if (size == 0) {
+        *settings = EngineSettings{};
+        return MMS_OK;
+    }
+    SettingsParser parser(json, size);
+    return parser.Parse(*settings);
+}
 
 MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** out) noexcept {
     if (!out) return MMS_E_ARGUMENT;
@@ -18,21 +291,28 @@ MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** 
 
     constexpr char id[] = MMS_PHYSICS_BACKEND_SERVICE;
     MmsPhysicsBackendApiV1 physics{};
-    // Prefer the 1.3 service that carries the optional step-timing attributes.
-    // 1.3 is the only timing contract; 1.1 and 1.2 do not describe it, so a host
-    // that cannot answer 1.3 is queried again as a plain 1.0 backend.
-    auto result = host->queryService(host->context, {id, sizeof(id) - 1}, 1,
-        MMS_PHYSICS_BACKEND_TIMING_MINOR, sizeof(physics), &physics);
-    const bool stepTiming = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_TIMING_MINOR;
-    if (!stepTiming) {
+    const auto query = [&](uint32_t minor) {
         physics = {};
-        result = host->queryService(host->context, {id, sizeof(id) - 1}, 1, 0, sizeof(physics), &physics);
-        if (result != MMS_OK) return result;
+        return host->queryService(host->context, {id, sizeof(id) - 1}, 1, minor, sizeof(physics), &physics);
+    };
+    // Prefer 1.4: it carries both the step-timing attributes and the engine
+    // settings table. A host that cannot answer it keeps the 1.3 timing path or
+    // the plain 1.0 registration.
+    auto result = query(MMS_PHYSICS_BACKEND_SETTINGS_MINOR);
+    bool engineSettings = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_SETTINGS_MINOR;
+    bool stepTiming = engineSettings;
+    if (!engineSettings) {
+        result = query(MMS_PHYSICS_BACKEND_TIMING_MINOR);
+        stepTiming = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_TIMING_MINOR;
+        if (!stepTiming) {
+            result = query(0);
+            if (result != MMS_OK) return result;
+        }
     }
     if (physics.h.size < sizeof(physics) || physics.h.major != 1) return MMS_E_VERSION;
     if (!physics.registerSolver || !physics.selectSolver || !physics.unregisterSolver) return MMS_E_ARGUMENT;
 
-    *out = new (std::nothrow) Plugin{physics, 0, stepTiming};
+    *out = new (std::nothrow) Plugin{physics, 0, stepTiming, engineSettings, EngineSettings{}};
     return *out ? MMS_OK : MMS_E_MEMORY;
 }
 
@@ -40,13 +320,21 @@ MmsResult MMS_CALL Start(void* user) noexcept {
     auto& plugin = *static_cast<Plugin*>(user);
     auto& api = plugin.physics;
     if (plugin.solver) return api.selectSolver(api.context, plugin.solver);
-    // Step timing is an opt-in solver capability, not a scene requirement: only
-    // advertise it when the backend service answered as 1.3.
+    // Step timing and engine settings are opt-in solver capabilities; neither is
+    // a scene requirement. Advertise only what the backend service answered.
     const uint64_t capabilities = ppf::mms::capabilities |
-        (plugin.stepTiming ? MMS_PHYSICS_CAP_STEP_TIMING : uint64_t{0});
-    const MmsPhysicsSolverV1 solver{{sizeof(solver), 1, 0}, capabilities, nullptr,
+        (plugin.stepTiming ? MMS_PHYSICS_CAP_STEP_TIMING : uint64_t{0}) |
+        (plugin.engineSettings ? MMS_PHYSICS_CAP_ENGINE_SETTINGS : uint64_t{0});
+    void* const settings = &plugin.settings;
+    const MmsPhysicsSolverV1 rigid{{sizeof(rigid), 1, 0}, capabilities, settings,
         ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};
-    auto result = api.registerSolver(api.context, &solver, &plugin.solver);
+    MmsPhysicsSolverWithSettingsV1 extended{};
+    extended.base = MmsPhysicsSolverV1{{sizeof(extended), 1, MMS_PHYSICS_BACKEND_SETTINGS_MINOR},
+        capabilities, settings, ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};
+    extended.settingsSchema = SettingsSchema;
+    extended.applySettings = ApplySettings;
+    const MmsPhysicsSolverV1* table = plugin.engineSettings ? &extended.base : &rigid;
+    auto result = api.registerSolver(api.context, table, &plugin.solver);
     if (result != MMS_OK) return result;
     result = api.selectSolver(api.context, plugin.solver);
     if (result != MMS_OK && api.unregisterSolver(api.context, plugin.solver) == MMS_OK) plugin.solver = 0;

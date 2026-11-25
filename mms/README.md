@@ -1,6 +1,6 @@
 # MMS 物理后端
 
-`MmsPPFBone.dll` 是 Windows x64 原生插件。它通过 `mms.physics.backend` 服务接入 MMS，用 PPF 的 PDRD 算法求解刚性网格代理和关节。服务基础版本为 1.0；宿主提供 1.3 时插件可选消费步进时序属性，使物理轨迹不随播放帧率变化，并在实时播放/预览的重场景中按每步墙钟预算限制内部子步，避免拖动播放时钟。定帧录制、图片序列导出和离线烘焙走完整计算，不做实时降步。已有 PMX 2.1 软体由 MMS 内置引擎求解，可与宿主同步的刚体碰撞。
+`MmsPPFBone.dll` 是 Windows x64 原生插件。它通过 `mms.physics.backend` 服务接入 MMS，用 PPF 的 PDRD 算法求解刚性网格代理和关节。服务基础版本为 1.0；宿主提供 1.3 时插件可选消费步进时序属性，使物理轨迹不随播放帧率变化，并在实时播放/预览的重场景中按每步墙钟预算限制内部子步，避免拖动播放时钟。定帧录制、图片序列导出和离线烘焙走完整计算，不做实时降步。宿主提供 1.4 时插件还通过引擎设置表暴露计算设备和最大内部子步。已有 PMX 2.1 软体由 MMS 内置引擎求解，可与宿主同步的刚体碰撞。
 
 ## 构建和安装
 
@@ -29,9 +29,9 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 ### 服务协商与能力位
 
-- 插件启动时先向宿主查询 `mms.physics.backend` 1.3。查询成功且返回 minor >= 3 时，在注册的 solver capabilities 中置 `MMS_PHYSICS_CAP_STEP_TIMING`（`1 << 7`）。
-- 查询失败时回退到 1.0 继续工作。不探测 1.1 和 1.2：这两个版本没有定义时序属性。
-- solver 表头保持 `{sizeof(MmsPhysicsSolverV1), 1, 0}`。时序能力位只影响 step 记录格式，不是场景能力，也不改变 create 契约。
+- 插件启动时按 1.4、1.3、1.0 的顺序查询 `mms.physics.backend`。返回 minor >= 4 时使用 `MmsPhysicsSolverWithSettingsV1` 注册，头部为 `{sizeof(MmsPhysicsSolverWithSettingsV1), 1, 4}`，并置 `MMS_PHYSICS_CAP_STEP_TIMING`（`1 << 7`）与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS`（`1 << 8`）。
+- 宿主只能回答 1.3 时沿用刚体注册表，头部 `{sizeof(MmsPhysicsSolverV1), 1, 0}`，只置时序能力位。1.0 宿主继续使用同一张刚体表，不声明可选能力。不探测 1.1 和 1.2：这两个版本没有定义时序或设置。
+- 两个能力位都只影响宿主与插件之间的可选契约，不是场景能力，也不改变 create 契约。
 
 ### 扩展步进记录
 
@@ -50,12 +50,12 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 插件读取扩展记录前先校验：`h.minor >= 1` 且 `h.size >= sizeof(MmsPhysicsStepV1_1)`；`timelineSpeed` 有限且大于 0；`stepRateHz`、`referenceRateHz` 在 1..1000；`frameBudgetSeconds` 有限且在 0..1 之间（0 表示完整计算路径，合法）。任一条件不满足时退回只使用基础字段的旧路径。
 
-校验通过时，子步数取以下两项的较大值，上限仍为 8：
+校验通过时，子步数取以下两项的较大值，上限为引擎设置的 `maxSubsteps`（默认 8，见[引擎设置](#引擎设置)）：
 
 1. 原有 travel 稳定性需求：按本步位移与最小几何特征的比例确定。
 2. 参考率归一需求：`ceil(seconds * referenceRateHz - 1e-4)`。
 
-内部步长 `dt = seconds / substeps`，用于加速度、阻尼、接触、摩擦和关节所有速率相关计算。默认 `referenceRateHz = 60` 时，30/60/120 fps 播放对应的内部 dt 都是 1/60 作者秒，子步数依次为 1/2/4；同一作者时长在三种播放帧率下的轨迹和内部步数一致。
+内部步长 `dt = seconds / substeps`，用于加速度、阻尼、接触、摩擦和关节所有速率相关计算。默认 `referenceRateHz = 60` 时，30/60/120 fps 播放对应 1/2/4 个归一步，内部 dt 都是 1/60 作者秒（上限低于 4 时会被 `maxSubsteps` 截断）；同一作者时长在播放帧率变化时的轨迹和内部步数一致。
 
 物理帧率已经高于参考率时（例如 120 Hz PhysicsRate 且 `referenceRateHz = 60`），每步 `seconds` 小于 1/60 作者秒，归一需求为 1，行为与旧实现一致，不会成倍增加子步。
 
@@ -68,12 +68,12 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 `frameBudgetSeconds = 0` 是完整计算路径（定帧录制、图片序列导出、离线烘焙），表示没有逐帧预算。此时每步预算为 `+inf`，子步数就是归一结果，求解器把整步完整算完。
 
-实时路径取两者较小值作为每步预算：`wallBudget = frameBudgetSeconds > 0 ? min(1 / stepRateHz, frameBudgetSeconds) : +inf`。`nPace` 的除法结果在转换为整数前先夹紧到 1..8，因此 `+inf` 预算稳定得到最大子步数 8，不会出现无限值到无符号整数的转换。
+实时路径取两者较小值作为每步预算：`wallBudget = frameBudgetSeconds > 0 ? min(1 / stepRateHz, frameBudgetSeconds) : +inf`。`nPace` 的除法结果在转换为整数前先夹紧到 `1..maxSubsteps`，因此 `+inf` 预算稳定得到设置的最大子步数，不会出现无限值到无符号整数的转换。
 
 - 每个 timed step 用 `std::chrono::steady_clock`（Windows 上基于 QPC）测量墙钟耗时，按 `0.8 × 旧值 + 0.2 × 新值` 维护 EMA；首个样本直接作为初值，不与零混合。
 - 每子步成本估计为 `EMA / 上一步子步数`。没有样本时不做限制。
-- 预算内可负担的子步数 `nPace = clamp(floor(wallBudget × 0.85 / costPerSubstep), 1, 8)`。
-- 最终子步数为 `clamp(min(normalized, nPace), 1, 8)`：精度只降不升，永远至少 1 个子步。
+- 预算内可负担的子步数 `nPace = clamp(floor(wallBudget × 0.85 / costPerSubstep), 1, maxSubsteps)`。
+- 最终子步数为 `clamp(min(normalized, nPace), 1, maxSubsteps)`：精度只降不升，永远至少 1 个子步。
 
 0.85 的系数作用在实时预算上，为宿主侧其他开销和墙钟测量误差留出余量。降级顺序是先放弃参考率归一多出的子步（30 fps 播放时通常没有这部分），再削减 travel 稳定性余量；每一步的 `dt` 随子步数上调，接触和关节仍按同一套速率相关计算出解。
 
@@ -90,14 +90,39 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 ### 一致性边界
 
 - 轨迹与开销一致的前提是宿主按 ABI 传入扩展记录，并且 `seconds / timelineSpeed = 1 / stepRateHz` 成立。插件不读取播放帧率，也不自行推导作者时间轴。
-- 归一后的内部 dt 以 `referenceRateHz` 为目标值。当 `seconds * referenceRateHz > 8` 时，8 个子步也无法达到 1/referenceRateHz 的作者步长，dt 由上限决定；默认参考率下只有单步作者时长超过 8/60 s 才会发生。
+- 归一后的内部 dt 以 `referenceRateHz` 为目标值。当 `seconds * referenceRateHz > maxSubsteps` 时，允许的最大子步也无法达到 1/referenceRateHz 的作者步长，dt 由上限决定；默认参考率与 `maxSubsteps = 8` 下只有单步作者时长超过 8/60 s 才会发生。
 - 插件消费宿主按 `referenceRateHz` 归一后的 `erp`、`cfm`；软体阻尼由 MMS 内置引擎处理，插件内不再重新归一。
 - 宿主改变 PhysicsRate 会改变每输出秒步数，因此同一段作者动画在实时演算中的墙钟时长随 PhysicsRate 变化。这是宿主配置行为，不属于插件偏差。
 - 实时预算的下限是 1 个子步。若重场景中单个子步的耗时已超过墙钟预算，播放滞后仍会发生，插件不再继续降低精度；此时应降低宿主 PhysicsRate 或减少求解刚体。
 - `frameBudgetSeconds = 0` 的完整计算路径（录制、导出、离线烘焙）没有逐帧追赶压力，预算为 `+inf`，不做实时降步；只有实时播放/预览传 0.008 并启用预算。
 
+## 引擎设置
+
+宿主提供 `mms.physics.backend` 1.4 时，注册的求解器表追加 `settingsSchema` 和 `applySettings`，由宿主在「物理运算设置」面板渲染并持久化。能力位 `MMS_PHYSICS_CAP_ENGINE_SETTINGS`（`1 << 8`）只在 1.4 宿主上声明；其他宿主继续使用刚体注册表，不暴露设置。
+
+### 设置项
+
+`schemaVersion = 1`，包含两项：
+
+| id | 类型 | 默认 | 取值 |
+| --- | --- | --- | --- |
+| `computeDevice` | enum | `cpu` | `cpu` 可用；`cuda` 标记为 `available: false`，本构建没有 CUDA 求解后端。 |
+| `maxSubsteps` | int | 8 | 1..8，单次 step 内部允许的最大子步数。 |
+
+`maxSubsteps` 替换求解器内部的固定上限，同时作用于 travel 稳定性需求、参考率归一需求和实时预算的 `nPace` 上限；超过该值的子步数一律截断到设置值，最低仍为 1。宿主确认设置后立即对现有世界生效，不需要重建场景。
+
+### applySettings
+
+`applySettings` 接收宿主持久化的 JSON 对象，解析有界（最多 4096 字节），不引入额外依赖：
+
+- `NULL` 或空字符串：恢复默认值（`cpu`、8）。
+- `{"computeDevice":"cpu","maxSubsteps":1..8}`：接受并保存；未出现的键保持当前值。
+- `computeDevice` 为 `cuda`：返回 `MMS_E_UNSUPPORTED`，不改动任何已保存值。
+- 非法 JSON、错误的类型或越界的 `maxSubsteps`：返回 `MMS_E_ARGUMENT`，同样不改动已保存值。
+- 未知键按 JSON 值跳过，便于宿主以后扩展 schema。
+
 ## 测试
 
-`mms_ppf_smoke` 从构建产物加载真实 DLL，验证注册和卸载、独立世界、宿主位姿同步、网格接触和过滤、摩擦与反弹、线性与角度关节，以及受运动学刚体驱动的 12 刚体链。测试同时启动一个 1.3 宿主，断言注册的 capabilities 含 `MMS_PHYSICS_CAP_STEP_TIMING`，并用同一作者时长构造两种播放帧率：`timelineSpeed = 1` 时每步 1/60 秒、共 60 步，`timelineSpeed = 2` 时每步 1/30 秒、共 30 步。两种输入在有接触反弹的场景中终点位置与速度一致；不读取时序属性的旧记录在同一场景中偏差明显更大，但该对照不作为失败条件。实时预算的决策另用纯函数断言：`frameBudgetSeconds = 0`、负数和 NaN 时 `StepWallBudget` 返回 `+inf`（完整计算、无实时预算），`PacedSubsteps(+inf, …)` 夹紧到 8；正数帧预算与 `1 / stepRateHz` 取小；0.85 预算系数、向下取整、1..8 夹紧、无样本保留最大子步和 0.8/0.2 成本 EMA 一并覆盖，均不依赖墙钟。为避免调度抖动，归一比较使用 `frameBudgetSeconds = 0` 的完整计算路径，只检验参考率归一；实际帧预算边界由纯函数覆盖。时序路径还断言首个 timed step（无成本样本，带 8 ms 帧预算）与旧记录结果相同、`frameBudgetSeconds = 0` 时 timed 路径与旧记录逐步一致。非法扩展记录（含越界 `frameBudgetSeconds`）回退旧路径另做断言。全部旧记录（`{48, 1, 0}`）断言继续通过。
+`mms_ppf_smoke` 从构建产物加载真实 DLL，验证注册和卸载、独立世界、宿主位姿同步、网格接触和过滤、摩擦与反弹、线性与角度关节，以及受运动学刚体驱动的 12 刚体链。测试同时启动一个 1.3 宿主，断言注册的 capabilities 含 `MMS_PHYSICS_CAP_STEP_TIMING`，并用同一作者时长构造两种播放帧率：`timelineSpeed = 1` 时每步 1/60 秒、共 60 步，`timelineSpeed = 2` 时每步 1/30 秒、共 30 步。两种输入在有接触反弹的场景中终点位置与速度一致；不读取时序属性的旧记录在同一场景中偏差明显更大，但该对照不作为失败条件。实时预算的决策另用纯函数断言：`frameBudgetSeconds = 0`、负数和 NaN 时 `StepWallBudget` 返回 `+inf`（完整计算、无实时预算），`PacedSubsteps(+inf, …)` 夹紧到 8；正数帧预算与 `1 / stepRateHz` 取小；0.85 预算系数、向下取整、1..8 夹紧、无样本保留最大子步和 0.8/0.2 成本 EMA 一并覆盖，均不依赖墙钟。为避免调度抖动，归一比较使用 `frameBudgetSeconds = 0` 的完整计算路径，只检验参考率归一；实际帧预算边界由纯函数覆盖。时序路径还断言首个 timed step（无成本样本，带 8 ms 帧预算）与旧记录结果相同、`frameBudgetSeconds = 0` 时 timed 路径与旧记录逐步一致。非法扩展记录（含越界 `frameBudgetSeconds`）回退旧路径另做断言。全部旧记录（`{48, 1, 0}`）断言继续通过。测试最后启动一个 1.4 宿主：断言注册表的头部与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS` 能力位；schema 同时包含 `computeDevice` 与 `maxSubsteps`、CUDA 标记为不可用、子步上限范围 1..8；CPU 与 `maxSubsteps` 被接受并通过确定性场景的位置差验证 travel 上限与参考率归一截断；CUDA 返回 `MMS_E_UNSUPPORTED` 且保持旧值；NULL 与空字符串恢复默认；非法 JSON、错误类型和越界值返回 `MMS_E_ARGUMENT` 且不改动已保存值。
 
 用 MMS 加载原始 Sour Rin 的 187 个刚体和 273 个关节，验证 121 帧实时演算和物理烧录。另用带裙摆软体的版本验证 MMS 内置软体与 PPF-Bone 刚体共存。

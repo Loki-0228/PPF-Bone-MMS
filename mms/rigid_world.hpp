@@ -12,6 +12,17 @@ inline constexpr uint64_t capabilities = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CA
     MMS_PHYSICS_CAP_CAPSULE_Y | MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC |
     MMS_PHYSICS_CAP_SPRING_6DOF;
 
+// Engine-level settings exposed through service 1.4. The host persists them per
+// engine and replays them through applySettings; worlds read the live values, so
+// a confirmed change applies without recreating the scene.
+inline constexpr unsigned defaultMaxSubsteps = 8;
+
+struct EngineSettings {
+    enum class ComputeDevice : uint32_t { cpu, cuda };
+    ComputeDevice computeDevice = ComputeDevice::cpu;
+    unsigned maxSubsteps = defaultMaxSubsteps;
+};
+
 // Real-time pacing from the optional service-1.3 step timing. These helpers are
 // pure so the smoke test can assert the decision boundaries without depending on
 // wall-clock jitter.

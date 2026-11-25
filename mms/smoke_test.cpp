@@ -28,12 +28,15 @@ struct Host {
     bool active = false;
     bool closing = false;
     uint16_t supportedMinor = 0;
-    std::array<uint16_t, 2> requestedMinor{};
+    std::array<uint16_t, 3> requestedMinor{};
     unsigned queries = 0;
+    void* settingsUser = nullptr;
+    const char* (MMS_CALL* settingsSchema)(void*) = nullptr;
+    MmsResult (MMS_CALL* applySettings)(void*, const char*) = nullptr;
 
     static MmsResult Query(void* context, MmsString name, uint32_t major, uint32_t minor, uint32_t size, void* out) {
         auto& host = *static_cast<Host*>(context);
-        Check(host.queries < host.requestedMinor.size(), "the plugin queries the backend service at most twice");
+        Check(host.queries < host.requestedMinor.size(), "the plugin queries the backend service at most three times");
         host.requestedMinor[host.queries++] = static_cast<uint16_t>(minor);
         if (std::string_view(name.data, name.bytes) != MMS_PHYSICS_BACKEND_SERVICE) return MMS_E_NOT_FOUND;
         if (major != 1 || minor > host.supportedMinor) return MMS_E_VERSION;
@@ -42,8 +45,19 @@ struct Host {
             [](void* user, const MmsPhysicsSolverV1* solver, MmsHandle* handle) -> MmsResult {
                 auto& host = *static_cast<Host*>(user);
                 Check(!host.solver.create, "a plugin registers only one solver");
-                Check(solver->h.major == 1 && solver->h.minor == 0 &&
-                      solver->h.size == sizeof(*solver), "rigid solver ABI");
+                host.settingsUser = solver->user;
+                host.settingsSchema = nullptr;
+                host.applySettings = nullptr;
+                if (solver->h.major == 1 && solver->h.size == sizeof(MmsPhysicsSolverWithSettingsV1)) {
+                    Check(solver->h.minor == MMS_PHYSICS_BACKEND_SETTINGS_MINOR, "settings solver ABI");
+                    const auto* extended = reinterpret_cast<const MmsPhysicsSolverWithSettingsV1*>(solver);
+                    Check(extended->settingsSchema && extended->applySettings, "settings callbacks");
+                    host.settingsSchema = extended->settingsSchema;
+                    host.applySettings = extended->applySettings;
+                } else {
+                    Check(solver->h.major == 1 && solver->h.minor == 0 &&
+                          solver->h.size == sizeof(*solver), "rigid solver ABI");
+                }
                 host.solver = *solver;
                 *handle = 12;
                 return MMS_OK;
@@ -538,6 +552,100 @@ void CheckTiming(const MmsPhysicsSolverV1& api) {
           "an out-of-range frame budget falls back to the legacy step path");
 }
 
+const char* RequireSettingsSchema(Host& host) {
+    Check(host.settingsSchema != nullptr, "the host received a settings schema callback");
+    return host.settingsSchema(host.settingsUser);
+}
+
+MmsResult ApplySettings(Host& host, const char* json) {
+    Check(host.applySettings != nullptr, "the host received an applySettings callback");
+    return host.applySettings(host.settingsUser, json);
+}
+
+void CheckEngineSettings(Host& host, const MmsPhysicsSolverV1& api) {
+    const char* schema = RequireSettingsSchema(host);
+    Check(schema != nullptr && *schema != '\0', "the 1.4 solver returns a settings schema");
+    const std::string_view json(schema);
+    Check(json.find("\"id\":\"computeDevice\"") != std::string_view::npos &&
+          json.find("\"id\":\"maxSubsteps\"") != std::string_view::npos,
+          "the settings schema lists the device and substep controls");
+    Check(json.find("\"value\":\"cuda\"") != std::string_view::npos &&
+          json.find("\"available\":false") != std::string_view::npos,
+          "the settings schema marks CUDA unavailable");
+    Check(json.find("\"default\":8") != std::string_view::npos &&
+          json.find("\"min\":1") != std::string_view::npos &&
+          json.find("\"max\":8") != std::string_view::npos,
+          "the settings schema bounds the substep limit");
+    Check(RequireSettingsSchema(host) == schema, "the schema stays valid for the solver lifetime");
+
+    // One dynamic body with a strong force and speed: the travel stability
+    // requirement exceeds the configured substep ceiling, so the integrated
+    // position depends deterministically on maxSubsteps (no wall clock).
+    const auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_SPHERE)};
+    auto states = std::array{Pose(1, 0.f, 10.f)};
+    states[0].force[0] = 2000.f;        // acceleration 1000 in the host units
+    states[0].linearVelocity[0] = 30.f;
+    const auto runLegacy = [&](unsigned steps) {
+        Scene scene(api, bodies, states);
+        scene.StepSeconds(steps, 1.f / 60.f, "step the configured substep scene");
+        return scene.state[0].world[12];
+    };
+
+    // A doubled-time record normalizes to two internal substeps; a limit of one
+    // has to cap that reference-rate normalization as well.
+    auto slowStates = std::array{Pose(1, 0.f, 10.f)};
+    slowStates[0].force[0] = 1.f;       // acceleration 0.5: one substep satisfies travel
+    constexpr Timing doubled{1.f / 30.f, 2.f, 60, 60};
+    const auto runDoubled = [&]() {
+        Scene scene(api, bodies, slowStates);
+        scene.StepTimed(20, doubled, "step the reference-rate substep scene");
+        return scene.state[0].world[12];
+    };
+
+    Check(ApplySettings(host, nullptr) == MMS_OK, "NULL settings restore the defaults");
+    const float defaultTravel = runLegacy(5);
+    Check(ApplySettings(host, "{\"maxSubsteps\":1}") == MMS_OK, "applySettings accepts a substep limit");
+    const float limitedTravel = runLegacy(5);
+    Check(std::abs(defaultTravel - limitedTravel) > .1f,
+          "the configured substep limit changes the integrated substep count");
+
+    Check(ApplySettings(host, nullptr) == MMS_OK, "the substep limit resets to the default");
+    const float defaultDoubled = runDoubled();
+    Check(ApplySettings(host, "{\"maxSubsteps\":1}") == MMS_OK, "the substep limit accepts its lower bound");
+    const float limitedDoubled = runDoubled();
+    Check(std::abs(defaultDoubled - limitedDoubled) > 1e-3f,
+          "the substep limit also caps the reference-rate normalization");
+
+    // CUDA is structurally valid but unsupported; it must leave every previous
+    // value in effect.
+    Check(ApplySettings(host, "{\"computeDevice\":\"cpu\",\"maxSubsteps\":3}") == MMS_OK,
+          "applySettings accepts the CPU device and a substep limit");
+    const float baseline3 = runLegacy(3);
+    Check(ApplySettings(host, "{\"computeDevice\":\"cuda\"}") == MMS_E_UNSUPPORTED,
+          "a CUDA request reports unsupported");
+    Check(ApplySettings(host, "{\"computeDevice\":\"cuda\",\"maxSubsteps\":4}") == MMS_E_UNSUPPORTED,
+          "a mixed CUDA request still reports unsupported");
+    Check(std::abs(runLegacy(3) - baseline3) < 1e-6f, "the rejected CUDA request leaves the previous settings");
+
+    Check(ApplySettings(host, "not json") == MMS_E_ARGUMENT &&
+          ApplySettings(host, "{\"maxSubsteps\":0}") == MMS_E_ARGUMENT &&
+          ApplySettings(host, "{\"maxSubsteps\":9}") == MMS_E_ARGUMENT &&
+          ApplySettings(host, "{\"maxSubsteps\":\"4\"}") == MMS_E_ARGUMENT &&
+          ApplySettings(host, "{\"computeDevice\":\"gpu\"}") == MMS_E_ARGUMENT &&
+          ApplySettings(host, "{\"maxSubsteps\":3") == MMS_E_ARGUMENT,
+          "malformed settings report an argument error");
+    Check(std::abs(runLegacy(3) - baseline3) < 1e-6f, "rejected settings leave the previous values");
+
+    Check(ApplySettings(host, " {\n \"maxSubsteps\" : 2 \n} ") == MMS_OK,
+          "whitespace inside the settings object is accepted");
+    Check(ApplySettings(host, "{\"futureKey\":{\"nested\":[1,2]},\"maxSubsteps\":2}") == MMS_OK,
+          "unknown settings keys are skipped");
+    Check(ApplySettings(host, "") == MMS_OK, "an empty settings string restores the defaults");
+    Check(std::abs(runLegacy(5) - defaultTravel) < 1e-6f, "empty settings restore the default substeps");
+    Check(ApplySettings(host, nullptr) == MMS_OK, "NULL settings restore the defaults again");
+    Check(std::abs(runLegacy(5) - defaultTravel) < 1e-6f, "NULL settings restore the default substeps");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -555,9 +663,9 @@ int wmain(int argc, wchar_t** argv) {
     void* instance = nullptr;
     Check(plugin.create(&hostApi, nullptr, &instance) == MMS_OK && plugin.start(instance) == MMS_OK && host.active,
           "register and activate through the physics service");
-    Check(host.queries == 2 && host.requestedMinor[0] == MMS_PHYSICS_BACKEND_TIMING_MINOR &&
-          host.requestedMinor[1] == 0,
-          "a 1.0 host is asked for 1.3 before the service falls back to 1.0");
+    Check(host.queries == 3 && host.requestedMinor[0] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
+          host.requestedMinor[1] == MMS_PHYSICS_BACKEND_TIMING_MINOR && host.requestedMinor[2] == 0,
+          "a 1.0 host is asked for 1.4 and 1.3 before the service falls back to 1.0");
     constexpr uint64_t implemented = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
         MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF;
     Check(host.solver.capabilities == implemented, "solver advertises implemented features");
@@ -583,8 +691,9 @@ int wmain(int argc, wchar_t** argv) {
     void* timedInstance = nullptr;
     Check(plugin.create(&timedApi, nullptr, &timedInstance) == MMS_OK && plugin.start(timedInstance) == MMS_OK &&
           timedHost.active, "register and activate on a 1.3 host");
-    Check(timedHost.queries == 1 && timedHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_TIMING_MINOR,
-          "a 1.3 host answers the timing query directly");
+    Check(timedHost.queries == 2 && timedHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
+          timedHost.requestedMinor[1] == MMS_PHYSICS_BACKEND_TIMING_MINOR,
+          "a 1.3 host answers the timing query after the settings query");
     Check(timedHost.solver.capabilities == (implemented | MMS_PHYSICS_CAP_STEP_TIMING),
           "solver advertises step timing on a 1.3 host");
     CheckTiming(timedHost.solver);
@@ -592,6 +701,24 @@ int wmain(int argc, wchar_t** argv) {
           "unregister the timed solver when stopping");
     plugin.destroy(timedInstance);
 
+    Host settingsHost;
+    settingsHost.supportedMinor = MMS_PHYSICS_BACKEND_SETTINGS_MINOR;
+    MmsHostV1 settingsApi{{sizeof(settingsApi), 1, 0}, &settingsHost, Host::Query};
+    void* settingsInstance = nullptr;
+    Check(plugin.create(&settingsApi, nullptr, &settingsInstance) == MMS_OK &&
+          plugin.start(settingsInstance) == MMS_OK && settingsHost.active,
+          "register and activate on a 1.4 host");
+    Check(settingsHost.queries == 1 &&
+          settingsHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR,
+          "a 1.4 host answers the settings query directly");
+    Check(settingsHost.solver.capabilities ==
+          (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS),
+          "solver advertises step timing and engine settings on a 1.4 host");
+    CheckEngineSettings(settingsHost, settingsHost.solver);
+    Check(plugin.stop(settingsInstance) == MMS_OK && !settingsHost.active && !settingsHost.solver.create,
+          "unregister the settings solver when stopping");
+    plugin.destroy(settingsInstance);
+
     Check(FreeLibrary(module), "unload plugin DLL");
-    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization and unloading");
+    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings and unloading");
 }

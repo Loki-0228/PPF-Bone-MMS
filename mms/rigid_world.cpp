@@ -16,7 +16,6 @@ namespace ppf::mms {
 namespace {
 
 constexpr float infinity = std::numeric_limits<float>::infinity();
-constexpr unsigned maxSubsteps = 8;
 constexpr uint32_t maxTimingRate = 1000;
 
 // Optional service-1.3 step attributes. The host marks such a step with
@@ -321,9 +320,9 @@ AngularCoordinates ReadAngles(const btMatrix3x3& a, const btMatrix3x3& b) {
 
 class World {
 public:
-    explicit World(const MmsPhysicsSceneV1& scene)
-        : bodies_(scene.bodyCount), result_(scene.bodyCount), filter_(bodies_), dispatcher_(&configuration_),
-          collision_(&dispatcher_, &broadphase_, &configuration_) {
+    explicit World(const MmsPhysicsSceneV1& scene, const EngineSettings* settings)
+        : settings_(settings), bodies_(scene.bodyCount), result_(scene.bodyCount), filter_(bodies_),
+          dispatcher_(&configuration_), collision_(&dispatcher_, &broadphase_, &configuration_) {
         joints_.reserve(scene.jointCount);
         for (uint32_t i = 0; i < scene.jointCount; ++i) {
             const auto& joint = scene.joints[i];
@@ -350,6 +349,10 @@ public:
             !std::isfinite(step.seconds) || step.seconds <= 0.f || !std::isfinite(step.erp) ||
             !std::isfinite(step.cfm) || step.cfm < 0.f) return MMS_E_ARGUMENT;
 
+        // The engine setting replaces the fixed substep ceiling for this step.
+        const unsigned substepLimit = settings_
+            ? std::clamp(settings_->maxSubsteps, 1u, defaultMaxSubsteps)
+            : defaultMaxSubsteps;
         unsigned substeps = 1;
         for (std::size_t i = 0; i < bodies_.size(); ++i) {
             auto& body = bodies_[i];
@@ -366,7 +369,8 @@ public:
                 acceleration.length() * step.seconds) * step.seconds;
             const float required = std::ceil(travel / std::max(1e-6f, .5f * smallestFeature_));
             if (!std::isfinite(required)) return MMS_E_FAILED;
-            substeps = std::max(substeps, static_cast<unsigned>(std::min(required, float{maxSubsteps})));
+            substeps = std::max(substeps,
+                static_cast<unsigned>(std::min(required, static_cast<float>(substepLimit))));
         }
         if (timed) {
             // The host calibrates its rate-dependent constants against referenceRateHz
@@ -379,16 +383,16 @@ public:
             const float referenceSteps = std::ceil(
                 step.seconds * static_cast<float>(timing.referenceRateHz) - rateEpsilon);
             const auto normalized = static_cast<unsigned>(
-                std::clamp(referenceSteps, 1.f, float{maxSubsteps}));
-            substeps = std::min(std::max(substeps, normalized), maxSubsteps);
+                std::clamp(referenceSteps, 1.f, static_cast<float>(substepLimit)));
+            substeps = std::min(std::max(substeps, normalized), substepLimit);
             // Real-time budget: the host dispatches one step per 1/stepRateHz wall
             // seconds, independent of the playback frame rate. Cap the substeps to
             // the measured affordable count so a heavy scene loses precision
             // instead of stalling the playback clock. Without a cost sample the
-            // pace is maxSubsteps, so the first step keeps the requested precision.
+            // pace is the configured maximum, so the first step keeps the requested precision.
             const auto pace = PacedSubsteps(StepWallBudget(timing.stepRateHz, timing.frameBudgetSeconds),
-                stepCost_, lastSubsteps_, maxSubsteps);
-            substeps = SubstepsWithinPace(substeps, pace, maxSubsteps);
+                stepCost_, lastSubsteps_, substepLimit);
+            substeps = SubstepsWithinPace(substeps, pace, substepLimit);
         }
 
         // The host may seek or replace velocities between calls. Start contact generation from its snapshot.
@@ -533,6 +537,7 @@ private:
         }
     }
 
+    const EngineSettings* settings_ = nullptr;
     std::vector<Body> bodies_;
     std::vector<MmsPhysicsStateV1> result_;
     std::vector<BoneJoint> joints_;
@@ -550,7 +555,7 @@ private:
 
 } // namespace
 
-MmsResult MMS_CALL CreateWorld(void*, const MmsPhysicsSceneV1* scene, MmsPhysicsWorld* out) noexcept {
+MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPhysicsWorld* out) noexcept {
     if (!out) return MMS_E_ARGUMENT;
     *out = nullptr;
     if (!scene || scene->h.size < sizeof(*scene)) return MMS_E_ARGUMENT;
@@ -569,7 +574,7 @@ MmsResult MMS_CALL CreateWorld(void*, const MmsPhysicsSceneV1* scene, MmsPhysics
         for (uint32_t i = 0; i < scene->jointCount; ++i) {
             if (!ValidJoint(scene->joints[i], scene->bodyCount)) return MMS_E_ARGUMENT;
         }
-        *out = reinterpret_cast<MmsPhysicsWorld>(new World(*scene));
+        *out = reinterpret_cast<MmsPhysicsWorld>(new World(*scene, static_cast<const EngineSettings*>(user)));
         return MMS_OK;
     } catch (const std::bad_alloc&) {
         return MMS_E_MEMORY;
