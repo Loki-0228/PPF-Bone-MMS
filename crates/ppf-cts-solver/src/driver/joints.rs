@@ -1344,6 +1344,7 @@ unsafe fn gate_view_at<D:Device>(device:&mut D,joints:&mut Joints,view:View,stag
 /// refused before any of its work happens.
 pub unsafe fn begin_step<D:Device>(device:&mut D,data:&crate::data::DataSet,state:&mut super::state::SolverState,dt:f32)->super::scene::FatalResult<()> {
     if !state.joints.active() { return Ok(()); }
+    eprintln!("FIT_BEGIN dt={} bodies={} nrow={} verts={} rest={}", dt, state.rigid.n_bodies, state.rigid.nrow, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
     if !dt.is_finite() || dt<=0.0 {
         return Err(super::scene::Fatal::invariant(format!(
             "solver driver: dt must be finite and positive for the joint step, but is {dt}")));
@@ -1352,14 +1353,21 @@ pub unsafe fn begin_step<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
         let vert_list=state.rigid_staged.vert_list.handle();
         let body_prop=state.rigid_staged.body_prop.handle();
         let rest=state.rigid_staged.rest_centered.handle();
+            for (i, bp) in data.prop.pdrd_body.as_slice().iter().enumerate() {
+                eprintln!("FIT_BODY_ROW b={} start={} count={} volume={} gram0={:?} mass={}", i, bp.vertex_start, bp.vertex_count, bp.volume, bp.rest_gram_inv, bp.mass_per_vertex);
+            }
+            eprintln!("JOINTS_FIT_ENTER bodies={} nrow={} dim={} vert_list={} rest_centered={}", state.rigid.n_bodies, state.rigid.nrow, state.rigid.dim, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
         let mut reduction=super::pdrd::Reduction { map:&state.rigid,staged:&mut state.rigid_staged };
+        eprintln!("RIGID_FIT_CALL");
         reduction.fit(device,vert_list,state.prop_vertex.handle(),body_prop,rest,state.positions.handle(),state.rigid_fit_scratch.handle(),state.joints.reference.handle(),data.pdrd_vert_list.size,&state.pcg_rigid.zero)?;
+        eprintln!("FIT_OK");
     }
     // This fit is both the current and reference pose at substep start.
     // `rigid_state` is not fitted until the Newton loop and may be uninitialized
     // on the first step or hold the previous iterate on later steps.
     state.joints.soft.begin_step(device,state.positions.handle(),&state.rigid)?;
     state.joints.soft.freeze(device,state.positions.handle(),state.joints.reference.handle(),state.joints.reference.handle(),&state.rigid,dt,None)?;
+    eprintln!("SOFT_FREEZE_OK");
     let step_start=state.joints.reference.handle();
     let view=state.joints.view(step_start,&state.rigid,dt);
     gate_view_at(device,&mut state.joints,view,"substep_start")?;

@@ -462,6 +462,26 @@ impl SoftJoints {
     /// Only main's strict material/topology binder may supply these records.
     /// Install clears scene and frozen-pose lifetime flags even on reused buffers.
     pub fn install<D:Device>(&mut self,device:&mut D,records:&[FemJointGpu],map:&RigidMap,controlled:&[u32])->Result<(),Fault> {
+        eprintln!("SOFT_INSTALL rows={} bodies={}", records.len(), map.n_bodies);
+        for (row, record) in records.iter().enumerate() {
+            for (side, endpoint) in [("a", &record.a), ("b", &record.b)] {
+                if endpoint.kind != crate::soft_joint_gpu::FEM_PDRD {
+                    continue;
+                }
+                if endpoint.id >= map.n_bodies as u32 {
+                    return Err(refusal(format!(
+                        "BRIDGE_JOINT_UNBOUND: row {row} endpoint {side} body {} outside {} PDRD bodies",
+                        endpoint.id, map.n_bodies
+                    )));
+                }
+                if endpoint.local_anchor.iter().any(|v| !v.is_finite()) {
+                    return Err(refusal(format!(
+                        "BRIDGE_JOINT_UNBOUND: row {row} endpoint {side} local anchor is not finite"
+                    )));
+                }
+            }
+        }
+
         self.rigid_cross_source=false;
         self.prescribed=!controlled.is_empty();
         self.reference_ready=false;self.frozen_ready=false;self.hessian_ready=false;self.index_ready=false;
@@ -528,6 +548,7 @@ impl SoftJoints {
         rigid_current:Handle,rigid_reference:Handle,map:&RigidMap,dt:f32,candidate:Option<(u64,f64)>)->Result<(),Fault> {
         self.frozen_ready=false;self.hessian_ready=false;self.index_ready=false;
         if !self.active(){return Ok(());}
+        eprintln!("SOFT_FREEZE rows={} bodies={} dt={}", self.records.len(), map.n_bodies, dt);
         if self.has_extensions() && !super::joints::valid_extension_clock(
             self.start_time_s,self.end_time_s.unwrap_or(self.start_time_s+f64::from(dt)),dt,self.drives.len()!=0) {
             return Err(refusal("extension physical step endpoint is unrepresentable"));
@@ -543,6 +564,7 @@ impl SoftJoints {
             // mistaken for, or erased by, a candidate-domain retry.
             self.reap(device,"before candidate material frame prepare")?;
         }
+        eprintln!("PREPARE_LAUNCH");
         let dummy=self.dummy.handle();
         let args=JointFemPrepareArgs {records:self.records.handle(),record_count:self.records.len() as u32,count:self.records.len() as u32,
             current_xyz:positions,reference_xyz:self.reference_xyz.handle(),vertex_count:map.nrow as u32,
@@ -551,10 +573,13 @@ impl SoftJoints {
             bodies:map.n_bodies as u32,cache:self.cache.handle(),fault:self.fault.handle(),seam_arena_count:0};
         #[cfg(all(test,feature="cpu"))]
         if candidate.is_some() { private_pre_b32::prepare_dispatch(); }
+        eprintln!("PREPARE_DONE");
         device.launch("joints.fem.prepare",&args,self.records.len() as u32)?;
         // A failed download has no trustworthy current lane: return it
         // directly, without inspecting the previous host mirror.
+        eprintln!("FAULT_DOWNLOAD");
         self.fault.download(device)?;
+        eprintln!("FAULT_DONE");
         if let Some((row,code))=self.fault.host().iter().copied().enumerate().find(|(_,c)|*c!=0) {
             self.frozen_ready=false;self.hessian_ready=false;self.index_ready=false;
             let error=refusal(format!("material frame prepare: row {row}, native fault {code}"));
@@ -577,7 +602,9 @@ impl SoftJoints {
         self.frozen_ready=true;
         #[cfg(test)] {self.private_last_freeze_dt=Some(dt);}
         let view=self.view(map,dt,None).expect("installed FEM records");
+        eprintln!("ADD_BASE_BEGIN");
         view.add_base(device,3,dummy,dummy)?;
+        eprintln!("ADD_BASE_OK");
         self.reap(device,"frozen joint geometry")?;
         view.add_extensions(device,3,dummy,dummy)?;
         self.reap(device,"frozen joint extension geometry")?;

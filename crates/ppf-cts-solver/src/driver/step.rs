@@ -1210,6 +1210,7 @@ unsafe fn advance_trial<D: Device>(
     state.joints.set_step_start_time(prm.time).map_err(Fatal::from)?;
     if let Some(attempt)=root_attempt.as_ref(){state.joints.set_step_end_time(attempt.end_s,dt)?;}
             else if let Some(attempt)=state.fem_roots.attempt.as_ref(){state.joints.set_step_end_time(attempt.end,dt)?;}
+    eprintln!("JOINTS_BEGIN_ENTER");
     super::joints::begin_step(device, data, state, dt).map_err(|error|{
         let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||eprintln!("FEM_PREPARE_CONTEXT source=substep_start parameter_time={:.17e} newton_step=unavailable adaptive_retry_token={} dt_bits={:08x} accepted_commit_clock=unavailable",prm.time,state.adaptive_retry_token,dt.to_bits())));error
     })?;
