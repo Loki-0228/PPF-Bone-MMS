@@ -781,7 +781,7 @@ fn prune_out_streams(output: &str, load: i32) {
     }
 }
 
-fn begin_output(program_args:&ProgramArgs) {
+pub(crate) fn begin_output(program_args:&ProgramArgs) {
     let output = std::path::Path::new(&program_args.output);
     std::fs::create_dir_all(output).unwrap_or_else(|e| {
         eprintln!("OUTPUT_LOCK_ERROR: cannot create output directory: {e}");
@@ -1252,7 +1252,7 @@ fn construct_fresh_dataset(scene:&Scene,mesh:&MeshSet,sim_args:&SimArgs,props:&m
             lock_data,
         )
 }
-fn fresh_authority_dataset(scene:&mut Scene)->DataSet {
+pub(crate) fn fresh_authority_dataset(scene:&mut Scene)->DataSet {
 let sim_args=scene.args();let mesh=scene.make_mesh();let face_area=triutils::face_areas(&mesh.vertex,&mesh.mesh.mesh.face);let tet_volume=triutils::tet_volumes(&mesh.vertex,&mesh.mesh.mesh.tet);let mut props=scene.make_props(&mesh,&face_area,&tet_volume);let constraint=scene.make_constraint(0.,0.);append_fresh_face_edges(&mesh,&mut props,&face_area);construct_fresh_dataset(scene,&mesh,&sim_args,&mut props,constraint)
 }
 pub(crate) fn compiled_restoring_identity()->restoring_mass_authority::SolverIdentity {

@@ -136,6 +136,55 @@ pub struct SimArgs {
     pub max_newton_steps: u32,
 }
 
+impl SimArgs {
+    /// Defaults for an in-memory bridge scene: SI units, one 60 Hz step,
+    /// gravity supplied by the caller, and the same solver tolerances the
+    /// CLI's param files use when they omit a key.
+    pub(crate) fn bridge_default(gravity: [f32; 3], frame_dt: f32, fps: f64, world_scaling: f32) -> Self {
+        Self {
+            disable_contact: false,
+            keep_states: 0,
+            keep_verts: 0,
+            dt: frame_dt,
+            inactive_momentum: false,
+            playback: 1.0,
+            min_newton_steps: 1,
+            target_toi: 1.0,
+            air_friction: 0.0,
+            line_search_max_t: 1.0,
+            constraint_ghat: 1.0e-4,
+            constraint_tol: 1.0e-3,
+            fps,
+            cg_max_iter: 1000,
+            cg_tol: 1.0e-4,
+            pcg_precision: PcgPrecision::Fp32,
+            ccd_eps: 1.0e-4,
+            max_dx: 0.0,
+            eiganalysis_eps: 1.0e-4,
+            friction_eps: 1.0e-4,
+            csrmat_max_nnz: 0,
+            frames: 0,
+            auto_save: 0,
+            save_state_on_finish: false,
+            checkpoints: String::new(),
+            barrier: "cubic".into(),
+            friction_mode: "max".into(),
+            stitch_length_factor: 1.0,
+            air_density: 0.0,
+            isotropic_air_friction: 0.0,
+            gravity,
+            wind: [0.0; 3],
+            include_face_mass: true,
+            fix_xz: 0.0,
+            fake_crash_frame: -1,
+            precond: "block-jacobi".into(),
+            schwarz_levels: 2,
+            world_scaling,
+            max_newton_steps: 2048,
+        }
+    }
+}
+
 fn default_precond() -> String {
     "block-jacobi".to_string()
 }

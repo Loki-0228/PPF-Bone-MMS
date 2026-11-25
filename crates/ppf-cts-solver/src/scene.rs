@@ -51,6 +51,10 @@ struct RestVertSchedule {
 
 pub struct Scene {
     pub joint_input: Option<crate::joint::ValidatedJointInput>,
+    /// Validated 6DOF spring joints ingested from the in-memory bridge. The
+    /// Phase 1 constructor stores them; the solver-side joint wiring lands
+    /// with the bridge session loop.
+    pub(crate) bridge_joints: Vec<ppf_cts_joints::abi::ResolvedSpring6Dof>,
     pub collision_input: Option<crate::collision_filter::Validated>,
     args: SimArgs,
     dyn_args: DynParamTable,
@@ -932,6 +936,229 @@ mod discrete_input_clock_tests {
 }
 
 impl Scene {
+    /// Build a solver scene from an in-memory bridge request.
+    ///
+    /// Only PDRD rigid bodies are represented. Bodies keep their authored
+    /// vertices; dynamic bodies are free, static and kinematic bodies get a
+    /// hard fix pin on every vertex (Phase 1 has no root-motion program).
+    /// The 6DOF spring joints are validated and stored for the session loop.
+    pub(crate) fn from_bridge(spec: &crate::bridge::BridgeScene) -> Result<Self, String> {
+        use crate::bridge::BridgeBodyKind;
+        spec.validate()?;
+        let ws = spec.world_scaling;
+        let n_vert: usize = spec.bodies.iter().map(|b| b.vertices.len()).sum();
+        let n_tri: usize = spec.bodies.iter().map(|b| b.triangles.len()).sum();
+        let n_tet: usize = spec.bodies.iter().map(|b| b.tetrahedra.len()).sum();
+
+        let mut vert_cols: Vec<na::Vector3<f32>> = Vec::with_capacity(n_vert);
+        let mut tri_cols: Vec<na::Vector3<usize>> = Vec::with_capacity(n_tri);
+        let mut tet_cols: Vec<na::Vector4<usize>> = Vec::with_capacity(n_tet);
+        let mut pdrd_rows: Vec<f32> = Vec::with_capacity(23 * spec.bodies.len());
+        let mut pdrd_index = vec![0u32; n_vert];
+        let mut pdrd_list: Vec<u32> = Vec::with_capacity(n_vert);
+        let mut pdrd_centered: Vec<f32> = Vec::with_capacity(3 * n_vert);
+        let mut tri_density: Vec<f32> = Vec::with_capacity(n_tri);
+        let mut pins: Vec<Pin> = Vec::new();
+        let mut collider_mask = vec![0u8; n_vert];
+        let mut vertex_start = 0usize;
+        let mut any_collider = false;
+
+        for (body_id, body) in spec.bodies.iter().enumerate() {
+            let count = body.vertices.len();
+            let mut scaled: Vec<na::Vector3<f32>> = Vec::with_capacity(count);
+            let mut centroid = na::Vector3::<f64>::zeros();
+            for v in &body.vertices {
+                let p = na::Vector3::new(
+                    v[0] as f64 * ws as f64,
+                    v[1] as f64 * ws as f64,
+                    v[2] as f64 * ws as f64,
+                );
+                centroid += p;
+                scaled.push(na::Vector3::new(p.x as f32, p.y as f32, p.z as f32));
+            }
+            let count_f = count as f64;
+            centroid /= count_f;
+            vert_cols.extend(scaled.iter().copied());
+
+            let mut gram = na::Matrix3::<f64>::zeros();
+            for p in &scaled {
+                let y = na::Vector3::new(
+                    p.x as f64 - centroid.x,
+                    p.y as f64 - centroid.y,
+                    p.z as f64 - centroid.z,
+                );
+                gram += y * y.transpose();
+                pdrd_centered.extend([y.x as f32, y.y as f32, y.z as f32]);
+            }
+            let inv = gram
+                .try_inverse()
+                .ok_or_else(|| format!("body {body_id} has a singular rest Gram matrix"))?;
+            let volume = body.volume as f64 * ws as f64 * ws as f64 * ws as f64;
+            let mass_per_vertex = body.density as f64 * volume / count_f;
+
+            for t in &body.triangles {
+                tri_cols.push(na::Vector3::new(
+                    vertex_start + t[0] as usize,
+                    vertex_start + t[1] as usize,
+                    vertex_start + t[2] as usize,
+                ));
+                tri_density.push(body.density);
+            }
+            for t in &body.tetrahedra {
+                tet_cols.push(na::Vector4::new(
+                    vertex_start + t[0] as usize,
+                    vertex_start + t[1] as usize,
+                    vertex_start + t[2] as usize,
+                    vertex_start + t[3] as usize,
+                ));
+            }
+
+            let pin_mode = matches!(body.kind, BridgeBodyKind::Static | BridgeBodyKind::Kinematic);
+            if pin_mode {
+                any_collider = true;
+                for local in 0..count {
+                    collider_mask[vertex_start + local] = 1;
+                }
+                pins.push(Pin {
+                    index: (0..count).map(|i| vertex_start + i).collect(),
+                    operations: Vec::new(),
+                    unpin_time: None,
+                    pull_w: 0.0,
+                    pull_weights: None,
+                    pin_group_id: format!("bridge-body-{body_id}"),
+                    allow_intersection: false,
+                });
+            }
+
+            for local in 0..count {
+                pdrd_index[vertex_start + local] = body_id as u32 + 1;
+                pdrd_list.push((vertex_start + local) as u32);
+            }
+            pdrd_rows.extend([
+                vertex_start as f32,
+                count as f32,
+                volume as f32,
+                (centroid.x * ws as f64) as f32,
+                (centroid.y * ws as f64) as f32,
+                (centroid.z * ws as f64) as f32,
+            ]);
+            for r in 0..3 {
+                for c in 0..3 {
+                    pdrd_rows.push(inv[(r, c)] as f32);
+                }
+            }
+            pdrd_rows.extend([
+                mass_per_vertex as f32,
+                0.0, // joint_mode: free
+                0.0, 0.0, 0.0, // joint_axis
+                0.0, 0.0, 0.0, // joint_pin
+            ]);
+            vertex_start += count;
+        }
+
+        let vert = na::Matrix3xX::<f32>::from_columns(&vert_cols);
+        let tri = na::Matrix3xX::<usize>::from_columns(&tri_cols);
+        let tet = if tet_cols.is_empty() {
+            na::Matrix4xX::<usize>::zeros(0)
+        } else {
+            na::Matrix4xX::<usize>::from_columns(&tet_cols)
+        };
+        let n = n_vert;
+        let vel = na::Matrix3xX::<f32>::zeros(n);
+        let displacement = na::Matrix3xX::<f32>::zeros(1);
+        let vert_dmap = vec![0u32; n];
+
+        let mut tri_param: Vec<(String, ParamValueList)> = Vec::new();
+        if n_tri > 0 {
+            tri_param.push((
+                "model".to_string(),
+                ParamValueList::Model(vec![Model::Pdrd; n_tri]),
+            ));
+            for (key, value) in [
+                ("contact-gap", 1.0e-2f32),
+                ("contact-offset", 0.0),
+                ("friction", 0.5),
+                ("strain-limit", 0.0),
+                ("bend", 0.0),
+                ("shrink-x", 1.0),
+                ("shrink-y", 1.0),
+            ] {
+                tri_param.push((key.to_string(), ParamValueList::Value(vec![value; n_tri])));
+            }
+            tri_param.push((
+                "density".to_string(),
+                ParamValueList::Value(tri_density.clone()),
+            ));
+            for (key, value) in [("young-mod", 1.0f32), ("poiss-rat", 0.3)] {
+                tri_param.push((key.to_string(), ParamValueList::Value(vec![value; n_tri])));
+            }
+        }
+        let args = SimArgs::bridge_default(spec.gravity, spec.frame_dt, spec.fps, ws);
+        let bridge_joints = spec
+            .joints
+            .iter()
+            .map(|joint| {
+                ppf_cts_joints::abi::resolve(joint, ws as f64)
+                    .map_err(|e| format!("6DOF joint: {e:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Self {
+            joint_input: None,
+            bridge_joints,
+            collision_input: None,
+            args,
+            dyn_args: Vec::new(),
+            displacement,
+            vert_dmap,
+            translation_lock: vec![Vec3f::zeros()],
+            translation_lock_mode: vec![0],
+            rotation_lock: vec![Vec3f::zeros()],
+            rotation_lock_mode: vec![0],
+            vert,
+            vel,
+            uv: None,
+            rod: na::Matrix2xX::<usize>::zeros(0),
+            tri,
+            tet,
+            static_vert_dmap: Vec::new(),
+            static_vert: na::Matrix3xX::<f32>::zeros(0),
+            static_tri: na::Matrix3xX::<usize>::zeros(0),
+            stitch_ind: na::Matrix6xX::<usize>::zeros(0),
+            stitch_w: na::Matrix6xX::<f32>::zeros(0),
+            stitch_stiffness: Vec::new(),
+            pin: pins,
+            display_pin: Vec::new(),
+            wall: Vec::new(),
+            sphere: Vec::new(),
+            rest_vert: None,
+            rest_vert_mask: Vec::new(),
+            rest_vert_schedule: None,
+            bend_rest_vert: None,
+            bend_rest_vert_mask: Vec::new(),
+            collider_vert_mask: if any_collider { collider_mask } else { Vec::new() },
+            object_vert_index: Vec::new(),
+            group_vert_index: Vec::new(),
+            intersect_policy: Vec::new(),
+            collision_filter: Vec::new(),
+            static_collision_filter: Vec::new(),
+            start_link: Vec::new(),
+            shell_count: 0,
+            rod_param: Vec::new(),
+            tri_param,
+            tet_param: Vec::new(),
+            static_param: Vec::new(),
+            sand_param: Vec::new(),
+            param_anim_times: Vec::new(),
+            tri_param_anim: Vec::new(),
+            pdrd_body_rows: pdrd_rows,
+            pdrd_vert_index: pdrd_index,
+            pdrd_vert_list: pdrd_list,
+            pdrd_rest_centered: pdrd_centered,
+        })
+    }
+
+
     /// True when an integration retry must resample authored input.
     pub(crate) fn has_time_sensitive_inputs(&self) -> bool {
         self.pin.iter().any(|pin| !pin.operations.is_empty() || pin.unpin_time.is_some())
@@ -2071,6 +2298,7 @@ impl Scene {
             sand_param,
             collision_input,
             joint_input,
+            bridge_joints: Vec::new(),
             pdrd_body_rows,
             pdrd_vert_index,
             pdrd_vert_list,

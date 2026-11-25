@@ -97,7 +97,7 @@ use data::{DataSet, ParamSet};
 use mesh::Mesh as SimMesh;
 use scene::Scene;
 
-pub(crate) use cli::{compiled_restoring_identity, prune_output_prefix, read, read_gz, remove_old_files, save};
+pub(crate) use cli::{begin_output, compiled_restoring_identity, fresh_authority_dataset, prune_output_prefix, read, read_gz, remove_old_files, save};
 pub(crate) const IO_BUF_CAPACITY: usize = cli::IO_BUF_CAPACITY;
 
 pub mod bridge;
