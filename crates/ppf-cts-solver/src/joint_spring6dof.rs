@@ -27,6 +27,26 @@ fn endpoint(id: u32, anchor: [f32; 3]) -> FemEndpointGpu {
     }
 }
 
+/// Build the solver's material-joint rows directly from already validated MMS
+/// records. This is the in-memory counterpart of the file path in
+/// [`prepare`]: no sidecar bytes, no path lookup.
+pub(crate) fn rows_from_resolved(
+    resolved: &[ppf_cts_joints::abi::ResolvedSpring6Dof],
+) -> Vec<FemJointGpu> {
+    resolved
+        .iter()
+        .map(|joint| {
+            let mut row = crate::cross_links::inert_row(
+                endpoint(joint.body_a, joint.anchors[0]),
+                endpoint(joint.body_b, joint.anchors[1]),
+            );
+            row.enabled = u32::from(joint.enabled);
+            row.mms = joint.record;
+            row
+        })
+        .collect()
+}
+
 pub fn prepare(input: &ValidatedJointInput, scale: f64) -> Result<Vec<FemJointGpu>, JointError> {
     if input.contains(FILE) != input.requires_feature(FEATURE)? {
         return Err(bad(

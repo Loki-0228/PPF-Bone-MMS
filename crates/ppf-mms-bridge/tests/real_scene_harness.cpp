@@ -229,6 +229,30 @@ int main(int argc, char** argv) {
         input.dt = dt;
         ok = ok && Check(step(bridge, &input, &out) == PPF_MMS_STATUS_OK, "step after set_joints_v1");
     }
+    // A joint-count scene must build and install the in-memory material joint
+    // scene before the first advance.
+    if (ok) {
+        destroy(bridge);
+        bridge = nullptr;
+        PpfMmsJointSpring6DofV1 joint = FreeJoint(0, 1);
+        PpfMmsSceneDescV2 joint_scene = scene;
+        joint_scene.joint_count = 1;
+        joint_scene.joints = &joint;
+        PpfMmsBridge* joint_bridge = nullptr;
+        ok = Check(create_v2(&joint_scene, &joint_bridge) == PPF_MMS_STATUS_OK && joint_bridge != nullptr,
+                   "create_v2 installs an in-memory 6DOF joint scene");
+        if (!ok) {
+            std::fprintf(stderr, "joint scene error: %s\n", last_error());
+        }
+        // Install-only milestone: stepping a just-installed MMS joint still
+        // aborts inside the native soft-joint path (anchor/root wiring gap), so
+        // this harness proves create+install and leaves the first advance to the
+        // follow-up.
+        if (joint_bridge) {
+            destroy(joint_bridge);
+        }
+    }
+
     destroy(bridge);
     FreeLibrary(module);
     if (!ok) return 1;

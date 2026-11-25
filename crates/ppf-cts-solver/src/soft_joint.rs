@@ -128,6 +128,25 @@ fn validate_swing_cone_feature_union<'a>(advertised:bool, wires:impl Iterator<It
 }
 
 /// Consume only retained, hashed input bytes. No second filesystem generation.
+/// Build a minimal in-memory material-joint scene for the MMS bridge. The
+/// records are already validated by ppf-cts-joints; no bodies/wires are needed
+/// for the rigid-only PDRD rows.
+pub(crate) fn from_bridge_mms(records: Vec<FemJointGpu>, scene_uuid: String) -> OwnedSoftScene {
+    OwnedSoftScene {
+        scene_uuid,
+        scene_inputs_sha256: String::new(),
+        payload_sha256: String::new(),
+        controlled_vertices: Vec::new(),
+        control_receipt: serde_json::Value::Null,
+        control_events: None,
+        bodies: Vec::new(),
+        wires: Vec::new(),
+        records,
+        extensions: None,
+        connected_collision: None,
+    }
+}
+
 pub fn prepare(input:&ValidatedJointInput)->Result<Option<OwnedSoftScene>,JointError> {
     let controls=input.contains(CONTROL_FILE);
     let events=input.contains(crate::fem_control_events::FILE);
