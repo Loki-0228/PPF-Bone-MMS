@@ -115,6 +115,22 @@ pub(super) mod b32_shadow;
 mod bounded_animation_progress;
 
 use ppf_cts_compute::{Device, EncoderExt, Fault, Handle};
+// Relative true-residual tolerance of the f32 reduced solve while hard rows
+// are active. The authoritative hard accuracy gate is the FP64 publication:
+// `joint_hard_coefficients::refine` drives the mathematical residual to
+// `joint_hard_bridge::INVERSE_RELATIVE_L1_TOL` (1e-7), and the publication
+// rounds cap the actual GPU force residual at
+// `joint_hard_coefficients::PUBLICATION_FORCE_QUALITY_CEILING` (1e-6). The
+// f32 reduced solve only supplies the approximate inverse / seed that
+// refinement contracts with, so it must be asked for a tolerance its own
+// true-residual recomputation can certify. On the failing hard D6/hard-hinge
+// scenes the recursive residual reaches zero while the recomputed true
+// residual stalls at 0.86-1.12 f32::EPSILON (1.02e-7..1.22e-7); the legacy
+// 1e-8 request is below that floor and restarts until cg_max_iter, which the
+// hard gates then refuse.
+// 8 EPSILON stays above the observed floor and below the 1e-6 publication
+// ceiling; no certificate or non-hard solve changes.
+const HARD_ACTIVE_REDUCED_TOL:f32=8.0*f32::EPSILON;
 
 // Compiled into Rust test harnesses only; no production environment variable,
 // command-line flag or operator can inject a solver failure.
@@ -2637,7 +2653,7 @@ unsafe fn advance_trial<D: Device>(
                 joint_view,
                 root_view,
                 translation_lock.handle(),
-                if hard.active(){prm.cg_tol.min(1e-8)}else{prm.cg_tol},
+                if hard.active(){HARD_ACTIVE_REDUCED_TOL}else{prm.cg_tol},
                 prm.cg_max_iter,
                 arithmetic_eligible,
                 !hard.active() && !(prm.max_newton_steps==2048 && analytic_assembly_ledger.selected(step,prm.max_newton_steps) && analytic_assembly_ledger.post_complete),
@@ -2672,11 +2688,11 @@ unsafe fn advance_trial<D: Device>(
                 hard.correct_known_root(device,&operator,&mut reduction,rigid_factor.handle(),
                     inverse.span(0,9*vertices),dx,rigid_rotation_step,work,pcg_rigid,
                     joint_view,root_view.ok_or_else(||Fatal::invariant("ROOT_HARD_SOURCE: active root view absent"))?,context,
-                    &solved,prm.cg_tol.min(1e-8),prm.cg_max_iter,locked_groups)?;
+                    &solved,HARD_ACTIVE_REDUCED_TOL,prm.cg_max_iter,locked_groups)?;
             }else{
                 hard.correct(device,&operator,&mut reduction,rigid_factor.handle(),
                     inverse.span(0,9*vertices),dx,rigid_rotation_step,work,pcg_rigid,
-                    joint_view,&solved,prm.cg_tol.min(1e-8),prm.cg_max_iter,0,locked_groups)?;
+                    joint_view,&solved,HARD_ACTIVE_REDUCED_TOL,prm.cg_max_iter,0,locked_groups)?;
             }
             if joint_view.soft.is_some_and(|view| view.frozen_restoring.is_some()) {
                 joints.soft.check_restoring_cache_fault(device)?;
@@ -5212,6 +5228,21 @@ impl AnalyticGapTrace {
             Ok(())
         })();
         eprintln!("ANALYTIC_GAP_CAPTURE {}: {:?}",dir.display(),result);
+    }
+}
+
+#[cfg(test)]
+mod hard_active_reduced_tolerance {
+    #[test]
+    fn floor_is_float_attainable_and_never_substitutes_for_the_certificate() {
+        let tolerance=super::HARD_ACTIVE_REDUCED_TOL;
+        // Failing hard D6/hard-hinge scenes plateau at 0.86-1.12 f32::EPSILON
+        // (1.02e-7..1.22e-7) once the recursive residual reaches zero.
+        assert!(tolerance>=4.0*f32::EPSILON);
+        assert!((tolerance as f64)>crate::joint_hard_bridge::INVERSE_RELATIVE_L1_TOL);
+        assert!((tolerance as f64)<crate::joint_hard_coefficients::PUBLICATION_FORCE_QUALITY_CEILING);
+        // The legacy request is below one f32 epsilon and cannot be attained.
+        assert!(1e-8f32<f32::EPSILON);
     }
 }
 
