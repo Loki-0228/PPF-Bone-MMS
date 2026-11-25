@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,65 @@ typedef struct {
     uint32_t frame;
     int32_t status;
 } PpfMmsStepOutput;
+
+/* -------------------------------------------------------------------------
+ * MMS 6DOF spring joint channel (ABI-HOST OWNED).
+ *
+ * These records are the exact C mirror of crates/ppf-cts-joints/src/abi.rs.
+ * ppf-bone owns the ppf_mms_set_joints_v1 step-body wiring; this header and
+ * the reference fixture under tests/ are abi-host-owned. Units are SI: length
+ * in metres, angle in radians, stiffness N/m or Nm/rad, damping Ns/m or
+ * Nms/rad, equilibrium m or rad. Frames are body-local column-major 4x4
+ * transforms (the host passes getFrameOffsetA/B unchanged). Angular axes use
+ * the Bullet matrixToEulerXYZ XYZ decomposition. lower==upper means locked;
+ * limit saturation is the solver's compliant-box penalty, not an exact LCP.
+ * ------------------------------------------------------------------------- */
+typedef struct PpfMmsAxisSpringV1 {
+    uint32_t mode;            /* 0 free, 1 limited, 2 locked */
+    float lower;
+    float upper;
+    uint32_t spring_enabled;  /* 0/1; independent of mode */
+    float stiffness;
+    float damping;
+    float equilibrium;        /* absolute chart coordinate, not relative to limit */
+    uint32_t reserved;        /* 0 */
+} PpfMmsAxisSpringV1;
+
+typedef struct PpfMmsJointSpring6DofV1 {
+    uint32_t header_size;     /* sizeof(PpfMmsJointSpring6DofV1) == 368 */
+    uint32_t version;         /* 1 */
+    uint32_t body_a;
+    uint32_t body_b;
+    uint32_t body_a_kind;     /* 0 dynamic PDRD, 1 static/root-prescribed PDRD, 2 world (unsupported first patch) */
+    uint32_t body_b_kind;
+    uint32_t flags;           /* bit0 enabled, bit1 collide_connected, bit2 use_linear_reference_frame_a */
+    uint32_t coordinate_model;/* 1 = parent_local_d6_bullet_euler_xyz_v1 */
+    float frame_a[16];        /* body-local, column-major */
+    float frame_b[16];
+    PpfMmsAxisSpringV1 linear[3];
+    PpfMmsAxisSpringV1 angular[3];
+    float limit_weight_linear;   /* N/m; 0 = solver default 200000 */
+    float limit_weight_angular;  /* Nm/rad; 0 = solver default 2000 */
+    uint32_t reserved[2];
+} PpfMmsJointSpring6DofV1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(PpfMmsAxisSpringV1) == 32, "PpfMmsAxisSpringV1 layout");
+static_assert(offsetof(PpfMmsAxisSpringV1, lower) == 4, "axis lower offset");
+static_assert(offsetof(PpfMmsAxisSpringV1, stiffness) == 16, "axis stiffness offset");
+static_assert(offsetof(PpfMmsAxisSpringV1, equilibrium) == 24, "axis equilibrium offset");
+static_assert(sizeof(PpfMmsJointSpring6DofV1) == 368, "PpfMmsJointSpring6DofV1 layout");
+static_assert(offsetof(PpfMmsJointSpring6DofV1, frame_a) == 32, "joint frame_a offset");
+static_assert(offsetof(PpfMmsJointSpring6DofV1, frame_b) == 96, "joint frame_b offset");
+static_assert(offsetof(PpfMmsJointSpring6DofV1, linear) == 160, "joint linear offset");
+static_assert(offsetof(PpfMmsJointSpring6DofV1, angular) == 256, "joint angular offset");
+static_assert(offsetof(PpfMmsJointSpring6DofV1, limit_weight_linear) == 352, "joint weight offset");
+#else
+_Static_assert(sizeof(PpfMmsAxisSpringV1) == 32, "PpfMmsAxisSpringV1 layout");
+_Static_assert(sizeof(PpfMmsJointSpring6DofV1) == 368, "PpfMmsJointSpring6DofV1 layout");
+#endif
+
+int32_t ppf_mms_set_joints_v1(PpfMmsBridge* bridge, const PpfMmsJointSpring6DofV1* joints, uint32_t count);
 
 int32_t ppf_mms_create(const PpfMmsBodyDesc* descs, uint32_t count, PpfMmsBridge** out);
 int32_t ppf_mms_step(PpfMmsBridge* bridge, const PpfMmsStepInput* input, PpfMmsStepOutput* output);

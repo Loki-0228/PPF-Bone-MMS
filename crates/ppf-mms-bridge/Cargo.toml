@@ -9,3 +9,4 @@ name = "ppf_mms_bridge"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ppf-cts-joints = { path = "../ppf-cts-joints" }

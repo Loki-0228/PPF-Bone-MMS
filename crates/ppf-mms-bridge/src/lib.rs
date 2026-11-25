@@ -8,6 +8,8 @@
 //! milestone: ppf-cts-solver is a binary crate whose driver modules are private,
 //! so it needs a small library facade before the bridge can call it in-process.
 
+pub mod joint_abi;
+
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -96,6 +98,7 @@ struct Body {
 pub struct PpfMmsBridge {
     bodies: Vec<Body>,
     frame: u32,
+    joints: Vec<joint_abi::PpfMmsJointSpring6DofV1>,
 }
 
 fn finite3(value: &[f32; 3]) -> bool {
@@ -129,7 +132,7 @@ unsafe fn create_impl(
             angular_velocity: desc.angular_velocity,
         });
     }
-    *out = Box::into_raw(Box::new(PpfMmsBridge { bodies, frame: 0 }));
+    *out = Box::into_raw(Box::new(PpfMmsBridge { bodies, frame: 0, joints: Vec::new() }));
     clear_error();
     PPF_MMS_STATUS_OK
 }
@@ -248,6 +251,56 @@ pub unsafe extern "C" fn ppf_mms_step(
         Ok(status) => status,
         Err(_) => {
             set_error("ppf_mms_step: panic contained at the DLL boundary");
+            PPF_MMS_STATUS_PANIC
+        }
+    }
+}
+
+/// Install the scene's MMS 6DOF spring joints. Must be called before the first
+/// step; the bridge validates the shared C mirror through ppf-cts-joints and
+/// keeps the records for the step-body wiring milestone. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn ppf_mms_set_joints_v1(
+    bridge: *mut PpfMmsBridge,
+    joints: *const joint_abi::PpfMmsJointSpring6DofV1,
+    count: u32,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if bridge.is_null() {
+            set_error("ppf_mms_set_joints_v1: bridge is null");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if count > 65_536 {
+            set_error("ppf_mms_set_joints_v1: at most 65536 joints");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if count > 0 && joints.is_null() {
+            set_error("ppf_mms_set_joints_v1: joints pointer is null");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let bridge = &mut *bridge;
+        if bridge.frame != 0 {
+            set_error("ppf_mms_set_joints_v1: joints must be set before the first step");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let slice = if count > 0 {
+            std::slice::from_raw_parts(joints, count as usize)
+        } else {
+            &[]
+        };
+        let mut copy = slice.to_vec();
+        if let Err(message) = joint_abi::validate_joints(&copy) {
+            set_error(message);
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        bridge.joints = std::mem::take(&mut copy);
+        clear_error();
+        PPF_MMS_STATUS_OK
+    }));
+    match result {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("ppf_mms_set_joints_v1: panic contained at the DLL boundary");
             PPF_MMS_STATUS_PANIC
         }
     }
