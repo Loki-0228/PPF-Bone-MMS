@@ -1,0 +1,11 @@
+[package]
+name = "ppf-mms-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ppf_mms_bridge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

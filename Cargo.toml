@@ -16,6 +16,7 @@ members = [
     "crates/ppf-cts-py",
     "crates/ppf-cts-server",
     "crates/ppf-cts-solver",
+    "crates/ppf-mms-bridge",
 ]
 # `cargo build --release` at the workspace root builds three artifacts:
 # the CUDA solver driver (binary: `ppf-contact-solver`, package:
