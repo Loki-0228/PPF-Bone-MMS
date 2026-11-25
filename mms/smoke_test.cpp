@@ -10,9 +10,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <numbers>
+#include <sstream>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,6 +25,40 @@ void Check(bool pass, const char* message) {
     if (pass) return;
     std::fprintf(stderr, "FAIL: %s\n", message);
     std::exit(1);
+}
+
+std::string TempFilePath(const std::string& name) {
+    char directory[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathA(MAX_PATH + 1, directory);
+    std::string path = length > 0 ? std::string(directory, length) : std::string(".\\");
+    path += name;
+    return path;
+}
+
+std::string ReadTextFile(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    return buffer.str();
+}
+
+bool FileExists(const std::string& path) {
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::vector<float> DenseSphereCloud() {
+    constexpr int densePointCount = 512;
+    constexpr float goldenAngle = 2.39996322972865332f;
+    std::vector<float> cloud;
+    cloud.reserve(densePointCount * 3);
+    for (int i = 0; i < densePointCount; ++i) {
+        const float y = 1.f - 2.f * (static_cast<float>(i) + .5f) / densePointCount;
+        const float radius = std::sqrt(std::max(0.f, 1.f - y * y));
+        const float azimuth = goldenAngle * static_cast<float>(i);
+        cloud.insert(cloud.end(),
+            {.5f * radius * std::cos(azimuth), .5f * y, .5f * radius * std::sin(azimuth)});
+    }
+    return cloud;
 }
 
 struct Host {
@@ -778,18 +815,7 @@ void CheckDenseHullReduction(const MmsPhysicsSolverV1& api, uint32_t (*lastHullV
     // A 512-point Fibonacci sphere is dense enough to exercise the reduction
     // path while keeping the expected contact height analytic (radius 0.5 plus
     // the host body margin 0.025).
-    constexpr int densePointCount = 512;
-    constexpr float goldenAngle = 2.39996322972865332f;
-    auto denseCloud = std::vector<float>{};
-    denseCloud.reserve(densePointCount * 3);
-    for (int i = 0; i < densePointCount; ++i) {
-        const float y = 1.f - 2.f * (static_cast<float>(i) + .5f) / densePointCount;
-        const float radius = std::sqrt(std::max(0.f, 1.f - y * y));
-        const float azimuth = goldenAngle * static_cast<float>(i);
-        denseCloud.insert(denseCloud.end(),
-            {.5f * radius * std::cos(azimuth), .5f * y, .5f * radius * std::sin(azimuth)});
-    }
-    const HullDefinition dense{1, denseCloud};
+    const HullDefinition dense{1, DenseSphereCloud()};
     Scene scene(api, bodies, states, std::span<const HullDefinition>(&dense, 1));
     const uint32_t vertexCount = lastHullVertexCount ? lastHullVertexCount() : 0;
     Check(vertexCount >= 4 && vertexCount <= 64,
@@ -797,6 +823,58 @@ void CheckDenseHullReduction(const MmsPhysicsSolverV1& api, uint32_t (*lastHullV
     scene.Step(240);
     Check(std::abs(scene.state[1].world[13] - .525f) < .06f,
           "a reduced dense hull keeps the sphere contact height");
+}
+
+void CheckDiagnostics(const MmsPhysicsSolverV1& api, uint32_t (*lastHullVertexCount)()) {
+    const std::string suffix = std::to_string(GetCurrentProcessId());
+    const std::string defaultPath = TempFilePath("mms_ppf_timing_" + suffix + ".log");
+    DeleteFileA(defaultPath.c_str());
+    SetEnvironmentVariableA("MMS_PPF_TIMING", nullptr);
+    SetEnvironmentVariableA("MMS_PPF_TIMING_PATH", nullptr);
+
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
+        Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    states[1].force[1] = -19.62f;
+    {
+        Scene scene(api, bodies, states);
+        scene.Step(3);
+    }
+    Check(!FileExists(defaultPath), "timing stays off by default");
+
+    const std::string timingPath = TempFilePath("mms_ppf_smoke_timing_" + suffix + ".log");
+    DeleteFileA(timingPath.c_str());
+    SetEnvironmentVariableA("MMS_PPF_TIMING", "1");
+    SetEnvironmentVariableA("MMS_PPF_TIMING_PATH", timingPath.c_str());
+    {
+        Scene scene(api, bodies, states);
+        scene.Step(30);
+    }
+    SetEnvironmentVariableA("MMS_PPF_TIMING", nullptr);
+    SetEnvironmentVariableA("MMS_PPF_TIMING_PATH", nullptr);
+    Check(FileExists(timingPath), "timing enabled writes a log file");
+    const std::string log = ReadTextFile(timingPath);
+    Check(log.find("step=1 ") != std::string::npos && log.find("substeps=") != std::string::npos,
+          "timing log has bounded per-step lines");
+    Check(log.find("summary steps=30 ") != std::string::npos,
+          "timing summary counts every step");
+    Check(log.find("avgStepMs=") != std::string::npos &&
+          log.find("avgContactMs=") != std::string::npos &&
+          log.find("avgSolveMs=") != std::string::npos &&
+          log.find("hullBuildMs=") != std::string::npos,
+          "timing summary has the documented fields");
+    Check(log.find("hullVertexMax=") != std::string::npos,
+          "timing summary reports hull vertices");
+    DeleteFileA(timingPath.c_str());
+
+    SetEnvironmentVariableA("MMS_PPF_HULL_SIMPLIFY", "0");
+    const HullDefinition dense{1, DenseSphereCloud()};
+    {
+        Scene scene(api, bodies, states, std::span<const HullDefinition>(&dense, 1));
+        const uint32_t vertexCount = lastHullVertexCount ? lastHullVertexCount() : 0;
+        Check(vertexCount > 64, "MMS_PPF_HULL_SIMPLIFY=0 keeps the full dense hull");
+    }
+    SetEnvironmentVariableA("MMS_PPF_HULL_SIMPLIFY", nullptr);
 }
 
 } // namespace
@@ -890,10 +968,11 @@ int wmain(int argc, wchar_t** argv) {
           "solver advertises mesh hulls on a 1.5 host");
     CheckMeshHulls(meshHost.solver);
     CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
+    CheckDiagnostics(meshHost.solver, lastHullVertexCount);
     Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);
 
     Check(FreeLibrary(module), "unload plugin DLL");
-    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls, dense hull reduction and unloading");
+    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls, dense hull reduction, diagnostics and unloading");
 }

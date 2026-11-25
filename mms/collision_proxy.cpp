@@ -4,6 +4,8 @@
 #include <BulletCollision/CollisionShapes/btShapeHull.h>
 #include <BulletCollision/CollisionShapes/btStaticPlaneShape.h>
 
+#include <windows.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -181,12 +183,18 @@ std::unique_ptr<btCollisionShape> BuildHullProxy(const float* points, uint32_t p
     const btScalar isotropic = trace * trace * trace / 27.f;
     if (!(isotropic > 0) || !std::isfinite(isotropic) || determinant <= isotropic * rankTolerance) return nullptr;
 
+    // Diagnostics A/B switch: MMS_PPF_HULL_SIMPLIFY=0 keeps the full point
+    // cloud. Read at world creation (this call runs once per body then).
+    wchar_t simplifyValue[8]{};
+    const DWORD simplifyLength = GetEnvironmentVariableW(L"MMS_PPF_HULL_SIMPLIFY", simplifyValue, 8);
+    const bool simplifyHull = !(simplifyLength > 0 && simplifyValue[0] == L'0');
+
     // Dense clouds dominate contact generation. Above the threshold, compute
     // the exact hull with btShapeHull and keep at most 64 representative
     // vertices (farthest-point sampling over the hull); the caller still
     // derives feature/radius from the full original cloud. Any reduction
     // failure falls back to the complete point cloud.
-    if (pointCount > hullReductionThreshold) {
+    if (simplifyHull && pointCount > hullReductionThreshold) {
         btConvexHullShape source;
         for (uint32_t i = 0; i < pointCount; ++i) {
             source.addPoint({points[i * 3], points[i * 3 + 1], points[i * 3 + 2]}, false);

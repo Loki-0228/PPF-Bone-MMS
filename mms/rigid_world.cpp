@@ -4,11 +4,15 @@
 
 #include <btBulletCollisionCommon.h>
 
+#include <windows.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <memory>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -24,6 +28,43 @@ struct BodyHull {
     const float* points = nullptr;
     uint32_t pointCount = 0;
 };
+
+// Optional diagnostics only: MMS_PPF_TIMING enables a bounded QPC log, and
+// MMS_PPF_TIMING_PATH overrides the default %TEMP%/mms_ppf_timing_<pid>.log.
+// Both are read at world creation, so normal runs take the disabled path.
+bool EnvEnabled(const wchar_t* name) {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(name, value, 8);
+    return length > 0 && value[0] != L'0';
+}
+
+std::wstring EnvValue(const wchar_t* name) {
+    wchar_t value[MAX_PATH * 2]{};
+    const DWORD length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+    return length > 0 ? std::wstring(value, length) : std::wstring{};
+}
+
+std::wstring DefaultTimingPath() {
+    wchar_t directory[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH + 1, directory);
+    std::wstring path;
+    if (length > 0) path.assign(directory, length);
+    path += L"mms_ppf_timing_";
+    path += std::to_wstring(GetCurrentProcessId());
+    path += L".log";
+    return path;
+}
+
+double ElapsedMilliseconds(const LARGE_INTEGER& begin, const LARGE_INTEGER& end) {
+    static const LARGE_INTEGER frequency = [] {
+        LARGE_INTEGER value{};
+        QueryPerformanceFrequency(&value);
+        return value;
+    }();
+    if (frequency.QuadPart <= 0) return 0.0;
+    return 1000.0 * static_cast<double>(end.QuadPart - begin.QuadPart) /
+        static_cast<double>(frequency.QuadPart);
+}
 
 // Optional service-1.3 step attributes. The host marks such a step with
 // h.minor >= 1 and a size covering MmsPhysicsStepV1_1; the base fields keep
@@ -167,16 +208,16 @@ struct Body {
         }
     }
 
-    void BuildHull(const BodyHull& hull) {
+    uint32_t BuildHull(const BodyHull& hull) {
         // The analytic plane is never replaced by host points.
-        if (definition.shape == MMS_PHYSICS_SHAPE_PLANE || !hull.points || hull.pointCount < 4) return;
+        if (definition.shape == MMS_PHYSICS_SHAPE_PLANE || !hull.points || hull.pointCount < 4) return 0;
         std::unique_ptr<btCollisionShape> proxy;
         try {
             proxy = BuildHullProxy(hull.points, hull.pointCount, definition.margin);
         } catch (...) {
-            return; // keep the primitive proxy when the host cloud cannot build a hull
+            return 0; // keep the primitive proxy when the host cloud cannot build a hull
         }
-        if (!proxy) return;
+        if (!proxy) return 0;
         // Contact width and CCD travel use the cloud's AABB: the feature is the
         // thinnest half extent, the radius is the bounding-sphere radius around
         // the body-local origin.
@@ -193,6 +234,7 @@ struct Body {
         radius = std::max(boundingRadius, 1e-4f);
         shape = std::move(proxy);
         collision.setCollisionShape(shape.get());
+        return LastHullVertexCount();
     }
 
     void Accelerate(const MmsPhysicsStateV1& state, float dt) {
@@ -366,18 +408,56 @@ public:
             if (joint.disableLinkedCollision) filter_.disabled.insert(PairKey(joint.bodyA, joint.bodyB));
         }
         broadphase_.getOverlappingPairCache()->setOverlapFilterCallback(&filter_);
+        timingEnabled_ = EnvEnabled(L"MMS_PPF_TIMING");
+        if (timingEnabled_) {
+            std::wstring path = EnvValue(L"MMS_PPF_TIMING_PATH");
+            if (path.empty()) path = DefaultTimingPath();
+            timingLog_ = _wfopen(path.c_str(), L"a");
+            if (!timingLog_) timingEnabled_ = false;
+        }
+        LARGE_INTEGER hullBuildStart{};
+        if (timingEnabled_) QueryPerformanceCounter(&hullBuildStart);
         for (uint32_t i = 0; i < scene.bodyCount; ++i) {
             auto& body = bodies_[i];
             body.Initialize(scene.bodies[i], scene.initialStates[i], static_cast<int>(i));
-            body.BuildHull(hulls[i]);
+            const uint32_t hullVertices = body.BuildHull(hulls[i]);
+            if (hullVertices) {
+                ++hullCount_;
+                hullVertexTotal_ += hullVertices;
+                hullVertexMax_ = std::max(hullVertexMax_, hullVertices);
+            }
             collision_.addCollisionObject(&body.collision, body.definition.collisionGroup, body.definition.collisionMask);
             smallestFeature_ = std::min(smallestFeature_, body.feature);
         }
+        if (timingEnabled_) {
+            LARGE_INTEGER hullBuildEnd{};
+            QueryPerformanceCounter(&hullBuildEnd);
+            hullBuildMs_ = ElapsedMilliseconds(hullBuildStart, hullBuildEnd);
+        }
+    }
+
+    ~World() {
+        if (!timingLog_) return;
+        const double steps = static_cast<double>(timingSteps_);
+        const double averageStep = timingSteps_ ? timingStepSumMs_ / steps : 0.0;
+        const double minimumStep = timingSteps_ ? timingStepMinMs_ : 0.0;
+        const double averageContact = timingSteps_ ? timingContactSumMs_ / steps : 0.0;
+        const double averageSolve = timingSteps_ ? timingSolveSumMs_ / steps : 0.0;
+        std::fprintf(timingLog_,
+            "summary steps=%llu avgStepMs=%.3f minStepMs=%.3f maxStepMs=%.3f "
+            "avgContactMs=%.3f avgSolveMs=%.3f hullBuildMs=%.3f hulls=%u "
+            "hullVertexTotal=%llu hullVertexMax=%u\n",
+            timingSteps_, averageStep, minimumStep, timingStepMaxMs_, averageContact,
+            averageSolve, hullBuildMs_, hullCount_, hullVertexTotal_, hullVertexMax_);
+        std::fclose(timingLog_);
+        timingLog_ = nullptr;
     }
 
     MmsResult Step(const MmsPhysicsStepV1& step) {
         StepTiming timing{};
         const bool timed = ReadStepTiming(step, timing);
+        LARGE_INTEGER diagnosticStart{};
+        if (timingEnabled_) QueryPerformanceCounter(&diagnosticStart);
         // Wall-clock cost is only tracked for the optional timed record; the
         // legacy path keeps its original behavior with no pacing.
         const auto stepStart = timed ? std::chrono::steady_clock::now()
@@ -439,13 +519,26 @@ public:
         const float dt = step.seconds / substeps;
         const float erp = std::clamp(step.erp, 0.f, 1.f);
         const auto iterations = std::clamp(step.solverIterations, 1u, 128u);
+        double contactMs = 0.0;
+        double solveMs = 0.0;
         for (unsigned substep = 0; substep < substeps; ++substep) {
             for (std::size_t i = 0; i < bodies_.size(); ++i) bodies_[i].Accelerate(step.input[i], dt);
             BuildJoints(dt, erp, step.cfm);
+            LARGE_INTEGER phaseStart{}, phaseEnd{};
+            if (timingEnabled_) QueryPerformanceCounter(&phaseStart);
             BuildContacts(dt, erp);
+            if (timingEnabled_) {
+                QueryPerformanceCounter(&phaseEnd);
+                contactMs += ElapsedMilliseconds(phaseStart, phaseEnd);
+                QueryPerformanceCounter(&phaseStart);
+            }
             for (unsigned iteration = 0; iteration < iterations; ++iteration) {
                 for (auto& joint : jointRows_) joint.Solve();
                 for (auto& contact : contacts_) contact.Solve(dt);
+            }
+            if (timingEnabled_) {
+                QueryPerformanceCounter(&phaseEnd);
+                solveMs += ElapsedMilliseconds(phaseStart, phaseEnd);
             }
             for (auto& body : bodies_) body.Integrate(dt);
             for (const auto& body : bodies_) {
@@ -467,6 +560,20 @@ public:
             WriteVector(output.angularVelocity, body.angular);
         }
         if (step.stateCount) std::copy(result_.begin(), result_.end(), step.output);
+        if (timingEnabled_) {
+            LARGE_INTEGER diagnosticEnd{};
+            QueryPerformanceCounter(&diagnosticEnd);
+            const double stepMs = ElapsedMilliseconds(diagnosticStart, diagnosticEnd);
+            ++timingSteps_;
+            timingStepSumMs_ += stepMs;
+            timingStepMinMs_ = std::min(timingStepMinMs_, stepMs);
+            timingStepMaxMs_ = std::max(timingStepMaxMs_, stepMs);
+            timingContactSumMs_ += contactMs;
+            timingSolveSumMs_ += solveMs;
+            std::fprintf(timingLog_,
+                "step=%llu substeps=%u stepMs=%.3f contactMs=%.3f solveMs=%.3f\n",
+                timingSteps_, substeps, stepMs, contactMs, solveMs);
+        }
         if (timed) {
             stepCost_ = UpdateStepCost(stepCost_,
                 std::chrono::duration<float>(std::chrono::steady_clock::now() - stepStart).count());
@@ -583,6 +690,19 @@ private:
     float smallestFeature_ = infinity;
     float stepCost_ = 0.f;
     unsigned lastSubsteps_ = 0;
+    // Diagnostics state is inert unless MMS_PPF_TIMING was set at creation.
+    bool timingEnabled_ = false;
+    std::FILE* timingLog_ = nullptr;
+    unsigned long long timingSteps_ = 0;
+    double timingStepSumMs_ = 0.0;
+    double timingStepMinMs_ = std::numeric_limits<double>::infinity();
+    double timingStepMaxMs_ = 0.0;
+    double timingContactSumMs_ = 0.0;
+    double timingSolveSumMs_ = 0.0;
+    double hullBuildMs_ = 0.0;
+    unsigned hullCount_ = 0;
+    unsigned long long hullVertexTotal_ = 0;
+    unsigned hullVertexMax_ = 0;
     PairFilter filter_;
     btDefaultCollisionConfiguration configuration_;
     btCollisionDispatcher dispatcher_;
