@@ -244,11 +244,18 @@ int main(int argc, char** argv) {
         if (!ok) {
             std::fprintf(stderr, "joint scene error: %s\n", last_error());
         }
-        // Install-only milestone: the first advance after install still hangs
-        // in the native soft-joint freeze path (PDRD anchor binding missing), so
-        // this harness proves create+install and leaves the advance to the
-        // follow-up.
+        // Known-hang: the first advance after install still hangs in the native
+        // soft-joint freeze even after native-fit/preflight binding. The step is
+        // opt-in so the install-only path stays a regression.
         if (joint_bridge) {
+            if (std::getenv("PPF_MMS_TRY_JOINT_STEP")) {
+                PpfMmsStepInput input{};
+                input.body_count = 2;
+                input.inputs = inputs;
+                input.dt = dt;
+                ok = ok && Check(step(joint_bridge, &input, &out) == PPF_MMS_STATUS_OK,
+                                 "known-hang first step after in-memory joint install");
+            }
             destroy(joint_bridge);
         }
     }

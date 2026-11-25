@@ -210,7 +210,10 @@ impl BridgeSession {
             return Err("native solver initialization failed".to_string());
         }
         if !scene.bridge_joints.is_empty() {
-            let rows = crate::joint_spring6dof::rows_from_resolved(&scene.bridge_joints);
+            let rows = crate::joint_spring6dof::rows_from_resolved_bound(
+                &scene.bridge_joints,
+                &dataset,
+            )?;
             let owned = crate::soft_joint::from_bridge_mms(rows, "bridge-scene".to_string());
             crate::driver::install_soft_joints_from_rest(&owned, false)
                 .map_err(|fatal| format!("bridge joint install: {}", fatal.detail))?;
