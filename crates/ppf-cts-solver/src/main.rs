@@ -16,6 +16,7 @@ mod soft_joint;
 mod material_endpoint;
 mod cross_links;
 mod pmx_joints;
+mod joint_spring6dof;
 mod fem_control_events;
 mod soft_joint_gpu;
 mod collision_filter;
@@ -236,6 +237,13 @@ fn main() {
         println!("{}",serde_json::json!({"kind":"ppf.pmx_joints.capability","version":1,"required_feature":pmx_joints::FEATURE,
             "supported":probe.is_ok(),"backend":env!("PPF_BACKEND"),"semantic_version":1,
             "model":"COMPLIANT_EULER_XYZ_BOX","detail":probe.err()}));
+        return;
+    }
+    if std::env::args().any(|arg|arg=="--joint-spring6dof-capability-json") {
+        let probe = probe_restoring_backend(args::PcgPrecision::Fp32);
+        println!("{}",serde_json::json!({"kind":"ppf.joint_spring6dof.capability","version":1,"required_feature":joint_spring6dof::FEATURE,
+            "supported":probe.is_ok(),"backend":env!("PPF_BACKEND"),"semantic_version":1,
+            "model":"COMPLIANT_EULER_XYZ_BOX_DAMPED","limit_weights":{"linear":200000.0,"angular":2000.0},"detail":probe.err()}));
         return;
     }
     if std::env::args().any(|arg|arg=="--cross-links-capability-json") {

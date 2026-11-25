@@ -26,6 +26,23 @@ struct PmxJointGpu {
     float frame_a[4];
     float frame_b[4];
 };
+// MMS 6DOF spring record (crates/ppf-cts-joints/src/record.rs). It is a
+// separate record from PmxJointGpu so the PMX wire/record contract and its
+// kernel math stay untouched. The angular chart is the same Bullet XYZ Euler
+// decomposition; the new fields are per-axis damping and equilibrium.
+struct MmsSpringJointGpu {
+    unsigned enabled;
+    unsigned modes[6];
+    float lower[6];
+    float upper[6];
+    float springs[6];
+    float damping[6];
+    float equilibrium[6];
+    float limit_weight[2];
+    float frame_a[4];
+    float frame_b[4];
+};
+static_assert(sizeof(MmsSpringJointGpu)==188, "MmsSpringJointGpu layout");
 struct FemJointGpu {
     FemEndpointGpu a;
     FemEndpointGpu b;
@@ -34,7 +51,9 @@ struct FemJointGpu {
     AngularJointGpuV2 v2;
     AngularControlGpu control;
     PmxJointGpu pmx;
+    MmsSpringJointGpu mms;
 };
+static_assert(sizeof(FemJointGpu)==776, "FemJointGpu layout");
 struct FemFrameGpu {
     float rotation[9];
     float anchor[3];
@@ -474,10 +493,81 @@ struct EcExpansion { float x[32]; unsigned n; };
     return true;
 }
 
+// MMS 6DOF spring: same per-axis compliant-box penalty as the PMX path, plus
+// per-axis damping (implicit chart difference against the reference frame) and
+// per-axis equilibrium. Limits are still measured on the absolute chart
+// coordinate, matching Bullet's 6DOF spring/limit split.
+[[seam::host_device_fn]] inline bool mms_spring_evaluate(const FemJointGpu& row,const FemFrameGpu* cache,float dt,float g[24],float h[576],[[seam::thread]] float& energy) {
+    if (row.a.kind != RIGID || row.b.kind != RIGID) return false;
+    float qa[9],qb[9],row_major[9],sa[9],sb[9],r[9],sar[9],sbr[9],rr[9];
+    joint_angular::quat_matrix(row.mms.frame_a,row_major); joint_angular::transpose(row_major,qa);
+    joint_angular::quat_matrix(row.mms.frame_b,row_major); joint_angular::transpose(row_major,qb);
+    mm(cache[0].rotation,qa,sa); mm(cache[1].rotation,qb,sb); tm(sa,sb,r);
+    mm(cache[2].rotation,qa,sar); mm(cache[3].rotation,qb,sbr); tm(sar,sbr,rr);
+    float delta[3],delta_ref[3],q[6]{},q_ref[6]{},j[6][12]{},aj[36],bj[36];
+    for(int c=0;c<3;++c){delta[c]=cache[1].anchor[c]-cache[0].anchor[c];delta_ref[c]=cache[3].anchor[c]-cache[2].anchor[c];}
+    anchor_jacobian(row.a,cache[0],aj); anchor_jacobian(row.b,cache[1],bj);
+    for(int a=0;a<3;++a){
+        const float* axis=sa+3*a; const float* axis_ref=sar+3*a;
+        for(int c=0;c<3;++c){
+            q[a]+=axis[c]*delta[c]; q_ref[a]+=axis_ref[c]*delta_ref[c];
+            for(int k=0;k<6;++k){j[a][k]-=axis[c]*aj[12*c+k];j[a][6+k]+=axis[c]*bj[12*c+k];}
+            const int u=(c+1)%3,v=(c+2)%3;
+            j[a][3+c]+=axis[u]*delta[v]-axis[v]*delta[u];
+        }
+    }
+    pmx_euler_xyz(r,q+3); pmx_euler_xyz(rr,q_ref+3);
+    for(int k=0;k<3;++k){
+        const int u=(k+1)%3,v=(k+2)%3;
+        float ds[9]{},dr[9],dq[3];
+        for(int c=0;c<3;++c){ds[3*c+u]=-sb[3*c+v];ds[3*c+v]=sb[3*c+u];}
+        tm(sa,ds,dr); pmx_euler_derivative(r,dr,dq);
+        for(int c=0;c<3;++c){j[3+c][3+k]=-dq[c];j[3+c][9+k]=dq[c];}
+    }
+    constexpr float pi=3.14159265358979323846f;
+    for(int a=0;a<6;++a){
+        const unsigned mode=row.mms.modes[a];
+        const float lower=row.mms.lower[a],upper=row.mms.upper[a];
+        float coordinate=q[a],reference=q_ref[a];
+        if(a>=3&&mode&&upper-lower<2.f*pi){
+            const float center=.5f*(upper+lower);
+            if(coordinate-center> pi) coordinate-=2.f*pi; if(coordinate-center<-pi) coordinate+=2.f*pi;
+            if(reference-center> pi) reference-=2.f*pi; if(reference-center<-pi) reference+=2.f*pi;
+        }
+        const float ks=row.mms.springs[a];
+        const float eq=row.mms.equilibrium[a];
+        const float spring_error=coordinate-eq;
+        const float damp=row.mms.damping[a]/dt;
+        const float dphi=coordinate-reference;
+        const bool active=mode==2u||(mode==1u&&(coordinate<lower||coordinate>upper));
+        const float error=active?coordinate-fmath::min(upper,fmath::max(lower,coordinate)):0.f;
+        const float kl=active?row.mms.limit_weight[a/3]:0.f;
+        energy+=.5f*(ks*spring_error*spring_error+damp*dphi*dphi+kl*error*error);
+        const float effort=ks*spring_error+damp*dphi+kl*error;
+        const float weight=ks+damp+kl;
+        if(!finite(effort)||!finite(weight))return false;
+        if(weight==0.f)continue;
+        for(int k=0;k<12;++k){
+            const int output_k=k+(k>=6?6:0);
+            g[output_k]+=effort*j[a][k];
+            for(int l=0;l<12;++l){const int output_l=l+(l>=6?6:0);h[24*output_k+output_l]+=weight*j[a][k]*j[a][l];}
+        }
+    }
+    if(!finite(energy))return false;
+    for(int k=0;k<24;++k)if(!finite(g[k]))return false;
+    for(int k=0;k<576;++k)if(!finite(h[k]))return false;
+    return true;
+}
+
 [[seam::host_device_fn]] inline bool evaluate(const FemJointGpu& row,const FemFrameGpu* cache,float dt,float g[24],float h[576],[[seam::thread]] float& energy,[[seam::thread]] unsigned& fault,const restoring_curve::CurveContext* curves=nullptr,unsigned target_index=0,float* observations=nullptr,float* diagnostics=nullptr,[[seam::thread]] const MaterialSpinContext* material=nullptr) {
     for(int k=0;k<24;++k)g[k]=0.f;for(int k=0;k<576;++k)h[k]=0.f;energy=0.f;fault=OK;if(!row.enabled)return true;
     for(int k=0;k<4;++k)if(cache[k].status!=OK){fault=cache[k].status;return false;}
     if(!(dt>0.f)||!finite(dt)){fault=BAD_STEP;return false;}
+    if(row.mms.enabled) {
+        if(mms_spring_evaluate(row,cache,dt,g,h,energy)) return true;
+        fault=BAD_ARITHMETIC;
+        return false;
+    }
     if(row.pmx.enabled) {
         if(pmx_evaluate(row,cache,g,h,energy)) return true;
         fault=BAD_ARITHMETIC;

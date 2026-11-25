@@ -11,6 +11,7 @@
 resolver = "2"
 members = [
     "crates/ppf-cts-formats",
+    "crates/ppf-cts-joints",
     "crates/ppf-cts-compute",
     "crates/ppf-cts-core",
     "crates/ppf-cts-py",

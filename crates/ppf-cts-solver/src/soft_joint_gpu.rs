@@ -1,6 +1,7 @@
 //! Exact transport PODs for neutral material-frame FEM joints.
 use crate::joint_angular_gpu::AngularJointGpuV2;
 use crate::joint_angular_control_gpu::AngularControlGpu;
+use ppf_cts_joints::record::MmsSpringJointGpu;
 pub const FEM_WORLD:u32=0;
 pub const FEM_PDRD:u32=1;
 pub const FEM_TET:u32=2;
@@ -29,6 +30,9 @@ pub struct FemJointGpu {
     pub a:FemEndpointGpu,pub b:FemEndpointGpu,pub enabled:u32,pub ball_stiffness:f32,
     pub v2:AngularJointGpuV2,pub control:AngularControlGpu,
     pub pmx: PmxJointGpu,
+    /// NEW: MMS 6DOF spring record (see crates/ppf-cts-joints); kept separate
+    /// from the PMX record so the PMX v1 wire/record contract is unchanged.
+    pub mms: MmsSpringJointGpu,
 }
 #[repr(C)]
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -41,7 +45,8 @@ const _:()=assert!(std::mem::offset_of!(FemEndpointGpu,dm_inv)==24);
 const _:()=assert!(std::mem::offset_of!(FemEndpointGpu,anchor_bary)==60);
 const _:()=assert!(std::mem::offset_of!(FemEndpointGpu,rest_rotation)==92);
 const _:()=assert!(std::mem::size_of::<PmxJointGpu>()==140);
-const _:()=assert!(std::mem::size_of::<FemJointGpu>()==588);
+const _:()=assert!(std::mem::size_of::<FemJointGpu>()==776);
+const _:()=assert!(std::mem::offset_of!(FemJointGpu,mms)==588);
 const _:()=assert!(std::mem::offset_of!(FemJointGpu,pmx)==448);
 const _:()=assert!(std::mem::offset_of!(FemJointGpu,v2)==288);
 const _:()=assert!(std::mem::offset_of!(FemJointGpu,control)==360);

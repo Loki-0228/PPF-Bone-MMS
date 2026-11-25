@@ -60,7 +60,7 @@ pub(crate) fn decode(bytes:&[u8], scene_uuid:&str)->Result<Payload,JointError> {
 pub(crate) fn inert_row(a:FemEndpointGpu,b:FemEndpointGpu)->FemJointGpu {
     FemJointGpu {a,b,enabled:1,ball_stiffness:0.,v2:crate::joint_angular_gpu::AngularJointGpuV2 {
         body_a:0,body_b:0,enabled:0,max_angle_rad:0.,frame_a_wxyz:[1.,0.,0.,0.],frame_b_wxyz:[1.,0.,0.,0.],rest_relative_wxyz:[1.,0.,0.,0.],stiffness_nm_per_rad:0.,damping_nms_per_rad:0.
-    },pmx:Default::default(),control:crate::joint_angular_control_gpu::AngularControlGpu {body_a:0,body_b:0,enabled:0,coordinate_model:1,frame_a_wxyz:[1.,0.,0.,0.],frame_b_wxyz:[1.,0.,0.,0.],rest_relative_wxyz:[1.,0.,0.,0.],stiffness_nm_per_rad:[0.;3],damping_nms_per_rad:[0.;3]}}
+    },pmx:Default::default(),control:crate::joint_angular_control_gpu::AngularControlGpu {body_a:0,body_b:0,enabled:0,coordinate_model:1,frame_a_wxyz:[1.,0.,0.,0.],frame_b_wxyz:[1.,0.,0.,0.],rest_relative_wxyz:[1.,0.,0.,0.],stiffness_nm_per_rad:[0.;3],damping_nms_per_rad:[0.;3]},mms:Default::default()}
 }
 pub fn prepare(input:&ValidatedJointInput)->Result<Option<OwnedCrossLinks>,JointError> {
     if input.contains(FILE)!=input.requires_feature(FEATURE)? {return Err(bad("required_features","cross-link sidecar and feature must appear together"));}
@@ -100,7 +100,8 @@ pub fn prepare_batch(input:&ValidatedJointInput,scale:f64)->Result<Option<soft_j
     let mut tree=soft_joint::prepare(input)?;
     let cross=prepare(input)?;
     let pmx=crate::pmx_joints::prepare(input,scale)?;
-    if cross.is_none()&&pmx.is_empty(){return Ok(tree);}
+    let spring=crate::joint_spring6dof::prepare(input,scale)?;
+    if cross.is_none()&&pmx.is_empty()&&spring.is_empty(){return Ok(tree);}
     if !scale.is_finite()||scale<=0. {return Err(bad("world_scaling","positive finite scale required"));}
     let batch=tree.get_or_insert_with(||soft_joint::OwnedSoftScene {
         scene_uuid:input.records().scene_uuid.clone(),scene_inputs_sha256:input.records().scene_inputs_sha256.clone(),payload_sha256:String::new(),
@@ -114,7 +115,7 @@ pub fn prepare_batch(input:&ValidatedJointInput,scale:f64)->Result<Option<soft_j
         }
         appended.push(row);
     }
-    for row in appended.into_iter().chain(pmx) {
+    for row in appended.into_iter().chain(pmx).chain(spring) {
         if let Some(ext)=&mut batch.extensions {ext.limits.push(crate::joint_angular_extension_gpu::AngularSoftLimitGpuV1{joint_index:batch.records.len() as u32,enabled_axis_mask:0,lower_rad:[0.;3],upper_rad:[0.;3],stiffness_nm_per_rad:[0.;3],swing_cone_enabled:0,swing_cone_half_angle_rad:0.,swing_cone_stiffness_nm_per_rad:0.});}
         batch.records.push(row);
     }

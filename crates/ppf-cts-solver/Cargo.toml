@@ -42,6 +42,8 @@ nalgebra.workspace = true
 rayon.workspace = true
 ppf-cts-core = { path = "../ppf-cts-core" }
 ppf-cts-formats = { path = "../ppf-cts-formats" }
+# NEW: shared MMS 6DOF spring record/validation (see crates/ppf-cts-joints).
+ppf-cts-joints = { path = "../ppf-cts-joints" }
 # The compute seam. Unconditional rather than gated on a backend feature: the
 # driver above it is written once for every backend, so the crate that defines
 # what a backend IS cannot be optional. It also carries the `links` manifest key
