@@ -376,7 +376,9 @@ impl Encoder for HostEncoder<'_> {
         check_shape(decl, extent, args, args_bytes)?;
         match &mut self.sink {
             Sink::Immediate(device) => {
+                eprintln!("CPU_DISPATCH kernel={}", decl.name);
                 let diag = device.execute(decl, extent, args);
+                eprintln!("CPU_DISPATCH_DONE kernel={}", decl.name);
                 self.diag.failures += diag.failures;
                 if self.diag.first.is_none() {
                     self.diag.first = diag.first;
@@ -859,10 +861,13 @@ impl HostDevice {
             } else {
                 std::ptr::null_mut()
             };
+            eprintln!("CPU_LAUNCH name={} count={} serial=true group_width={}", decl.name, count, group_width);
             launch(args, 0, count, group_width, slot);
+            eprintln!("CPU_LAUNCH_OK name={}", decl.name);
             return merge(std::slice::from_ref(&raw), decl.diag);
         }
 
+        eprintln!("CPU_LAUNCH_PAR name={} count={} group_width={}", decl.name, count, group_width);
         let mut chunk = sched::chunk_for(decl.nanos_per_item, total);
         if disjoint_probe {
             chunk = chunk.max(total.div_ceil(rayon::current_num_threads().saturating_mul(4)));
@@ -1113,6 +1118,7 @@ impl Device for HostDevice {
         let raw = (args as *const A).cast::<u8>();
         unsafe { check_shape(decl, extent, raw, std::mem::size_of::<A>())?; }
         self.counters.syncs += 1;
+        eprintln!("CPU_RUN_ENTER region={}", region);
         // Only the caller-certified scratch path bypasses the shared scatter
         // declaration. The normal device launch always respects it.
         let diag = unsafe { self.execute_mode(decl, extent, raw, true) };
@@ -1483,6 +1489,7 @@ impl Device for HostDevice {
             diag: Diag::default(),
         };
         body(&mut encoder)?;
+        eprintln!("CPU_RUN_EXIT region={}", region);
         let diag = std::mem::take(&mut encoder.diag);
         if diag.is_clean() {
             Ok(diag)
