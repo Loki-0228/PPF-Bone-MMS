@@ -140,6 +140,130 @@ impl BridgeScene {
     }
 }
 
+/// A live in-process solver session built from a BridgeScene.
+///
+/// The session owns the host-side DataSet/ParamSet by box so the native backend
+/// keeps stable pointers for its lifetime, and it releases the driver's
+/// process-global state on drop.
+pub struct BridgeSession {
+    backend: crate::backend::Backend,
+    dataset: Box<crate::data::DataSet>,
+    param: Box<crate::data::ParamSet>,
+    scene: crate::scene::Scene,
+    time: f64,
+    frame: i32,
+    fps: f64,
+    released: bool,
+}
+
+struct ReleaseGuard {
+    armed: bool,
+}
+
+impl ReleaseGuard {
+    fn new() -> Self {
+        Self { armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            crate::driver::bridge_release();
+        }
+    }
+}
+
+impl BridgeSession {
+    /// Claim the native backend and build the in-memory scene.
+    pub fn create(spec: &BridgeScene) -> Result<Self, String> {
+        crate::driver::bridge_acquire_session()?;
+        let mut guard = ReleaseGuard::new();
+
+        let mut scene = crate::scene::Scene::from_bridge(spec)?;
+        let backend_mesh = scene.make_mesh();
+        let dataset = Box::new(crate::cli::fresh_authority_dataset(&mut scene));
+        let args = scene.args();
+        let param = Box::new(crate::builder::make_param(&args));
+        if !crate::backend::Backend::bridge_initialize(&dataset, &param) {
+            return Err("native solver initialization failed".to_string());
+        }
+        let backend = crate::backend::Backend::new(backend_mesh);
+        guard.disarm();
+        Ok(Self {
+            backend,
+            dataset,
+            param,
+            scene,
+            time: 0.0,
+            frame: -1,
+            fps: args.fps,
+            released: false,
+        })
+    }
+
+    /// Advance exactly one native step of dt seconds.
+    pub fn step(&mut self, dt: f32) -> Result<(), String> {
+        if self.released {
+            return Err("bridge session was already released".to_string());
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(format!("invalid bridge step dt {dt}"));
+        }
+        let result = crate::backend::Backend::bridge_advance(
+            &self.scene,
+            &self.dataset,
+            &mut self.param,
+            self.time,
+            dt,
+        )?;
+        if !result.success() {
+            return Err(format!(
+                "native advance refused (ccd={} pcg={} intersection_free={} newton={} pin={} separated={} retry={})",
+                result.ccd_success,
+                result.pcg_success,
+                result.intersection_free,
+                result.newton_progress,
+                result.pin_feasible,
+                result.contact_separated,
+                result.retry_reason,
+            ));
+        }
+        self.backend
+            .bridge_fetch_state(&self.dataset, &self.param);
+        self.time = result.time;
+        self.frame = (self.time * self.fps).floor() as i32;
+        Ok(())
+    }
+
+    /// Host-side vertex state after the last accepted step.
+    pub fn vertices(&self) -> &na::Matrix3xX<f32> {
+        &self.backend.state.curr_vertex
+    }
+
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    pub fn frame(&self) -> i32 {
+        self.frame
+    }
+
+    pub fn backend_name(&self) -> String {
+        env!("PPF_BACKEND").to_string()
+    }
+}
+
+impl Drop for BridgeSession {
+    fn drop(&mut self) {
+        self.released = true;
+        crate::driver::bridge_release();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +310,35 @@ mod tests {
             limit_weight_angular: DEFAULT_ANGULAR_LIMIT_WEIGHT,
             reserved: [0; 2],
         }
+    }
+
+    #[test]
+    fn bridge_session_advances_and_reopens() {
+        let mut spec = BridgeScene::two_box_scene();
+        spec.gravity = [0.0, -9.81, 0.0];
+        let mut session = BridgeSession::create(&spec).expect("session create");
+        assert_eq!(session.backend_name(), "cpu");
+        let start = session.vertices().clone();
+        session.step(1.0 / 60.0).expect("first native step");
+        session.step(1.0 / 60.0).expect("second native step");
+        assert!(session.time() > 0.0);
+        assert!(session.frame() >= 0);
+        let end = session.vertices();
+        assert_eq!(end.ncols(), start.ncols());
+        let mut moved = false;
+        for (a, b) in start.column_iter().zip(end.column_iter()) {
+            assert!(b.iter().all(|v| v.is_finite()), "non-finite vertex after step");
+            if (a - b).norm() > 1.0e-7 {
+                moved = true;
+            }
+        }
+        assert!(moved, "gravity must move at least one vertex");
+        drop(session);
+
+        // A second session proves bridge_release cleared the driver statics.
+        let mut reopened = BridgeSession::create(&spec).expect("session recreate");
+        reopened.step(1.0 / 60.0).expect("reopened native step");
+        assert!(reopened.time() > 0.0);
     }
 
     #[test]

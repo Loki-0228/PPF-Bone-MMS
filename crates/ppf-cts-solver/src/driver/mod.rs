@@ -391,6 +391,34 @@ static FATAL_LATCHED: AtomicBool = AtomicBool::new(false);
 /// by value could not satisfy that through a C signature.
 static FATAL_DETAIL: Mutex<Option<std::ffi::CString>> = Mutex::new(None);
 
+/// One bridge session at a time: the driver's scene/solver/device statics are
+/// process-global, so a second live BridgeSession would overwrite the first.
+static BRIDGE_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Claim the process-global solver state for one in-process bridge session.
+pub(crate) fn bridge_acquire_session() -> Result<(), String> {
+    BRIDGE_SESSION_ACTIVE
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .map(|_| ())
+        .map_err(|_| "another bridge session is already active in this process".to_string())
+}
+
+/// Release everything the driver keeps for a bridge session.
+///
+/// Must run after the session's DataSet/ParamSet have stopped being read by the
+/// native backend. Drop order mirrors the dependency: the solver state first,
+/// then the scene pointers it was built from, then the device that owns the
+/// allocations.
+pub(crate) fn bridge_release() {
+    if let Ok(mut slot) = SOLVER.lock() { *slot = None; }
+    if let Ok(mut slot) = SCENE.lock() { *slot = None; }
+    if let Ok(mut slot) = DEVICE.lock() { *slot = None; }
+    if let Ok(mut slot) = COLLISION_WINDOWS.lock() { *slot = CollisionWindows::new(); }
+    FATAL_LATCHED.store(false, std::sync::atomic::Ordering::Release);
+    if let Ok(mut slot) = FATAL_DETAIL.lock() { *slot = None; }
+    BRIDGE_SESSION_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+}
+
 /// The live scene, set by `initialize()`.
 ///
 /// The pointers inside `DataSet` are owned by the Rust caller in `backend.rs`

@@ -973,7 +973,36 @@ impl Backend {
         Self { state, mesh, connected_collision:None,resume_sand:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
-    fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
+    /// Open the native backend for one in-memory bridge session.
+    pub(crate) fn bridge_initialize(dataset: &DataSet, param: &ParamSet) -> bool {
+        unsafe { initialize(dataset, param) }
+    }
+
+    /// Prepare one authored attempt and run exactly one native advance.
+    pub(crate) fn bridge_advance(
+        scene: &Scene,
+        dataset: &DataSet,
+        param: &mut ParamSet,
+        start_time: f64,
+        h: f32,
+    ) -> Result<StepResult, String> {
+        param.dt = h;
+        prepare_attempt_inputs(
+            scene, start_time, h, param.playback, None, h, param.prev_dt,
+            false, false, false, false, &[], None,
+        )
+        .map_err(|fatal| fatal.detail)?;
+        let mut result = StepResult::default();
+        unsafe { advance(&mut result) };
+        Ok(result)
+    }
+
+    /// Copy the native vertex/dynamic state back into the host-side state.
+    pub(crate) fn bridge_fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
+        self.fetch_state(dataset, param);
+    }
+
+    pub(crate) fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
         // Per-frame readback only needs vertex.prev/vertex.curr (fetch())
         // plus the dyn arrays below. The inv_rest / rest-angle DtoH copies
         // are serialized solely by save_state, so they live there now to
