@@ -10,3 +10,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ppf-cts-joints = { path = "../ppf-cts-joints" }
+# Phase 3 real-core path: the bridge drives the solver library in-process.
+ppf-cts-solver = { path = "../ppf-cts-solver", default-features = false, features = ["cpu"] }

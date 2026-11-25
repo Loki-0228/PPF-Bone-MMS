@@ -1164,6 +1164,7 @@ name = "ppf-mms-bridge"
 version = "0.1.0"
 dependencies = [
  "ppf-cts-joints",
+ "ppf-cts-solver",
 ]
 
 [[package]]

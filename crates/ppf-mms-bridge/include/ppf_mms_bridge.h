@@ -113,6 +113,49 @@ _Static_assert(sizeof(PpfMmsAxisSpringV1) == 32, "PpfMmsAxisSpringV1 layout");
 _Static_assert(sizeof(PpfMmsJointSpring6DofV1) == 368, "PpfMmsJointSpring6DofV1 layout");
 #endif
 
+/* -------------------------------------------------------------------------
+ * Real-core path (v2): the bridge drives the in-process solver library.
+ * Vertices are world-space metres; triangles/tetrahedra index into the body's
+ * own vertex block. kind: 0 dynamic PDRD, 1 static (hard pinned), 2 kinematic
+ * (currently held like static until root motion lands).
+ * ------------------------------------------------------------------------- */
+enum {
+    PPF_MMS_BODY_KIND_DYNAMIC = 0,
+    PPF_MMS_BODY_KIND_STATIC = 1,
+    PPF_MMS_BODY_KIND_KINEMATIC = 2
+};
+
+typedef struct PpfMmsBodyDescV2 {
+    uint32_t header_size;       /* sizeof(PpfMmsBodyDescV2) */
+    uint32_t version;           /* 1 */
+    uint32_t body_id;
+    uint32_t kind;
+    uint32_t vertex_count;
+    uint32_t triangle_count;
+    uint32_t tetrahedron_count;
+    const float* vertices;      /* vertex_count * 3, world metres */
+    const uint32_t* triangles;  /* triangle_count * 3, local */
+    const uint32_t* tetrahedra; /* tetrahedron_count * 4, local */
+    float density;              /* kg/m^3 */
+    float volume;               /* m^3 */
+} PpfMmsBodyDescV2;
+
+typedef struct PpfMmsSceneDescV2 {
+    uint32_t header_size;       /* sizeof(PpfMmsSceneDescV2) */
+    uint32_t version;           /* 2 */
+    uint32_t body_count;
+    uint32_t joint_count;
+    const PpfMmsBodyDescV2* bodies;
+    const PpfMmsJointSpring6DofV1* joints;
+    float gravity[3];
+    float world_scaling;        /* 1.0 for metres */
+    float frame_dt;             /* default step, seconds */
+    double fps;
+    uint32_t flags;             /* reserved, 0 */
+} PpfMmsSceneDescV2;
+
+int32_t ppf_mms_create_v2(const PpfMmsSceneDescV2* scene, PpfMmsBridge** out);
+
 int32_t ppf_mms_set_joints_v1(PpfMmsBridge* bridge, const PpfMmsJointSpring6DofV1* joints, uint32_t count);
 
 int32_t ppf_mms_create(const PpfMmsBodyDesc* descs, uint32_t count, PpfMmsBridge** out);

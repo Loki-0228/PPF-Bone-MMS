@@ -89,6 +89,58 @@ pub struct PpfMmsStepOutput {
     pub status: i32,
 }
 
+
+pub const PPF_MMS_BODY_KIND_DYNAMIC: u32 = 0;
+pub const PPF_MMS_BODY_KIND_STATIC: u32 = 1;
+pub const PPF_MMS_BODY_KIND_KINEMATIC: u32 = 2;
+
+pub const PPF_MMS_SCENE_V2_VERSION: u32 = 2;
+
+/// One rigid body supplied to the real-core path, in metres, body-local.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PpfMmsBodyDescV2 {
+    pub header_size: u32,
+    pub version: u32,
+    pub body_id: u32,
+    pub kind: u32,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+    pub tetrahedron_count: u32,
+    pub vertices: *const f32,
+    pub triangles: *const u32,
+    pub tetrahedra: *const u32,
+    pub density: f32,
+    pub volume: f32,
+}
+
+/// A complete scene for the real-core path.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PpfMmsSceneDescV2 {
+    pub header_size: u32,
+    pub version: u32,
+    pub body_count: u32,
+    pub joint_count: u32,
+    pub bodies: *const PpfMmsBodyDescV2,
+    pub joints: *const joint_abi::PpfMmsJointSpring6DofV1,
+    pub gravity: [f32; 3],
+    pub world_scaling: f32,
+    pub frame_dt: f32,
+    pub fps: f64,
+    pub flags: u32,
+}
+
+struct NativeBody {
+    start: usize,
+    count: usize,
+}
+
+struct NativeBridge {
+    session: ppf_cts_solver::bridge::BridgeSession,
+    bodies: Vec<NativeBody>,
+}
+
 struct Body {
     position: [f32; 3],
     linear_velocity: [f32; 3],
@@ -97,6 +149,7 @@ struct Body {
 
 pub struct PpfMmsBridge {
     bodies: Vec<Body>,
+    native: Option<NativeBridge>,
     frame: u32,
     joints: Vec<joint_abi::PpfMmsJointSpring6DofV1>,
 }
@@ -132,7 +185,52 @@ unsafe fn create_impl(
             angular_velocity: desc.angular_velocity,
         });
     }
-    *out = Box::into_raw(Box::new(PpfMmsBridge { bodies, frame: 0, joints: Vec::new() }));
+    *out = Box::into_raw(Box::new(PpfMmsBridge { bodies, native: None, frame: 0, joints: Vec::new() }));
+    clear_error();
+    PPF_MMS_STATUS_OK
+}
+
+
+fn step_native(
+    native: &mut NativeBridge,
+    input: &PpfMmsStepInput,
+    output: &mut PpfMmsStepOutput,
+    next_frame: u32,
+) -> i32 {
+    for index in 0..input.body_count as usize {
+        let command = unsafe { *input.inputs.add(index) };
+        if command.flags != 0 {
+            set_error(
+                "ppf_mms_step: the real-core path does not yet accept per-body position/velocity/force commands",
+            );
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    if let Err(message) = native.session.step(input.dt) {
+        set_error(format!("ppf_mms_step: native solver refused the step: {message}"));
+        return PPF_MMS_STATUS_STEP_ERROR;
+    }
+    let vertices = native.session.vertices();
+    for (index, body) in native.bodies.iter().enumerate() {
+        let mut position = [0.0f32; 3];
+        for column in body.start..body.start + body.count {
+            for axis in 0..3 {
+                position[axis] += vertices[(axis, column)];
+            }
+        }
+        for value in &mut position {
+            *value /= body.count as f32;
+        }
+        let slot = unsafe { &mut *output.outputs.add(index) };
+        slot.position = position;
+        slot.quaternion = [1.0, 0.0, 0.0, 0.0];
+        slot.linear_velocity = [0.0; 3];
+        slot.angular_velocity = [0.0; 3];
+        slot.contacts = 0;
+    }
+    output.body_count = native.bodies.len() as u32;
+    output.frame = next_frame;
+    output.status = PPF_MMS_STATUS_OK;
     clear_error();
     PPF_MMS_STATUS_OK
 }
@@ -149,7 +247,10 @@ unsafe fn step_impl(
     let bridge = &mut *bridge;
     let input = &*input;
     let output = &mut *output;
-    let body_count = bridge.bodies.len();
+    let body_count = bridge
+        .native
+        .as_ref()
+        .map_or(bridge.bodies.len(), |native| native.bodies.len());
     if input.body_count != body_count as u32 {
         set_error("ppf_mms_step: input body count does not match the bridge");
         return PPF_MMS_STATUS_INVALID_ARGUMENT;
@@ -176,6 +277,14 @@ unsafe fn step_impl(
             set_error(format!("ppf_mms_step: input {index} is not finite"));
             return PPF_MMS_STATUS_INVALID_ARGUMENT;
         }
+    }
+    if let Some(native) = bridge.native.as_mut() {
+        let next_frame = bridge.frame.wrapping_add(1);
+        let status = step_native(native, input, output, next_frame);
+        if status == PPF_MMS_STATUS_OK {
+            bridge.frame = next_frame;
+        }
+        return status;
     }
     for index in 0..input.body_count as usize {
         let command = *input.inputs.add(index);
@@ -223,6 +332,171 @@ unsafe fn step_impl(
     PPF_MMS_STATUS_OK
 }
 
+unsafe fn create_v2_impl(
+    scene: *const PpfMmsSceneDescV2,
+    out: *mut *mut PpfMmsBridge,
+) -> i32 {
+    if out.is_null() {
+        set_error("ppf_mms_create_v2: out handle is null");
+        return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    }
+    *out = ptr::null_mut();
+    if scene.is_null() {
+        set_error("ppf_mms_create_v2: scene is null");
+        return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    }
+    let desc = *scene;
+    if desc.header_size as usize != core::mem::size_of::<PpfMmsSceneDescV2>() {
+        set_error("ppf_mms_create_v2: unexpected scene header size");
+        return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    }
+    if desc.version != PPF_MMS_SCENE_V2_VERSION {
+        set_error("ppf_mms_create_v2: unexpected scene version");
+        return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    }
+    if desc.body_count == 0 || desc.body_count > 4096 || desc.bodies.is_null() {
+        set_error("ppf_mms_create_v2: at least one body description is required");
+        return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    }
+    if !finite3(&desc.gravity)
+        || !(desc.world_scaling.is_finite() && desc.world_scaling > 0.0)
+        || !(desc.frame_dt.is_finite() && desc.frame_dt > 0.0)
+        || !(desc.fps.is_finite() && desc.fps > 0.0)
+    {
+        set_error("ppf_mms_create_v2: invalid gravity, world_scaling, frame_dt or fps");
+        return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    }
+
+    let mut bodies = Vec::with_capacity(desc.body_count as usize);
+    let mut native_bodies = Vec::with_capacity(desc.body_count as usize);
+    let mut vertex_start = 0usize;
+    for index in 0..desc.body_count as usize {
+        let body = *desc.bodies.add(index);
+        if body.header_size as usize != core::mem::size_of::<PpfMmsBodyDescV2>() {
+            set_error(format!("ppf_mms_create_v2: body {index} header size mismatch"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if body.vertex_count < 4 || body.vertex_count > 1_000_000 || body.vertices.is_null() {
+            set_error(format!("ppf_mms_create_v2: body {index} has an invalid vertex block"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if body.triangle_count > 4_000_000 || body.tetrahedron_count > 4_000_000 {
+            set_error(format!("ppf_mms_create_v2: body {index} has too many elements"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if body.triangle_count > 0 && body.triangles.is_null() {
+            set_error(format!("ppf_mms_create_v2: body {index} has a null triangle block"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if body.tetrahedron_count > 0 && body.tetrahedra.is_null() {
+            set_error(format!("ppf_mms_create_v2: body {index} has a null tetrahedron block"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if !(body.density.is_finite() && body.density > 0.0)
+            || !(body.volume.is_finite() && body.volume > 0.0)
+        {
+            set_error(format!("ppf_mms_create_v2: body {index} has invalid density or volume"));
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let kind = match body.kind {
+            PPF_MMS_BODY_KIND_DYNAMIC => ppf_cts_solver::bridge::BridgeBodyKind::Dynamic,
+            PPF_MMS_BODY_KIND_STATIC => ppf_cts_solver::bridge::BridgeBodyKind::Static,
+            PPF_MMS_BODY_KIND_KINEMATIC => ppf_cts_solver::bridge::BridgeBodyKind::Kinematic,
+            _ => {
+                set_error(format!("ppf_mms_create_v2: body {index} has an unknown kind"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+        };
+        let count = body.vertex_count as usize;
+        let mut vertices = Vec::with_capacity(count);
+        for v in 0..count {
+            let mut point = [0.0f32; 3];
+            for axis in 0..3 {
+                point[axis] = *body.vertices.add(3 * v + axis);
+            }
+            if !finite3(&point) {
+                set_error(format!("ppf_mms_create_v2: body {index} vertex {v} is not finite"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            vertices.push(point);
+        }
+        let mut triangles = Vec::with_capacity(body.triangle_count as usize);
+        for t in 0..body.triangle_count as usize {
+            let tri = [
+                *body.triangles.add(3 * t),
+                *body.triangles.add(3 * t + 1),
+                *body.triangles.add(3 * t + 2),
+            ];
+            if tri.iter().any(|&v| v as usize >= count) {
+                set_error(format!("ppf_mms_create_v2: body {index} triangle {t} is out of range"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            triangles.push(tri);
+        }
+        let mut tetrahedra = Vec::with_capacity(body.tetrahedron_count as usize);
+        for t in 0..body.tetrahedron_count as usize {
+            let tet = [
+                *body.tetrahedra.add(4 * t),
+                *body.tetrahedra.add(4 * t + 1),
+                *body.tetrahedra.add(4 * t + 2),
+                *body.tetrahedra.add(4 * t + 3),
+            ];
+            if tet.iter().any(|&v| v as usize >= count) {
+                set_error(format!("ppf_mms_create_v2: body {index} tetrahedron {t} is out of range"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            tetrahedra.push(tet);
+        }
+        native_bodies.push(NativeBody { start: vertex_start, count });
+        vertex_start += count;
+        bodies.push(ppf_cts_solver::bridge::BridgeBody {
+            kind,
+            vertices,
+            triangles,
+            tetrahedra,
+            density: body.density,
+            volume: body.volume,
+        });
+    }
+
+    let mut joints = Vec::with_capacity(desc.joint_count as usize);
+    if desc.joint_count > 0 {
+        if desc.joints.is_null() || desc.joint_count > 65_536 {
+            set_error("ppf_mms_create_v2: invalid joint block");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        joints.extend_from_slice(std::slice::from_raw_parts(desc.joints, desc.joint_count as usize));
+        if let Err(message) = joint_abi::validate_joints(&joints) {
+            set_error(message);
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    let spec = ppf_cts_solver::bridge::BridgeScene {
+        bodies,
+        joints,
+        gravity: desc.gravity,
+        world_scaling: desc.world_scaling,
+        frame_dt: desc.frame_dt,
+        fps: desc.fps,
+    };
+    let session = match ppf_cts_solver::bridge::BridgeSession::create(&spec) {
+        Ok(session) => session,
+        Err(message) => {
+            set_error(format!("ppf_mms_create_v2: {message}"));
+            return PPF_MMS_STATUS_STEP_ERROR;
+        }
+    };
+    *out = Box::into_raw(Box::new(PpfMmsBridge {
+        bodies: Vec::new(),
+        native: Some(NativeBridge { session, bodies: native_bodies }),
+        frame: 0,
+        joints: Vec::new(),
+    }));
+    clear_error();
+    PPF_MMS_STATUS_OK
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ppf_mms_create(
     descs: *const PpfMmsBodyDesc,
@@ -259,6 +533,23 @@ pub unsafe extern "C" fn ppf_mms_step(
 /// Install the scene's MMS 6DOF spring joints. Must be called before the first
 /// step; the bridge validates the shared C mirror through ppf-cts-joints and
 /// keeps the records for the step-body wiring milestone. Returns 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn ppf_mms_create_v2(
+    scene: *const PpfMmsSceneDescV2,
+    out: *mut *mut PpfMmsBridge,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| create_v2_impl(scene, out))) {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("ppf_mms_create_v2: panic contained at the DLL boundary");
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            PPF_MMS_STATUS_PANIC
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ppf_mms_set_joints_v1(
     bridge: *mut PpfMmsBridge,
