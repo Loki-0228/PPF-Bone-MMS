@@ -182,7 +182,10 @@ pub fn solve_literal(rows:&[Row],base:&[f64],g:&[Vec<f64>],formation:&[Vec<f64>]
             if !trial[i].is_finite(){return Err(Error::Nonfinite);}
             // Roundoff allowance only for numeric complementarity. ROW_TOL
             // stays the separate original physical row gate, not a cost tie.
-            let round=128.*f64::EPSILON*magnitude;
+            // A homogeneous locked row can cancel below the term-only budget;
+            // keep a numeric acceptance floor well below the physical ROW_TOL.
+            // The final constrain_impl/transported_row_gate still enforce ROW_TOL.
+            let round=128.*f64::EPSILON*(magnitude+ROW_TOL);
             if violation(&rows[i],trial[i])>round.min(ROW_TOL){feasible=false;}
             if choice[i]!=0&&(trial[i]-if choice[i]==1{rows[i].lower}else{rows[i].upper}).abs()>round.min(ROW_TOL){feasible=false;}
         }
