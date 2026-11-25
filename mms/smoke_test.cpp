@@ -769,6 +769,36 @@ void CheckMeshHulls(const MmsPhysicsSolverV1& api) {
     if (invalid) api.destroy(api.user, invalid);
 }
 
+void CheckDenseHullReduction(const MmsPhysicsSolverV1& api, uint32_t (*lastHullVertexCount)()) {
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
+        Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    states[1].force[1] = -19.62f;
+
+    // A 512-point Fibonacci sphere is dense enough to exercise the reduction
+    // path while keeping the expected contact height analytic (radius 0.5 plus
+    // the host body margin 0.025).
+    constexpr int densePointCount = 512;
+    constexpr float goldenAngle = 2.39996322972865332f;
+    auto denseCloud = std::vector<float>{};
+    denseCloud.reserve(densePointCount * 3);
+    for (int i = 0; i < densePointCount; ++i) {
+        const float y = 1.f - 2.f * (static_cast<float>(i) + .5f) / densePointCount;
+        const float radius = std::sqrt(std::max(0.f, 1.f - y * y));
+        const float azimuth = goldenAngle * static_cast<float>(i);
+        denseCloud.insert(denseCloud.end(),
+            {.5f * radius * std::cos(azimuth), .5f * y, .5f * radius * std::sin(azimuth)});
+    }
+    const HullDefinition dense{1, denseCloud};
+    Scene scene(api, bodies, states, std::span<const HullDefinition>(&dense, 1));
+    const uint32_t vertexCount = lastHullVertexCount ? lastHullVertexCount() : 0;
+    Check(vertexCount >= 4 && vertexCount <= 64,
+          "a dense host hull is reduced to at most 64 vertices");
+    scene.Step(240);
+    Check(std::abs(scene.state[1].world[13] - .525f) < .06f,
+          "a reduced dense hull keeps the sphere contact height");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -777,6 +807,9 @@ int wmain(int argc, wchar_t** argv) {
     Check(module, "load native plugin DLL");
     Check(FindResourceW(module, L"MMS_PLUGIN_MANIFEST_V1", MAKEINTRESOURCEW(10)), "embedded manifest");
     const auto entry = reinterpret_cast<MmsPluginGetApiFn>(GetProcAddress(module, "MMSPluginGetApi"));
+    const auto lastHullVertexCount =
+        reinterpret_cast<uint32_t (*)()>(GetProcAddress(module, "MmsPPFBoneTestLastHullVertexCount"));
+    Check(lastHullVertexCount != nullptr, "diagnostic hull vertex count export");
     MmsPluginApiV1 plugin{};
     Check(entry && entry(2, 0, sizeof(plugin), &plugin) == MMS_E_VERSION &&
           entry(1, 0, sizeof(plugin), &plugin) == MMS_OK, "negotiate MMS plugin ABI");
@@ -856,10 +889,11 @@ int wmain(int argc, wchar_t** argv) {
           (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS | MMS_PHYSICS_CAP_MESH_HULLS),
           "solver advertises mesh hulls on a 1.5 host");
     CheckMeshHulls(meshHost.solver);
+    CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
     Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);
 
     Check(FreeLibrary(module), "unload plugin DLL");
-    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls and unloading");
+    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls, dense hull reduction and unloading");
 }

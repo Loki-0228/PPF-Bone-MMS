@@ -1,14 +1,17 @@
 #include "collision_proxy.hpp"
 
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
+#include <BulletCollision/CollisionShapes/btShapeHull.h>
 #include <BulletCollision/CollisionShapes/btStaticPlaneShape.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <initializer_list>
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <vector>
 
 namespace ppf::mms {
 namespace {
@@ -45,6 +48,69 @@ void AddRoundSurface(btConvexHullShape& hull, float radius, float halfLength) {
             if (level == 0 && halfLength > 0) hull.addPoint({x, -halfLength, z}, false);
         }
     }
+}
+
+// Dense host clouds are reduced to this many representative vertices before
+// they reach Bullet's contact generation. The threshold keeps small hand-built
+// proxies exact; the capacity matches the contact solver's practical budget.
+constexpr uint32_t hullReductionThreshold = 32;
+constexpr uint32_t hullReductionCapacity = 64;
+std::atomic<uint32_t> lastHullVertexCount{0};
+
+std::unique_ptr<btCollisionShape> BuildConvexShape(const btVector3* vertices, uint32_t count, float margin) {
+    if (!vertices || count < 4) return nullptr;
+    auto hull = std::make_unique<btConvexHullShape>();
+    for (uint32_t i = 0; i < count; ++i) hull->addPoint(vertices[i], false);
+    hull->setMargin(std::max(0.f, margin));
+    hull->recalcLocalAabb();
+    if (!hull->initializePolyhedralFeatures()) return nullptr;
+    return hull;
+}
+
+std::vector<btVector3> SelectHullVertices(const btVector3* vertices, uint32_t count, uint32_t capacity) {
+    std::vector<uint32_t> chosen;
+    chosen.reserve(capacity);
+    // Seed with the six axis extremes so the reduced hull keeps the cloud's
+    // extents; ties use the lowest index, so the subset is deterministic.
+    for (int axis = 0; axis < 3 && chosen.size() < capacity; ++axis) {
+        uint32_t minimumIndex = 0;
+        uint32_t maximumIndex = 0;
+        for (uint32_t i = 1; i < count; ++i) {
+            if (vertices[i][axis] < vertices[minimumIndex][axis]) minimumIndex = i;
+            if (vertices[i][axis] > vertices[maximumIndex][axis]) maximumIndex = i;
+        }
+        for (uint32_t index : {minimumIndex, maximumIndex}) {
+            if (std::find(chosen.begin(), chosen.end(), index) == chosen.end()) chosen.push_back(index);
+            if (chosen.size() >= capacity) break;
+        }
+    }
+    std::vector<btScalar> minimumDistance2(count, std::numeric_limits<btScalar>::infinity());
+    for (uint32_t index : chosen) {
+        for (uint32_t i = 0; i < count; ++i) {
+            minimumDistance2[i] = std::min(minimumDistance2[i], vertices[i].distance2(vertices[index]));
+        }
+    }
+    while (chosen.size() < capacity) {
+        uint32_t best = 0;
+        bool found = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (std::find(chosen.begin(), chosen.end(), i) != chosen.end()) continue;
+            if (!found || minimumDistance2[i] > minimumDistance2[best]) {
+                best = i;
+                found = true;
+            }
+        }
+        if (!found) break;
+        chosen.push_back(best);
+        for (uint32_t i = 0; i < count; ++i) {
+            minimumDistance2[i] = std::min(minimumDistance2[i], vertices[i].distance2(vertices[best]));
+        }
+    }
+    std::sort(chosen.begin(), chosen.end());
+    std::vector<btVector3> result;
+    result.reserve(chosen.size());
+    for (uint32_t index : chosen) result.push_back(vertices[index]);
+    return result;
 }
 
 } // namespace
@@ -115,14 +181,43 @@ std::unique_ptr<btCollisionShape> BuildHullProxy(const float* points, uint32_t p
     const btScalar isotropic = trace * trace * trace / 27.f;
     if (!(isotropic > 0) || !std::isfinite(isotropic) || determinant <= isotropic * rankTolerance) return nullptr;
 
-    auto hull = std::make_unique<btConvexHullShape>();
-    for (uint32_t i = 0; i < pointCount; ++i) {
-        hull->addPoint({points[i * 3], points[i * 3 + 1], points[i * 3 + 2]}, false);
+    // Dense clouds dominate contact generation. Above the threshold, compute
+    // the exact hull with btShapeHull and keep at most 64 representative
+    // vertices (farthest-point sampling over the hull); the caller still
+    // derives feature/radius from the full original cloud. Any reduction
+    // failure falls back to the complete point cloud.
+    if (pointCount > hullReductionThreshold) {
+        btConvexHullShape source;
+        for (uint32_t i = 0; i < pointCount; ++i) {
+            source.addPoint({points[i * 3], points[i * 3 + 1], points[i * 3 + 2]}, false);
+        }
+        source.setMargin(0);
+        source.recalcLocalAabb();
+        btShapeHull shapeHull(&source);
+        if (shapeHull.buildHull(0.f) && shapeHull.numVertices() >= 4) {
+            const btVector3* hullVertices = shapeHull.getVertexPointer();
+            const uint32_t hullVertexCount = static_cast<uint32_t>(shapeHull.numVertices());
+            const std::vector<btVector3> selected = hullVertexCount <= hullReductionCapacity
+                ? std::vector<btVector3>(hullVertices, hullVertices + hullVertexCount)
+                : SelectHullVertices(hullVertices, hullVertexCount, hullReductionCapacity);
+            if (auto reduced = BuildConvexShape(selected.data(), static_cast<uint32_t>(selected.size()), margin)) {
+                lastHullVertexCount.store(static_cast<uint32_t>(selected.size()), std::memory_order_relaxed);
+                return reduced;
+            }
+        }
     }
-    hull->setMargin(std::max(0.f, margin));
-    hull->recalcLocalAabb();
-    if (!hull->initializePolyhedralFeatures()) return nullptr;
-    return hull;
+    std::vector<btVector3> vertices;
+    vertices.reserve(pointCount);
+    for (uint32_t i = 0; i < pointCount; ++i) {
+        vertices.emplace_back(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]);
+    }
+    auto full = BuildConvexShape(vertices.data(), pointCount, margin);
+    if (full) lastHullVertexCount.store(pointCount, std::memory_order_relaxed);
+    return full;
+}
+
+uint32_t LastHullVertexCount() noexcept {
+    return lastHullVertexCount.load(std::memory_order_relaxed);
 }
 
 } // namespace ppf::mms

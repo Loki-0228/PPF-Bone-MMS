@@ -1,3 +1,4 @@
+#include "collision_proxy.hpp"
 #include "rigid_world.hpp"
 
 #include <cstddef>
@@ -371,4 +372,10 @@ extern "C" MmsResult MMS_CALL MMSPluginGetApi(
     if (major != MMS_ABI_MAJOR || minor != MMS_ABI_MINOR) return MMS_E_VERSION;
     *out = {{sizeof(*out), MMS_ABI_MAJOR, MMS_ABI_MINOR}, Create, Start, Event, Stop, Destroy};
     return MMS_OK;
+}
+
+// Diagnostic-only export for mms_ppf_smoke: the last host hull's vertex count
+// after the dense-cloud reduction. It is not part of the physics backend ABI.
+extern "C" uint32_t MmsPPFBoneTestLastHullVertexCount() noexcept {
+    return ppf::mms::LastHullVertexCount();
 }
