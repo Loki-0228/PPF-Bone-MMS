@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace ppf::mms {
 
@@ -17,12 +18,15 @@ inline constexpr uint64_t capabilities = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CA
 inline constexpr float stepBudgetShare = .85f;
 inline constexpr float stepCostSmoothing = .2f;
 
-// Wall-clock seconds available to one solver step: one step of the host step
-// rate, additionally capped by the host per-frame physics budget when it exists.
-// A zero frame budget means offline simulation without a per-frame limit.
+// Wall-clock seconds available to one solver step. Only a real-time host passes
+// a positive frame budget; full-computation paths (frame-step recording, image
+// sequence export, offline bake) pass zero, which returns +infinity so no
+// real-time budget applies and the normalized substeps are computed in full.
 inline float StepWallBudget(uint32_t stepRateHz, float frameBudgetSeconds) {
+    if (!(frameBudgetSeconds > 0.f) || !std::isfinite(frameBudgetSeconds)) {
+        return std::numeric_limits<float>::infinity();
+    }
     const float stepBudget = stepRateHz ? 1.f / static_cast<float>(stepRateHz) : 0.f;
-    if (!(frameBudgetSeconds > 0.f) || !std::isfinite(frameBudgetSeconds)) return stepBudget;
     return std::min(stepBudget, frameBudgetSeconds);
 }
 
@@ -35,11 +39,13 @@ inline float UpdateStepCost(float previous, float sample) {
 }
 
 // Substep count that fits the host wall budget at the measured cost. A missing
-// sample keeps the full requested precision (maxSubsteps).
+// sample keeps the full requested precision (maxSubsteps), and a +infinity
+// budget (full-computation path) does too. The floor result is clamped before
+// the unsigned conversion so an infinite budget never reaches the cast.
 inline unsigned PacedSubsteps(float wallBudget, float emaStepSeconds, unsigned lastSubsteps,
                               unsigned maxSubsteps) {
     if (!(lastSubsteps > 0u) || !(emaStepSeconds > 0.f) || !std::isfinite(emaStepSeconds) ||
-        !(wallBudget > 0.f) || !std::isfinite(wallBudget)) return maxSubsteps;
+        !(wallBudget > 0.f)) return maxSubsteps;
     const float costPerSubstep = emaStepSeconds / static_cast<float>(lastSubsteps);
     const float affordable = std::floor(wallBudget * stepBudgetShare / costPerSubstep);
     return static_cast<unsigned>(std::clamp(affordable, 1.f, static_cast<float>(maxSubsteps)));

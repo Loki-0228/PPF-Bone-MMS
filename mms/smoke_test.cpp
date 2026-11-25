@@ -412,14 +412,15 @@ void CheckChain(const MmsPhysicsSolverV1& api) {
 void CheckStepPacing() {
     using namespace ppf::mms;
     constexpr unsigned max = 8;
-    Check(StepWallBudget(60, 0.f) == 1.f / 60.f && StepWallBudget(1, 0.f) == 1.f &&
-          StepWallBudget(0, 0.f) == 0.f,
-          "without a frame budget the host step budget is one over the step rate");
+    const float unlimited = std::numeric_limits<float>::infinity();
+    Check(StepWallBudget(60, 0.f) == unlimited && StepWallBudget(1, 0.f) == unlimited &&
+          StepWallBudget(60, -1.f) == unlimited &&
+          StepWallBudget(60, std::numeric_limits<float>::quiet_NaN()) == unlimited,
+          "a zero or invalid frame budget means full computation without a real-time budget");
     Check(StepWallBudget(60, .008f) == .008f, "a smaller frame budget wins over the host step length");
     Check(StepWallBudget(1000, .008f) == .001f, "a smaller host step length wins over the frame budget");
-    Check(StepWallBudget(60, -1.f) == 1.f / 60.f &&
-          StepWallBudget(60, std::numeric_limits<float>::quiet_NaN()) == 1.f / 60.f,
-          "a non-positive or non-finite frame budget means no per-frame limit");
+    Check(PacedSubsteps(unlimited, .01f, 2, max) == max,
+          "an unlimited budget clamps to the substep maximum");
     Check(UpdateStepCost(0.f, .01f) == .01f, "the first cost sample initializes the estimate");
     Check(std::abs(UpdateStepCost(.01f, .02f) - .012f) < 1e-7f, "the cost estimate uses an 0.8/0.2 EMA");
     Check(UpdateStepCost(.012f, 0.f) == .012f && UpdateStepCost(.012f, -1.f) == .012f,
@@ -435,7 +436,7 @@ void CheckStepPacing() {
     Check(SubstepsWithinPace(2, 1, max) == 1 && SubstepsWithinPace(6, 4, max) == 4 &&
           SubstepsWithinPace(1, 8, max) == 1,
           "the pace caps the normalized substeps and never drops below one");
-    std::puts("step pacing helper: frame budget, 0.85 budget share, 0.8/0.2 cost EMA, floor and 1..8 clamp verified");
+    std::puts("step pacing helper: zero budget = full computation, 0.85 budget share, 0.8/0.2 cost EMA, floor and 1..8 clamp verified");
 }
 
 void CheckTiming(const MmsPhysicsSolverV1& api) {
@@ -481,10 +482,11 @@ void CheckTiming(const MmsPhysicsSolverV1& api) {
     Check(deviation(firstTimed.state[1], firstLegacy.state[1]) == 0.f,
           "the first timed step keeps the requested substeps before a cost sample exists");
 
-    // The wall-clock pace must not decide this comparison: both runs use a host
-    // step budget of 1 s (stepRateHz 1), which no short test scene can exhaust, so
-    // only the reference-rate normalization is under test. The realistic 60 Hz
-    // budget is covered by the pacing helper boundaries above.
+    // The wall-clock pace must not decide this comparison: both runs pass a zero
+    // frame budget (full-computation paths such as recording, export and bake),
+    // so no real-time budget applies and only the reference-rate normalization
+    // is under test. The real-time budget boundaries are covered by the pacing
+    // helper assertions above.
     constexpr Timing compared30{1.f / 60.f, 1.f, 1, 60};
     constexpr Timing compared60{1.f / 30.f, 2.f, 1, 60};
     Scene reference(api, bodies, states), doubled(api, bodies, states), legacy(api, bodies, states);
@@ -502,11 +504,11 @@ void CheckTiming(const MmsPhysicsSolverV1& api) {
     Check(legacyDeviation > timingDeviation * 10.f && legacyDeviation > 1e-3f,
           "the legacy step timing drifts from the authored trajectory");
 
-    // A timed record whose wall budget is far above the measured cost keeps the
-    // normalized substeps, so the timed path matches legacy records for the same
-    // authored steps. stepRateHz 1 leaves a 1 s budget per host step, which no
-    // short test scene can exhaust, so this assertion is not wall-clock sensitive.
-    constexpr Timing roomyTiming{1.f / 60.f, 1.f, 1, 60, 1.f};
+    // A timed record with frameBudgetSeconds 0 is a full-computation path: the
+    // budget is +infinity, so the normalized substeps are computed in full and
+    // the timed path matches legacy records for the same authored steps. The
+    // infinite budget makes this assertion independent of wall-clock jitter.
+    constexpr Timing roomyTiming{1.f / 60.f, 1.f, 1, 60};
     Scene paced(api, bodies, states), unpaced(api, bodies, states);
     paced.StepTimed(30, roomyTiming, "step timed records with a budget above the measured cost");
     unpaced.StepSeconds(30, 1.f / 60.f, "step the same authored steps through legacy records");
@@ -519,18 +521,19 @@ void CheckTiming(const MmsPhysicsSolverV1& api) {
     Check(deviation(reference.state[1], invalid.state[1]) < 1e-6f,
           "an invalid timing record keeps the legacy substep path");
 
-    // The frame budget is validated as wall-clock seconds in [0, 1]. A valid
-    // frame budget keeps the reference-rate normalization; an out-of-range one
-    // rejects the whole timing record and falls back to the legacy path, which
-    // is observable as the legacy one-step-per-record trajectory. Both runs use
-    // stepRateHz 1 with a 1 s frame budget, so the pace cap cannot interfere.
-    constexpr Timing budgeted60{1.f / 30.f, 2.f, 1, 60, 1.f};
+    // The frame budget is validated as wall-clock seconds in [0, 1]. Zero is the
+    // full-computation value (recording, export, offline bake) and keeps the
+    // reference-rate normalization; an out-of-range value rejects the whole
+    // timing record and falls back to the legacy path, which is observable as
+    // the legacy one-step-per-record trajectory. The zero budget is +infinity,
+    // so the pace cap cannot interfere with either assertion.
+    constexpr Timing budgeted60{1.f / 30.f, 2.f, 1, 60};
     constexpr Timing badBudget60{1.f / 30.f, 2.f, 1, 60, 1.5f};
     Scene budgeted(api, bodies, states), badBudget(api, bodies, states);
-    budgeted.StepTimed(30, budgeted60, "step doubled records with a valid frame budget");
+    budgeted.StepTimed(30, budgeted60, "step doubled records with a zero (full computation) frame budget");
     badBudget.StepTimed(30, badBudget60, "step doubled records with an invalid frame budget");
     Check(deviation(reference.state[1], budgeted.state[1]) < 1e-4f,
-          "a valid frame budget keeps the normalized trajectory");
+          "a zero frame budget computes the normalized trajectory in full");
     Check(deviation(reference.state[1], badBudget.state[1]) > 1e-3f,
           "an out-of-range frame budget falls back to the legacy step path");
 }
