@@ -433,7 +433,7 @@ def _encode_intersection_allowance(group, spec, object_uuids):
     }
 
 
-def group_contact_lengths(group, scale: float = 1.0) -> tuple[float, float]:
+def group_contact_lengths(group, scale: float = 1.0, *, projected_proxy=None) -> tuple[float, float]:
     """``(contact gap, contact offset)`` of ``group``, times ``scale``.
 
     The one resolver for these two lengths: the encoder asks with the world
@@ -451,7 +451,7 @@ def group_contact_lengths(group, scale: float = 1.0) -> tuple[float, float]:
 
         return group.contact_gap * scale, sand_seeded_radius(group) * scale
     if group.use_group_bounding_box_diagonal:
-        bbox_diagonal = compute_group_bounding_box_diagonal(group) * scale
+        bbox_diagonal = compute_group_bounding_box_diagonal(group, projected_proxy=projected_proxy) * scale
         return (bbox_diagonal * group.contact_gap_rat,
                 bbox_diagonal * group.contact_offset_rat)
     return group.contact_gap * scale, group.contact_offset * scale
@@ -460,6 +460,8 @@ def group_contact_lengths(group, scale: float = 1.0) -> tuple[float, float]:
 def _encode_group_params(context, groups, state, fps, start_frame):
     """Encode per-group material parameters."""
     from ..uuid_registry import resolve_assigned
+    from .proxy_start import projection_lookup
+    projected_proxy = projection_lookup(context.scene)
     group_params = []
     for group in groups:
         for assigned in group.assigned_objects:
@@ -723,7 +725,7 @@ def _encode_group_params(context, groups, state, fps, start_frame):
         # World-space lengths, scaled like the geometry: the solver shrinks
         # the mesh by world_scaling on ingest (and collider thickness with it).
         contact_gap_value, contact_offset_value = group_contact_lengths(
-            group, state.world_scaling,
+            group, state.world_scaling, projected_proxy=projected_proxy,
         )
 
         # A tracked captured deformation streams the rest shape every frame and
@@ -1156,7 +1158,7 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         pin_config = _encode_pin_config(context, groups, state, fps, start_frame)
         ordered_pair_ids = []
         cross_stitch = _encode_cross_stitch(context, groups, ordered_pair_ids)
-        from .bones import encode_bones_steps
+        from .bones import encode_bones_steps, sample_prepared_bones_steps
         cone_restoring_joint_ids = set()
         mmd_automatic_channels = []
         options = dict(cone_restoring_joint_ids=cone_restoring_joint_ids,
@@ -1167,6 +1169,8 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
             from .bones import prepare_transport_bones
             fresh = prepare_transport_bones(context, state, fps, start_frame, **options)
             bone_data = bone_motion.consume(context, state, fresh)
+            if bone_data is None and fresh is not None:
+                bone_data = yield from sample_prepared_bones_steps(context, state, fps, start_frame, fresh)
         joint_curve_owners = _active_restoring_joint_owners(bone_data)
         multipliers = {bone.ppf_bone_physics.joint_uuid: float(bone.ppf_bone_physics.angular_restoring_multiplier)
                        for arm in scene.objects if arm.type == 'ARMATURE'
@@ -1232,6 +1236,15 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         "group": group_params,
         "pin_config": pin_config,
     }
+    from ..facade import communicator
+    mode_response = communicator._runner.current_mode_response()
+    from ..state import Phase
+    if state.animation_mode and communicator._engine.state.phase == Phase.ONLINE and not mode_response:
+        from ...i18n import pgettext_iface
+        raise ValueError(pgettext_iface("Waiting for solver mode capability from the current connection"))
+    mode_supported = mode_response.get("solver_mode_v1") is True
+    if mode_supported:
+        result["solver_mode"] = "animation" if state.animation_mode else "strict"
     if cross_stitch:
         result["cross_stitch"] = cross_stitch
     if dyn_param:
@@ -1278,11 +1291,11 @@ def _build_param_dict(context, **options):
     return finish_encode_steps(_build_param_dict_steps(context, **options))
 
 
-def encode_param_with_hash_steps(context):
+def encode_param_with_hash_steps(context, *, bone_motion=None):
     from ..bone_mass import producer_mass_transaction
     with producer_mass_transaction(context):
         from .cbor_encode import dumps_envelope
-        tree = yield from _build_param_dict_steps(context)
+        tree = yield from _build_param_dict_steps(context, bone_motion=bone_motion)
         encoded = dumps_envelope("Param", tree)
         return encoded, hashlib.sha256(encoded).hexdigest()
 

@@ -201,8 +201,8 @@ def compute_mesh_hash(context):
             # this, the encoder would happily ship the OLD cache after
             # an Armature tweak because the rest mesh is unchanged.
             if group.object_type == "STATIC" and obj.type == "MESH":
-                from ..pc2 import get_static_deform_cache
-                cache = get_static_deform_cache(obj)
+                from ..capture_provenance import load_for_export
+                cache = load_for_export(context.scene, obj, "STATIC")
                 if cache is not None:
                     from ..uuid_registry import get_or_create_object_uuid
                     obj_uuid = get_or_create_object_uuid(obj)
@@ -238,7 +238,7 @@ def compute_mesh_hash(context):
     return hash_data
 
 
-def compute_group_bounding_box_diagonal(group):
+def compute_group_bounding_box_diagonal(group, *, projected_proxy=None):
     """Compute the maximal diagonal length of the bounding box that encapsulates all objects in a group."""
     min_coord = None
     max_coord = None
@@ -253,7 +253,8 @@ def compute_group_bounding_box_diagonal(group):
         if not obj or obj.type not in ("MESH", "CURVE"):
             continue
 
-        world_mat = obj.matrix_world
+        placement = projected_proxy(obj) if projected_proxy is not None else None
+        world_mat = obj.matrix_world if placement is None else placement
 
         if obj.type == "CURVE":
             # Use Blender's bound_box which works for all object types
@@ -748,12 +749,14 @@ def _build_author_obj_data(context, *, persist_topology_hash: bool):
     # the upload is actually accepted. Stamping here would record a topology as
     # transferred even when the Transfer went on to fail in the parameter
     # stage, and the stale-topology warning would then never fire.
-    if persist_topology_hash:
-        state.set_pending_mesh_hash(compute_mesh_hash(context))
-
     data = []
     with evaluate_at_start_frame(context, state):
-        return (yield from _encode_obj_inner(context, scene, state, data))
+        encoded = yield from _encode_obj_inner(context, scene, state, data)
+    # Scene validated and populated its cold Static arrays, so this
+    # topology stamp does not independently read the same input.
+    if persist_topology_hash:
+        state.set_pending_mesh_hash(compute_mesh_hash(context))
+    return encoded
 
 
 def _refuse_degenerate_tessellation(context, scene, state):
@@ -921,6 +924,8 @@ def _encode_obj_inner(context, scene, state, data):
 
     # Track canonical meshes for deduplication: hash -> first object name
     canonical_meshes = {}
+    from .proxy_start import projection_lookup
+    projected_proxy = projection_lookup(scene)
 
     for group in iter_export_groups(scene):
         objects_info = []
@@ -930,7 +935,12 @@ def _encode_obj_inner(context, scene, state, data):
             from ..uuid_registry import resolve_assigned
             obj = resolve_assigned(assigned)
             assert obj is not None, f"Object {assigned.name} not found."
-            mat = world_matrix(obj)
+            proxy_start = projected_proxy(obj)
+            if proxy_start is None:
+                mat = world_matrix(obj)
+            else:
+                from ..transform import zup_to_yup
+                mat = zup_to_yup() @ proxy_start
 
             # For CURVE objects in ROD groups, sample in local space.
             # The "transform" field (full world_matrix) is sent separately
@@ -1068,15 +1078,10 @@ def _encode_obj_inner(context, scene, state, data):
                 # the depsgraph already composes parent/object fcurves
                 # and modifier deformation into the cache, so the rigid
                 # T/R/S path would double-count if both were emitted.
-                from ..pc2 import (
-                    get_static_deform_cache,
-                    has_static_deform_animation,
-                )
-                _has_sd_cache = (
-                    obj.type == "MESH" and has_static_deform_animation(obj)
-                )
-                if _has_sd_cache:
-                    cache = get_static_deform_cache(obj)
+                from ..capture_provenance import static_for_scene
+                cache = static_for_scene(context.scene, obj) if obj.type == "MESH" else None
+                _has_sd_cache = cache is not None
+                if cache is not None:
                     if cache is None or cache.shape[1] == 0 or cache.shape[0] == 0:
                         raise ValueError(
                             f"STATIC object '{obj.name}' in group "
@@ -1092,8 +1097,6 @@ def _encode_obj_inner(context, scene, state, data):
                             "last capture changed the topology; click "
                             "'Clear Cache' and re-run 'Capture Deformation'."
                         )
-                    from ..capture_provenance import validate_capture
-                    validate_capture(context.scene, obj, cache, "STATIC")
                     info["static_deform_animation"] = {
                         # Row i IS frame offset i (row 0 = pose at the resolved
                         # starting frame; ``_effective_frame_range`` anchors the
