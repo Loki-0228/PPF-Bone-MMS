@@ -14,6 +14,7 @@
 #include <numbers>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -28,7 +29,7 @@ struct Host {
     bool active = false;
     bool closing = false;
     uint16_t supportedMinor = 0;
-    std::array<uint16_t, 3> requestedMinor{};
+    std::array<uint16_t, 4> requestedMinor{};
     unsigned queries = 0;
     void* settingsUser = nullptr;
     const char* (MMS_CALL* settingsSchema)(void*) = nullptr;
@@ -36,7 +37,7 @@ struct Host {
 
     static MmsResult Query(void* context, MmsString name, uint32_t major, uint32_t minor, uint32_t size, void* out) {
         auto& host = *static_cast<Host*>(context);
-        Check(host.queries < host.requestedMinor.size(), "the plugin queries the backend service at most three times");
+        Check(host.queries < host.requestedMinor.size(), "the plugin queries the backend service at most four times");
         host.requestedMinor[host.queries++] = static_cast<uint16_t>(minor);
         if (std::string_view(name.data, name.bytes) != MMS_PHYSICS_BACKEND_SERVICE) return MMS_E_NOT_FOUND;
         if (major != 1 || minor > host.supportedMinor) return MMS_E_VERSION;
@@ -137,6 +138,33 @@ struct Timing {
     float frameBudgetSeconds = 0.f;
 };
 
+// One body's hull points for the service-1.5 extended scene. The points are
+// body-local and must stay alive for the create call only.
+struct HullDefinition {
+    uint32_t bodyIndex;
+    std::vector<float> points;
+};
+
+template<std::size_t N>
+MmsResult CreateMeshWorld(const MmsPhysicsSolverV1& api, const std::array<MmsPhysicsBodyV1, N>& bodies,
+                          const std::array<MmsPhysicsStateV1, N>& initial,
+                          std::span<const HullDefinition> hulls, MmsPhysicsWorld* out) {
+    std::vector<MmsPhysicsBodyHullV1> entries;
+    entries.reserve(hulls.size());
+    for (const auto& hull : hulls) {
+        entries.push_back({hull.bodyIndex, static_cast<uint32_t>(hull.points.size() / 3), hull.points.data()});
+    }
+    MmsPhysicsSceneV1_1 scene{};
+    scene.base = MmsPhysicsSceneV1{{sizeof(scene), 1, 1}, static_cast<uint32_t>(N), 0,
+        bodies.data(), initial.data(), nullptr};
+    scene.hullCount = static_cast<uint32_t>(entries.size());
+    scene.hulls = entries.data();
+    MmsPhysicsWorld world = nullptr;
+    const auto result = api.create(api.user, &scene.base, &world);
+    if (out) *out = world;
+    return result;
+}
+
 template<std::size_t N> struct Scene {
     const MmsPhysicsSolverV1& solver;
     std::array<MmsPhysicsStateV1, N> state;
@@ -148,6 +176,13 @@ template<std::size_t N> struct Scene {
         const MmsPhysicsSceneV1 scene{{sizeof(scene), 1, 0}, static_cast<uint32_t>(N), static_cast<uint32_t>(joints.size()),
             bodies.data(), state.data(), joints.data()};
         Check(api.create(api.user, &scene, &world) == MMS_OK && world, "create independent physics world");
+    }
+
+    Scene(const MmsPhysicsSolverV1& api, const std::array<MmsPhysicsBodyV1, N>& bodies,
+          const std::array<MmsPhysicsStateV1, N>& initial, std::span<const HullDefinition> hulls)
+        : solver(api), state(initial) {
+        Check(CreateMeshWorld(api, bodies, state, hulls, &world) == MMS_OK && world,
+              "create a mesh-hull physics world");
     }
 
     ~Scene() { solver.destroy(solver.user, world); }
@@ -646,6 +681,94 @@ void CheckEngineSettings(Host& host, const MmsPhysicsSolverV1& api) {
     Check(std::abs(runLegacy(5) - defaultTravel) < 1e-6f, "NULL settings restore the default substeps");
 }
 
+void CheckMeshHulls(const MmsPhysicsSolverV1& api) {
+    static_assert(sizeof(MmsPhysicsSceneV1_1) == 56 && offsetof(MmsPhysicsSceneV1_1, hullCount) == 40 &&
+        offsetof(MmsPhysicsSceneV1_1, hulls) == 48 && sizeof(MmsPhysicsBodyHullV1) == 16 &&
+        offsetof(MmsPhysicsBodyHullV1, points) == 8, "mesh hull scene layout");
+
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
+        Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    states[1].force[1] = -19.62f;
+
+    // A tall, narrow box cloud for the sphere body: its top vertex lies outside
+    // the primitive sphere of radius 0.5, so the rest height reveals which
+    // collision shape the world actually built.
+    const auto boxCloud = [] {
+        std::vector<float> points;
+        for (int x : {-1, 1}) {
+            for (int y : {-1, 1}) {
+                for (int z : {-1, 1}) points.insert(points.end(), {x * .2f, y * .6f, z * .2f});
+            }
+        }
+        return points;
+    }();
+    const HullDefinition boxHull{1, boxCloud};
+
+    Scene primitiveScene(api, bodies, states);
+    primitiveScene.Step(240);
+    const float primitiveRest = primitiveScene.state[1].world[13];
+    Check(std::abs(primitiveRest - .5f) < .05f, "the primitive sphere rests on the analytic plane");
+
+    Scene hullScene(api, bodies, states, std::span<const HullDefinition>(&boxHull, 1));
+    hullScene.Step(240);
+    const float hullRest = hullScene.state[1].world[13];
+    Check(hullRest > .55f && hullRest < .72f, "the mesh hull replaces the primitive collision shape");
+    Check(hullRest > primitiveRest + .05f,
+          "a hull vertex outside the primitive sphere changes the contact height");
+
+    // Degenerate clouds keep the primitive proxy.
+    const HullDefinition coincident{1, std::vector<float>(24, .1f)};
+    Scene coincidentScene(api, bodies, states, std::span<const HullDefinition>(&coincident, 1));
+    coincidentScene.Step(240);
+    Check(std::abs(coincidentScene.state[1].world[13] - primitiveRest) < .05f,
+          "a coincident hull cloud falls back to the primitive shape");
+    auto coplanarCloud = std::vector<float>{};
+    for (int x : {-1, 1}) {
+        for (int z : {-1, 1}) coplanarCloud.insert(coplanarCloud.end(), {x * .3f, .5f, z * .3f});
+    }
+    const HullDefinition coplanar{1, coplanarCloud};
+    Scene coplanarScene(api, bodies, states, std::span<const HullDefinition>(&coplanar, 1));
+    coplanarScene.Step(240);
+    Check(std::abs(coplanarScene.state[1].world[13] - primitiveRest) < .05f,
+          "a coplanar hull cloud falls back to the primitive shape");
+
+    // A plane body keeps its analytic shape even when a hull entry names it.
+    auto planeCloud = std::vector<float>{};
+    for (int x : {-1, 1}) {
+        for (int y : {-1, 1}) {
+            for (int z : {-1, 1}) planeCloud.insert(planeCloud.end(), {x * 5.f, y * 5.f, z * 5.f});
+        }
+    }
+    const std::array<HullDefinition, 2> withPlane{{{0, planeCloud}, {1, boxCloud}}};
+    Scene planeScene(api, bodies, states, std::span<const HullDefinition>(withPlane));
+    planeScene.Step(240);
+    Check(std::abs(planeScene.state[1].world[13] - hullRest) < .02f,
+          "a plane body keeps its analytic shape when a hull entry names it");
+
+    // The first entry for a body wins; later duplicates are ignored.
+    const HullDefinition duplicate{1, std::vector<float>(24, 0.f)};
+    const std::array<HullDefinition, 2> duplicates{{{1, boxCloud}, duplicate}};
+    Scene duplicateScene(api, bodies, states, std::span<const HullDefinition>(duplicates));
+    duplicateScene.Step(240);
+    Check(std::abs(duplicateScene.state[1].world[13] - hullRest) < .02f,
+          "the first hull entry for a body wins over later duplicates");
+
+    // Structural validation of the hull list.
+    MmsPhysicsWorld invalid = nullptr;
+    const HullDefinition badIndex{7, boxCloud};
+    Check(CreateMeshWorld(api, bodies, states, std::span<const HullDefinition>(&badIndex, 1), &invalid) ==
+          MMS_E_ARGUMENT && !invalid, "an out-of-range hull body index is rejected");
+    auto nonFiniteCloud = boxCloud;
+    nonFiniteCloud[0] = std::numeric_limits<float>::quiet_NaN();
+    const HullDefinition badPoint{1, nonFiniteCloud};
+    Check(CreateMeshWorld(api, bodies, states, std::span<const HullDefinition>(&badPoint, 1), &invalid) ==
+          MMS_E_ARGUMENT && !invalid, "non-finite hull points are rejected");
+    Check(CreateMeshWorld(api, bodies, states, {}, &invalid) == MMS_OK && invalid,
+          "an extended scene without hulls keeps the primitive shapes");
+    if (invalid) api.destroy(api.user, invalid);
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -663,9 +786,10 @@ int wmain(int argc, wchar_t** argv) {
     void* instance = nullptr;
     Check(plugin.create(&hostApi, nullptr, &instance) == MMS_OK && plugin.start(instance) == MMS_OK && host.active,
           "register and activate through the physics service");
-    Check(host.queries == 3 && host.requestedMinor[0] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
-          host.requestedMinor[1] == MMS_PHYSICS_BACKEND_TIMING_MINOR && host.requestedMinor[2] == 0,
-          "a 1.0 host is asked for 1.4 and 1.3 before the service falls back to 1.0");
+    Check(host.queries == 4 && host.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR &&
+          host.requestedMinor[1] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
+          host.requestedMinor[2] == MMS_PHYSICS_BACKEND_TIMING_MINOR && host.requestedMinor[3] == 0,
+          "a 1.0 host is asked for 1.5, 1.4 and 1.3 before the service falls back to 1.0");
     constexpr uint64_t implemented = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
         MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF;
     Check(host.solver.capabilities == implemented, "solver advertises implemented features");
@@ -691,9 +815,10 @@ int wmain(int argc, wchar_t** argv) {
     void* timedInstance = nullptr;
     Check(plugin.create(&timedApi, nullptr, &timedInstance) == MMS_OK && plugin.start(timedInstance) == MMS_OK &&
           timedHost.active, "register and activate on a 1.3 host");
-    Check(timedHost.queries == 2 && timedHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
-          timedHost.requestedMinor[1] == MMS_PHYSICS_BACKEND_TIMING_MINOR,
-          "a 1.3 host answers the timing query after the settings query");
+    Check(timedHost.queries == 3 && timedHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR &&
+          timedHost.requestedMinor[1] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
+          timedHost.requestedMinor[2] == MMS_PHYSICS_BACKEND_TIMING_MINOR,
+          "a 1.3 host answers the timing query after the mesh and settings queries");
     Check(timedHost.solver.capabilities == (implemented | MMS_PHYSICS_CAP_STEP_TIMING),
           "solver advertises step timing on a 1.3 host");
     CheckTiming(timedHost.solver);
@@ -708,9 +833,9 @@ int wmain(int argc, wchar_t** argv) {
     Check(plugin.create(&settingsApi, nullptr, &settingsInstance) == MMS_OK &&
           plugin.start(settingsInstance) == MMS_OK && settingsHost.active,
           "register and activate on a 1.4 host");
-    Check(settingsHost.queries == 1 &&
-          settingsHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR,
-          "a 1.4 host answers the settings query directly");
+    Check(settingsHost.queries == 2 && settingsHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR &&
+          settingsHost.requestedMinor[1] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR,
+          "a 1.4 host answers the settings query after the mesh query");
     Check(settingsHost.solver.capabilities ==
           (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS),
           "solver advertises step timing and engine settings on a 1.4 host");
@@ -719,6 +844,22 @@ int wmain(int argc, wchar_t** argv) {
           "unregister the settings solver when stopping");
     plugin.destroy(settingsInstance);
 
+    Host meshHost;
+    meshHost.supportedMinor = MMS_PHYSICS_BACKEND_MESH_MINOR;
+    MmsHostV1 meshApi{{sizeof(meshApi), 1, 0}, &meshHost, Host::Query};
+    void* meshInstance = nullptr;
+    Check(plugin.create(&meshApi, nullptr, &meshInstance) == MMS_OK && plugin.start(meshInstance) == MMS_OK &&
+          meshHost.active, "register and activate on a 1.5 host");
+    Check(meshHost.queries == 1 && meshHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR,
+          "a 1.5 host answers the mesh query directly");
+    Check(meshHost.solver.capabilities ==
+          (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS | MMS_PHYSICS_CAP_MESH_HULLS),
+          "solver advertises mesh hulls on a 1.5 host");
+    CheckMeshHulls(meshHost.solver);
+    Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
+          "unregister the mesh solver when stopping");
+    plugin.destroy(meshInstance);
+
     Check(FreeLibrary(module), "unload plugin DLL");
-    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings and unloading");
+    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls and unloading");
 }

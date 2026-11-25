@@ -260,6 +260,7 @@ struct Plugin {
     MmsHandle solver = 0;
     bool stepTiming = false;
     bool engineSettings = false;
+    bool meshHulls = false;
     EngineSettings settings;
 };
 
@@ -295,24 +296,30 @@ MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** 
         physics = {};
         return host->queryService(host->context, {id, sizeof(id) - 1}, 1, minor, sizeof(physics), &physics);
     };
-    // Prefer 1.4: it carries both the step-timing attributes and the engine
-    // settings table. A host that cannot answer it keeps the 1.3 timing path or
-    // the plain 1.0 registration.
-    auto result = query(MMS_PHYSICS_BACKEND_SETTINGS_MINOR);
-    bool engineSettings = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_SETTINGS_MINOR;
-    bool stepTiming = engineSettings;
-    if (!engineSettings) {
-        result = query(MMS_PHYSICS_BACKEND_TIMING_MINOR);
-        stepTiming = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_TIMING_MINOR;
-        if (!stepTiming) {
-            result = query(0);
-            if (result != MMS_OK) return result;
+    // Prefer 1.5 (mesh hulls): it also carries the 1.4 settings table and the
+    // 1.3 step-timing attributes. A host that cannot answer it keeps the best of
+    // the lower contracts, down to the plain 1.0 registration.
+    auto result = query(MMS_PHYSICS_BACKEND_MESH_MINOR);
+    bool meshHulls = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_MESH_MINOR;
+    bool engineSettings = meshHulls;
+    bool stepTiming = meshHulls;
+    if (!meshHulls) {
+        result = query(MMS_PHYSICS_BACKEND_SETTINGS_MINOR);
+        engineSettings = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_SETTINGS_MINOR;
+        stepTiming = engineSettings;
+        if (!engineSettings) {
+            result = query(MMS_PHYSICS_BACKEND_TIMING_MINOR);
+            stepTiming = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_TIMING_MINOR;
+            if (!stepTiming) {
+                result = query(0);
+                if (result != MMS_OK) return result;
+            }
         }
     }
     if (physics.h.size < sizeof(physics) || physics.h.major != 1) return MMS_E_VERSION;
     if (!physics.registerSolver || !physics.selectSolver || !physics.unregisterSolver) return MMS_E_ARGUMENT;
 
-    *out = new (std::nothrow) Plugin{physics, 0, stepTiming, engineSettings, EngineSettings{}};
+    *out = new (std::nothrow) Plugin{physics, 0, stepTiming, engineSettings, meshHulls, EngineSettings{}};
     return *out ? MMS_OK : MMS_E_MEMORY;
 }
 
@@ -320,11 +327,12 @@ MmsResult MMS_CALL Start(void* user) noexcept {
     auto& plugin = *static_cast<Plugin*>(user);
     auto& api = plugin.physics;
     if (plugin.solver) return api.selectSolver(api.context, plugin.solver);
-    // Step timing and engine settings are opt-in solver capabilities; neither is
-    // a scene requirement. Advertise only what the backend service answered.
+    // Step timing, engine settings and mesh hulls are opt-in solver capabilities;
+    // none is a scene requirement. Advertise only what the backend answered.
     const uint64_t capabilities = ppf::mms::capabilities |
         (plugin.stepTiming ? MMS_PHYSICS_CAP_STEP_TIMING : uint64_t{0}) |
-        (plugin.engineSettings ? MMS_PHYSICS_CAP_ENGINE_SETTINGS : uint64_t{0});
+        (plugin.engineSettings ? MMS_PHYSICS_CAP_ENGINE_SETTINGS : uint64_t{0}) |
+        (plugin.meshHulls ? MMS_PHYSICS_CAP_MESH_HULLS : uint64_t{0});
     void* const settings = &plugin.settings;
     const MmsPhysicsSolverV1 rigid{{sizeof(rigid), 1, 0}, capabilities, settings,
         ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};

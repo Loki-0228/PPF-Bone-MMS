@@ -3,8 +3,10 @@
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
 #include <BulletCollision/CollisionShapes/btStaticPlaneShape.h>
 
+#include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 
@@ -65,6 +67,61 @@ std::unique_ptr<btCollisionShape> BuildCollisionProxy(const MmsPhysicsBodyV1& bo
     hull->setMargin(0);
     hull->recalcLocalAabb();
     if (!hull->initializePolyhedralFeatures()) throw std::runtime_error("invalid rigid collision proxy");
+    return hull;
+}
+
+std::unique_ptr<btCollisionShape> BuildHullProxy(const float* points, uint32_t pointCount, float margin) {
+    if (!points || pointCount < 4) return nullptr;
+    // A hull needs a three-dimensional point cloud. Judge the rank from the
+    // covariance: coincident, collinear and coplanar clouds have a zero
+    // determinant relative to their own scale and fall back to the primitive.
+    constexpr btScalar coincidenceTolerance = 1e-5f;
+    constexpr btScalar rankTolerance = 1e-6f;
+    constexpr btScalar infinityValue = std::numeric_limits<btScalar>::infinity();
+    btVector3 minimum(infinityValue, infinityValue, infinityValue);
+    btVector3 maximum(-infinityValue, -infinityValue, -infinityValue);
+    btVector3 mean(0, 0, 0);
+    for (uint32_t i = 0; i < pointCount; ++i) {
+        const btVector3 point{points[i * 3], points[i * 3 + 1], points[i * 3 + 2]};
+        if (!std::isfinite(point.x()) || !std::isfinite(point.y()) || !std::isfinite(point.z())) return nullptr;
+        minimum.setMin(point);
+        maximum.setMax(point);
+        mean += point;
+    }
+    mean /= static_cast<btScalar>(pointCount);
+    if ((maximum - minimum).length() <= coincidenceTolerance) return nullptr;
+
+    btMatrix3x3 covariance(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    for (uint32_t i = 0; i < pointCount; ++i) {
+        const btVector3 offset{points[i * 3], points[i * 3 + 1], points[i * 3 + 2]};
+        const btVector3 delta = offset - mean;
+        covariance[0][0] += delta.x() * delta.x();
+        covariance[1][1] += delta.y() * delta.y();
+        covariance[2][2] += delta.z() * delta.z();
+        covariance[0][1] += delta.x() * delta.y();
+        covariance[0][2] += delta.x() * delta.z();
+        covariance[1][2] += delta.y() * delta.z();
+    }
+    const btScalar inverseCount = 1.f / static_cast<btScalar>(pointCount);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) covariance[row][column] *= inverseCount;
+    }
+    covariance[1][0] = covariance[0][1];
+    covariance[2][0] = covariance[0][2];
+    covariance[2][1] = covariance[1][2];
+    const btScalar trace = covariance[0][0] + covariance[1][1] + covariance[2][2];
+    const btScalar determinant = covariance.determinant();
+    if (!(trace > 0) || !std::isfinite(trace) || !std::isfinite(determinant)) return nullptr;
+    const btScalar isotropic = trace * trace * trace / 27.f;
+    if (!(isotropic > 0) || !std::isfinite(isotropic) || determinant <= isotropic * rankTolerance) return nullptr;
+
+    auto hull = std::make_unique<btConvexHullShape>();
+    for (uint32_t i = 0; i < pointCount; ++i) {
+        hull->addPoint({points[i * 3], points[i * 3 + 1], points[i * 3 + 2]}, false);
+    }
+    hull->setMargin(std::max(0.f, margin));
+    hull->recalcLocalAabb();
+    if (!hull->initializePolyhedralFeatures()) return nullptr;
     return hull;
 }
 

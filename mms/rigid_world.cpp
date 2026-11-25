@@ -17,6 +17,13 @@ namespace {
 
 constexpr float infinity = std::numeric_limits<float>::infinity();
 constexpr uint32_t maxTimingRate = 1000;
+constexpr uint32_t maxHullPoints = 65536;
+
+// One body's optional collision points from the service-1.5 scene extension.
+struct BodyHull {
+    const float* points = nullptr;
+    uint32_t pointCount = 0;
+};
 
 // Optional service-1.3 step attributes. The host marks such a step with
 // h.minor >= 1 and a size covering MmsPhysicsStepV1_1; the base fields keep
@@ -158,6 +165,34 @@ struct Body {
         } else {
             collision.setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT);
         }
+    }
+
+    void BuildHull(const BodyHull& hull) {
+        // The analytic plane is never replaced by host points.
+        if (definition.shape == MMS_PHYSICS_SHAPE_PLANE || !hull.points || hull.pointCount < 4) return;
+        std::unique_ptr<btCollisionShape> proxy;
+        try {
+            proxy = BuildHullProxy(hull.points, hull.pointCount, definition.margin);
+        } catch (...) {
+            return; // keep the primitive proxy when the host cloud cannot build a hull
+        }
+        if (!proxy) return;
+        // Contact width and CCD travel use the cloud's AABB: the feature is the
+        // thinnest half extent, the radius is the bounding-sphere radius around
+        // the body-local origin.
+        btVector3 minimum(infinity, infinity, infinity), maximum(-infinity, -infinity, -infinity);
+        float boundingRadius = 0.f;
+        for (uint32_t i = 0; i < hull.pointCount; ++i) {
+            const btVector3 point{hull.points[i * 3], hull.points[i * 3 + 1], hull.points[i * 3 + 2]};
+            minimum.setMin(point);
+            maximum.setMax(point);
+            boundingRadius = std::max(boundingRadius, point.length());
+        }
+        const btVector3 halfExtent = (maximum - minimum) * .5f;
+        feature = std::max(1e-4f, std::min({halfExtent.x(), halfExtent.y(), halfExtent.z()}));
+        radius = std::max(boundingRadius, 1e-4f);
+        shape = std::move(proxy);
+        collision.setCollisionShape(shape.get());
     }
 
     void Accelerate(const MmsPhysicsStateV1& state, float dt) {
@@ -320,7 +355,8 @@ AngularCoordinates ReadAngles(const btMatrix3x3& a, const btMatrix3x3& b) {
 
 class World {
 public:
-    explicit World(const MmsPhysicsSceneV1& scene, const EngineSettings* settings)
+    explicit World(const MmsPhysicsSceneV1& scene, const EngineSettings* settings,
+                   const std::vector<BodyHull>& hulls)
         : settings_(settings), bodies_(scene.bodyCount), result_(scene.bodyCount), filter_(bodies_),
           dispatcher_(&configuration_), collision_(&dispatcher_, &broadphase_, &configuration_) {
         joints_.reserve(scene.jointCount);
@@ -333,6 +369,7 @@ public:
         for (uint32_t i = 0; i < scene.bodyCount; ++i) {
             auto& body = bodies_[i];
             body.Initialize(scene.bodies[i], scene.initialStates[i], static_cast<int>(i));
+            body.BuildHull(hulls[i]);
             collision_.addCollisionObject(&body.collision, body.definition.collisionGroup, body.definition.collisionMask);
             smallestFeature_ = std::min(smallestFeature_, body.feature);
         }
@@ -559,11 +596,33 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
     if (!out) return MMS_E_ARGUMENT;
     *out = nullptr;
     if (!scene || scene->h.size < sizeof(*scene)) return MMS_E_ARGUMENT;
-    if (scene->h.major != 1 || scene->h.minor != 0) return MMS_E_VERSION;
+    if (scene->h.major != 1 || scene->h.minor > 1) return MMS_E_VERSION;
+    const bool meshScene = scene->h.minor >= 1;
+    if (meshScene && scene->h.size < sizeof(MmsPhysicsSceneV1_1)) return MMS_E_ARGUMENT;
     if (scene->bodyCount > std::numeric_limits<int>::max() ||
         (scene->bodyCount && (!scene->bodies || !scene->initialStates)) ||
         (scene->jointCount && !scene->joints)) return MMS_E_ARGUMENT;
     try {
+        // Optional service-1.5 hull list. The first entry for a body wins and
+        // later duplicates are ignored; the host owns the point arrays for this
+        // call only and the collision proxies copy what they need.
+        std::vector<BodyHull> hulls(scene->bodyCount);
+        if (meshScene) {
+            const auto& mesh = *reinterpret_cast<const MmsPhysicsSceneV1_1*>(scene);
+            if (mesh.hullCount && !mesh.hulls) return MMS_E_ARGUMENT;
+            std::vector<bool> assigned(scene->bodyCount, false);
+            for (uint32_t i = 0; i < mesh.hullCount; ++i) {
+                const auto& entry = mesh.hulls[i];
+                if (entry.bodyIndex >= scene->bodyCount || entry.pointCount > maxHullPoints ||
+                    (entry.pointCount && !entry.points)) return MMS_E_ARGUMENT;
+                if (assigned[entry.bodyIndex]) continue;
+                assigned[entry.bodyIndex] = true;
+                for (uint64_t axis = 0; axis < static_cast<uint64_t>(entry.pointCount) * 3; ++axis) {
+                    if (!std::isfinite(entry.points[axis])) return MMS_E_ARGUMENT;
+                }
+                hulls[entry.bodyIndex] = {entry.points, entry.pointCount};
+            }
+        }
         std::unordered_set<uint64_t> ids;
         for (uint32_t i = 0; i < scene->bodyCount; ++i) {
             const auto& body = scene->bodies[i];
@@ -574,7 +633,8 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
         for (uint32_t i = 0; i < scene->jointCount; ++i) {
             if (!ValidJoint(scene->joints[i], scene->bodyCount)) return MMS_E_ARGUMENT;
         }
-        *out = reinterpret_cast<MmsPhysicsWorld>(new World(*scene, static_cast<const EngineSettings*>(user)));
+        *out = reinterpret_cast<MmsPhysicsWorld>(
+            new World(*scene, static_cast<const EngineSettings*>(user), hulls));
         return MMS_OK;
     } catch (const std::bad_alloc&) {
         return MMS_E_MEMORY;

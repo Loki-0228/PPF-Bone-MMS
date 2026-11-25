@@ -1,6 +1,6 @@
 # MMS 物理后端
 
-`MmsPPFBone.dll` 是 Windows x64 原生插件。它通过 `mms.physics.backend` 服务接入 MMS，用 PPF 的 PDRD 算法求解刚性网格代理和关节。服务基础版本为 1.0；宿主提供 1.3 时插件可选消费步进时序属性，使物理轨迹不随播放帧率变化，并在实时播放/预览的重场景中按每步墙钟预算限制内部子步，避免拖动播放时钟。定帧录制、图片序列导出和离线烘焙走完整计算，不做实时降步。宿主提供 1.4 时插件还通过引擎设置表暴露计算设备和最大内部子步。已有 PMX 2.1 软体由 MMS 内置引擎求解，可与宿主同步的刚体碰撞。
+`MmsPPFBone.dll` 是 Windows x64 原生插件。它通过 `mms.physics.backend` 服务接入 MMS，用 PPF 的 PDRD 算法求解刚性网格代理和关节。服务基础版本为 1.0；宿主提供 1.3 时插件可选消费步进时序属性，使物理轨迹不随播放帧率变化，并在实时播放/预览的重场景中按每步墙钟预算限制内部子步，避免拖动播放时钟。定帧录制、图片序列导出和离线烘焙走完整计算，不做实时降步。宿主提供 1.4 时插件还通过引擎设置表暴露计算设备和最大内部子步；提供 1.5 时 `create` 可以接收宿主提供的网格凸包点云。已有 PMX 2.1 软体由 MMS 内置引擎求解，可与宿主同步的刚体碰撞。
 
 ## 构建和安装
 
@@ -18,7 +18,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 支持范围
 
-- 场景初始化时，从球、盒和 Y 轴胶囊生成闭合凸网格来表示原始刚体。球和胶囊使用多边形近似，地面保留解析平面。刚体的质量、惯量、骨骼驱动和碰撞组继续取自宿主。
+- 场景初始化时，从球、盒和 Y 轴胶囊生成闭合凸网格来表示原始刚体。球和胶囊使用多边形近似，地面保留解析平面；宿主提供网格凸包（服务 1.5）时改用宿主的点云。刚体的质量、惯量、骨骼驱动和碰撞组继续取自宿主。
 - 六自由度弹簧关节保留两端的局部坐标系、锁定轴、限位、弹簧、阻尼和平衡点。关节和网格接触在同一 PDRD 刚体自由度上求解。支持关节相连刚体的碰撞排除、摩擦和恢复系数。
 - BulletCollision 根据凸多面体生成接触点。插件调用 PPF 的 cubic 接触势能导数和 PDRD 刚体内核更新位姿和速度，MMS 负责把位姿写回骨骼。实时演算和烘焙使用同一个物理后端。该路径使用离散碰撞。
 - 含有当前 MMS ABI 尚未提供给插件的关节类型的场景，由 MMS 内置引擎处理。
@@ -29,9 +29,9 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 ### 服务协商与能力位
 
-- 插件启动时按 1.4、1.3、1.0 的顺序查询 `mms.physics.backend`。返回 minor >= 4 时使用 `MmsPhysicsSolverWithSettingsV1` 注册，头部为 `{sizeof(MmsPhysicsSolverWithSettingsV1), 1, 4}`，并置 `MMS_PHYSICS_CAP_STEP_TIMING`（`1 << 7`）与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS`（`1 << 8`）。
+- 插件启动时按 1.5、1.4、1.3、1.0 的顺序查询 `mms.physics.backend`。返回 minor >= 5 时额外声明 `MMS_PHYSICS_CAP_MESH_HULLS`（`1 << 9`）；返回 minor >= 4 时使用 `MmsPhysicsSolverWithSettingsV1` 注册，头部为 `{sizeof(MmsPhysicsSolverWithSettingsV1), 1, 4}`，并置 `MMS_PHYSICS_CAP_STEP_TIMING`（`1 << 7`）与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS`（`1 << 8`）。
 - 宿主只能回答 1.3 时沿用刚体注册表，头部 `{sizeof(MmsPhysicsSolverV1), 1, 0}`，只置时序能力位。1.0 宿主继续使用同一张刚体表，不声明可选能力。不探测 1.1 和 1.2：这两个版本没有定义时序或设置。
-- 两个能力位都只影响宿主与插件之间的可选契约，不是场景能力，也不改变 create 契约。
+- 三个能力位都只影响宿主与插件之间的可选契约，不是场景能力，也不改变 create 契约。
 
 ### 扩展步进记录
 
@@ -84,6 +84,7 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 ### 旧宿主与回退
 
 - 未查询到 1.3 的宿主不会收到扩展记录：插件不声明 `MMS_PHYSICS_CAP_STEP_TIMING`，step 记录仍为 `{48, 1, 0}`，子步仅由 travel 稳定性决定，其他行为与本版本之前相同。
+- 未查询到 1.5 的宿主不会收到扩展场景：create 仍传入 `MmsPhysicsSceneV1`（`{40, 1, 0}`），全部刚体使用原始形状代理。
 - 宿主声明 1.3 并传入扩展记录时，字段非法仍退回同一条旧路径。
 - 旧路径在播放帧率变化时轨迹不同：60 fps 播放的 `seconds = 1/30` 被当作一个内部步长积分，与 30 fps 播放的 1/60 步长不等价。
 
@@ -121,8 +122,33 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 - 非法 JSON、错误的类型或越界的 `maxSubsteps`：返回 `MMS_E_ARGUMENT`，同样不改动已保存值。
 - 未知键按 JSON 值跳过，便于宿主以后扩展 schema。
 
+## 网格凸包
+
+宿主提供 `mms.physics.backend` 1.5 且求解器声明 `MMS_PHYSICS_CAP_MESH_HULLS`（`1 << 9`）时，`create` 收到 `MmsPhysicsSceneV1_1`，头部为 `{56, 1, 1}`，基础字段与 `MmsPhysicsSceneV1` 相同，追加：
+
+| 字段 | 含义 |
+| --- | --- |
+| `hullCount` | 凸包条目数量。 |
+| `hulls` | `MmsPhysicsBodyHullV1` 数组，每项含 `bodyIndex`、`pointCount` 和 `points`。 |
+
+`points` 是刚体局部空间的 `pointCount * 3` 个 float，坐标系与场景初始状态的位姿一致；位姿本身仍来自宿主状态。数组只在 `create` 调用期间由宿主持有，插件不保存指针。
+
+### 凸包构建
+
+- 对每个条目建立 `btConvexHullShape`，顶点按宿主点云顺序加入，`margin` 取自刚体的 `MmsPhysicsBodyV1::margin`。
+- 接触宽度和 CCD 位移用的几何量改由点云 AABB 推导：`feature` 为最小半轴长（不小于 `1e-4`），`radius` 为相对刚体局部原点的包围球半径。
+- 平面刚体不使用点云，继续使用解析平面；指向平面的条目被忽略。
+- 以下情况退回该刚体原来的球/盒/胶囊代理：条目缺失、`pointCount < 4`、点云在容差内共点/共线/共面（协方差行列式相对自身尺度接近 0），或凸包构建失败。
+- 同一次 `create` 中同一个 `bodyIndex` 出现多次时，第一条生效，后续条目被忽略。
+
+### 校验
+
+`create` 对凸包列表做结构校验，任一失败返回 `MMS_E_ARGUMENT` 且不创建世界：`bodyIndex` 小于 `bodyCount`；`pointCount` 不超过 65536；`pointCount > 0` 时 `points` 非空；所有坐标有限。
+
+未声明该能力或宿主低于 1.5 时 `create` 仍收到 `MmsPhysicsSceneV1`（`{40, 1, 0}`），全部刚体使用原始形状代理，行为与之前版本一致。
+
 ## 测试
 
-`mms_ppf_smoke` 从构建产物加载真实 DLL，验证注册和卸载、独立世界、宿主位姿同步、网格接触和过滤、摩擦与反弹、线性与角度关节，以及受运动学刚体驱动的 12 刚体链。测试同时启动一个 1.3 宿主，断言注册的 capabilities 含 `MMS_PHYSICS_CAP_STEP_TIMING`，并用同一作者时长构造两种播放帧率：`timelineSpeed = 1` 时每步 1/60 秒、共 60 步，`timelineSpeed = 2` 时每步 1/30 秒、共 30 步。两种输入在有接触反弹的场景中终点位置与速度一致；不读取时序属性的旧记录在同一场景中偏差明显更大，但该对照不作为失败条件。实时预算的决策另用纯函数断言：`frameBudgetSeconds = 0`、负数和 NaN 时 `StepWallBudget` 返回 `+inf`（完整计算、无实时预算），`PacedSubsteps(+inf, …)` 夹紧到 `maxSubsteps`（默认 8）；正数帧预算与 `1 / stepRateHz` 取小；0.85 预算系数、向下取整、1..`maxSubsteps` 夹紧、无样本保留最大子步和 0.8/0.2 成本 EMA 一并覆盖，均不依赖墙钟。为避免调度抖动，归一比较使用 `frameBudgetSeconds = 0` 的完整计算路径，只检验参考率归一；实际帧预算边界由纯函数覆盖。时序路径还断言首个 timed step（无成本样本，带 8 ms 帧预算）与旧记录结果相同、`frameBudgetSeconds = 0` 时 timed 路径与旧记录逐步一致。非法扩展记录（含越界 `frameBudgetSeconds`）回退旧路径另做断言。全部旧记录（`{48, 1, 0}`）断言继续通过。测试最后启动一个 1.4 宿主：断言注册表的头部与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS` 能力位；schema 同时包含 `computeDevice` 与 `maxSubsteps`、CUDA 标记为不可用、子步上限范围 1..8；CPU 与 `maxSubsteps` 被接受并通过确定性场景的位置差验证 travel 上限与参考率归一截断；CUDA 返回 `MMS_E_UNSUPPORTED` 且保持旧值；NULL 与空字符串恢复默认；非法 JSON、错误类型和越界值返回 `MMS_E_ARGUMENT` 且不改动已保存值。
+`mms_ppf_smoke` 从构建产物加载真实 DLL，验证注册和卸载、独立世界、宿主位姿同步、网格接触和过滤、摩擦与反弹、线性与角度关节，以及受运动学刚体驱动的 12 刚体链。测试同时启动一个 1.3 宿主，断言注册的 capabilities 含 `MMS_PHYSICS_CAP_STEP_TIMING`，并用同一作者时长构造两种播放帧率：`timelineSpeed = 1` 时每步 1/60 秒、共 60 步，`timelineSpeed = 2` 时每步 1/30 秒、共 30 步。两种输入在有接触反弹的场景中终点位置与速度一致；不读取时序属性的旧记录在同一场景中偏差明显更大，但该对照不作为失败条件。实时预算的决策另用纯函数断言：`frameBudgetSeconds = 0`、负数和 NaN 时 `StepWallBudget` 返回 `+inf`（完整计算、无实时预算），`PacedSubsteps(+inf, …)` 夹紧到 `maxSubsteps`（默认 8）；正数帧预算与 `1 / stepRateHz` 取小；0.85 预算系数、向下取整、1..`maxSubsteps` 夹紧、无样本保留最大子步和 0.8/0.2 成本 EMA 一并覆盖，均不依赖墙钟。为避免调度抖动，归一比较使用 `frameBudgetSeconds = 0` 的完整计算路径，只检验参考率归一；实际帧预算边界由纯函数覆盖。时序路径还断言首个 timed step（无成本样本，带 8 ms 帧预算）与旧记录结果相同、`frameBudgetSeconds = 0` 时 timed 路径与旧记录逐步一致。非法扩展记录（含越界 `frameBudgetSeconds`）回退旧路径另做断言。全部旧记录（`{48, 1, 0}`）断言继续通过。测试最后启动一个 1.4 宿主：断言注册表的头部与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS` 能力位；schema 同时包含 `computeDevice` 与 `maxSubsteps`、CUDA 标记为不可用、子步上限范围 1..8；CPU 与 `maxSubsteps` 被接受并通过确定性场景的位置差验证 travel 上限与参考率归一截断；CUDA 返回 `MMS_E_UNSUPPORTED` 且保持旧值；NULL 与空字符串恢复默认；非法 JSON、错误类型和越界值返回 `MMS_E_ARGUMENT` 且不改动已保存值。最后启动一个 1.5 宿主：断言 `MMS_PHYSICS_CAP_MESH_HULLS` 能力位；扩展场景用高瘦盒点云替换球体代理，通过静止高度验证凸包生效；旧场景、共点云与共面云回退原始球代理；平面刚体即使收到条目仍保持解析平面；同一刚体的重复条目以第一条为准；越界 `bodyIndex` 与非有限坐标返回 `MMS_E_ARGUMENT`。
 
 用 MMS 加载原始 Sour Rin 的 187 个刚体和 273 个关节，验证 121 帧实时演算和物理烧录。另用带裙摆软体的版本验证 MMS 内置软体与 PPF-Bone 刚体共存。
