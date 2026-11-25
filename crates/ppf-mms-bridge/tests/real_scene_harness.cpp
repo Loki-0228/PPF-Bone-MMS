@@ -244,9 +244,9 @@ int main(int argc, char** argv) {
         if (!ok) {
             std::fprintf(stderr, "joint scene error: %s\n", last_error());
         }
-        // Install-only milestone: stepping a just-installed MMS joint still
-        // aborts inside the native soft-joint path (anchor/root wiring gap), so
-        // this harness proves create+install and leaves the first advance to the
+        // Install-only milestone: the first advance after install still hangs
+        // in the native soft-joint freeze path (PDRD anchor binding missing), so
+        // this harness proves create+install and leaves the advance to the
         // follow-up.
         if (joint_bridge) {
             destroy(joint_bridge);
