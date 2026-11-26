@@ -1,6 +1,7 @@
 #include "bridge_adapter.hpp"
 #include "ppf_mms_bridge.h"
 
+#include <algorithm>
 #include <array>
 #include <btBulletCollisionCommon.h>
 #include <BulletCollision/CollisionShapes/btShapeHull.h>
@@ -53,6 +54,44 @@ void QuaternionFromMatrix(const float* m,double* out){
     out[0]=x/length;out[1]=y/length;out[2]=z/length;out[3]=w/length;
 }
 
+// Body-local sample points for an analytic primitive. btShapeHull turns them
+// into a convex mesh, so spheres and capsules reach the bridge without a
+// hand-written triangulation.
+void PrimitivePoints(uint32_t shape,const float* size,std::vector<float>& out){
+    constexpr int kLat=12,kLon=24;
+    if(shape==MMS_PHYSICS_SHAPE_SPHERE){
+        const float radius=size[0];
+        for(int lat=0;lat<=kLat;++lat){
+            const float theta=float(lat)*3.14159265358979323846f/float(kLat);
+            const float y=std::cos(theta)*radius,ring=std::sin(theta)*radius;
+            for(int lon=0;lon<kLon;++lon){
+                const float phi=float(lon)*6.28318530717958647692f/float(kLon);
+                out.push_back(std::cos(phi)*ring);out.push_back(y);out.push_back(std::sin(phi)*ring);
+            }
+        }
+        return;
+    }
+    if(shape==MMS_PHYSICS_SHAPE_CAPSULE_Y){
+        const float radius=size[0],half=std::max(0.f,size[1]*.5f);
+        for(int lat=0;lat<=kLat/2;++lat){
+            const float theta=float(lat)*1.57079632679489661923f/float(kLat/2);
+            const float y=std::cos(theta)*radius,ring=std::sin(theta)*radius;
+            for(int lon=0;lon<kLon;++lon){
+                const float phi=float(lon)*6.28318530717958647692f/float(kLon);
+                out.push_back(std::cos(phi)*ring);out.push_back(y+half);out.push_back(std::sin(phi)*ring);
+            }
+        }
+        for(int lat=0;lat<=kLat/2;++lat){
+            const float theta=float(lat)*1.57079632679489661923f/float(kLat/2);
+            const float y=std::cos(theta)*radius,ring=std::sin(theta)*radius;
+            for(int lon=0;lon<kLon;++lon){
+                const float phi=float(lon)*6.28318530717958647692f/float(kLon);
+                out.push_back(std::cos(phi)*ring);out.push_back(-y-half);out.push_back(std::sin(phi)*ring);
+            }
+        }
+    }
+}
+
 void MatrixFromPose(const float* p,const float* q,float* out){
     const float x=q[0],y=q[1],z=q[2],w=q[3];
     out[0]=1-2*(y*y+z*z);out[1]=2*(x*y+z*w);out[2]=2*(x*z-y*w);out[3]=0;
@@ -70,10 +109,48 @@ struct BridgeWorld::Impl {
     std::vector<PpfMmsBodyDescV2> bodies;
     std::vector<PpfMmsCollisionPairV1> pairs;
     std::vector<PpfMmsJointSpring6DofV1> joints;
-    std::vector<uint32_t> kinematic_bodies;
+    // The bridge takes world-space vertices, so the solver's rest vectors already
+    // carry the initial orientation. A root pose is therefore a rigid delta from
+    // the initial frame: centre = delta * centroid_world, rotation = delta R.
+    struct KinematicRef {
+        uint32_t body=0;
+        float initial[16]{};         // M0, row major
+        float inverse_initial[16]{}; // M0^-1, row major
+        double centroid_world[3]{};
+    };
+    // The bridge reports each body's centroid, not its authored origin, so the
+    // local centroid offset is needed to rebuild the host transform on readback.
+    std::vector<std::array<float,3>> centroid_local;
+    std::vector<uint32_t> motions;
+    std::vector<KinematicRef> kinematic;
     std::vector<PpfMmsRootKeyV1> root_keys;
     std::vector<PpfMmsRootBodyV1> root_bodies;
+    uint32_t pinned_kinematic=0; // kinematic bodies the root channel cannot own
 };
+
+// Row-major inverse of a rigid transform (rotation orthonormal, translation p).
+void InvertRigid(const float* m,float* out){
+    for(int row=0;row<3;++row)
+        for(int column=0;column<3;++column)
+            out[4*row+column]=m[4*column+row];
+    for(int row=0;row<3;++row)
+        out[4*row+3]=-(out[4*row+0]*m[12]+out[4*row+1]*m[13]+out[4*row+2]*m[14]);
+    out[3]=out[7]=out[11]=0.f;out[15]=1.f;
+}
+
+void Multiply16(const float* a,const float* b,float* out){
+    for(int row=0;row<4;++row)
+        for(int column=0;column<4;++column){
+            float sum=0.f;
+            for(int k=0;k<4;++k)sum+=a[4*row+k]*b[4*k+column];
+            out[4*row+column]=sum;
+        }
+}
+
+void TransformPoint3(const float* m,const float* p,float* out){
+    for(int row=0;row<3;++row)
+        out[row]=m[4*row+0]*p[0]+m[4*row+1]*p[1]+m[4*row+2]*p[2]+m[4*row+3];
+}
 
 BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,std::string& error){
     if(scene.bodyCount==0||scene.bodyCount>4096){error="body count";return nullptr;}
@@ -82,10 +159,15 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
     w->impl_=new(std::nothrow) Impl; if(!w->impl_){delete w;return nullptr;}
     auto& d=*w->impl_; d.body_count=scene.bodyCount;
     d.vertices.resize(scene.bodyCount);d.indices.resize(scene.bodyCount);d.bodies.resize(scene.bodyCount);
+    d.centroid_local.resize(scene.bodyCount);
+    d.motions.resize(scene.bodyCount);
+    for(uint32_t i=0;i<scene.bodyCount;++i)d.motions[i]=scene.bodies[i].motion;
     for(uint32_t i=0;i<scene.bodyCount;++i){
         const auto& body=scene.bodies[i];const auto& st=scene.initialStates[i];
         if(body.motion>MMS_PHYSICS_MOTION_KINEMATIC){error="body motion";delete w;return nullptr;}
-        if(!Finite16(st.world)||!std::isfinite(body.mass)||!(body.mass>0)){error="state/mass";delete w;return nullptr;}
+        if(!Finite16(st.world)){error="state/world";delete w;return nullptr;}
+        if(body.motion==MMS_PHYSICS_MOTION_DYNAMIC&&(!std::isfinite(body.mass)||!(body.mass>0))){error="state/mass";delete w;return nullptr;}
+        const float bodyMass=body.motion==MMS_PHYSICS_MOTION_DYNAMIC?body.mass:1.f;
         std::vector<float> world_points;
         std::vector<uint32_t> tris;
         const MmsPhysicsBodyHullV1* hull=nullptr;
@@ -105,35 +187,92 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
             }
             tris.assign(hi,hi+hullMesh.numIndices());
         }else{
-            if(body.shape!=MMS_PHYSICS_SHAPE_BOX){error="only box bodies without hull";delete w;return nullptr;}
-            if(!Finite3(body.size)||body.size[0]<=0||body.size[1]<=0||body.size[2]<=0){error="box size";delete w;return nullptr;}
-            std::array<float,24> box;BoxVertices(body.size[0],body.size[1],body.size[2],st.world,box);
-            world_points.assign(box.begin(),box.end());
-            tris.resize(36);for(uint32_t t=0;t<12;++t)for(uint32_t k=0;k<3;++k)tris[3*t+k]=kTriangles[t][k];
+            std::vector<float> local;
+            if(body.shape==MMS_PHYSICS_SHAPE_PLANE){
+                // An MMS plane is unbounded and carries its normal in plane[4],
+                // so the size check does not apply. The bridge only takes closed
+                // meshes: represent it as a large slab under the same transform.
+                // Keep the slab under the plane surface: a thick slab would start
+                // the step already overlapping every body resting on it, which the
+                // conservative CCD refuses.
+                constexpr float kHalf=25.f,kThickness=.05f;
+                std::array<float,24> box;BoxVertices(kHalf,kThickness,kHalf,st.world,box);
+                for(int v=0;v<8;++v)
+                    for(int axis=0;axis<3;++axis)
+                        box[3*v+axis]-=kThickness*st.world[4+axis];
+                world_points.assign(box.begin(),box.end());
+                tris.resize(36);for(uint32_t t=0;t<12;++t)for(uint32_t k=0;k<3;++k)tris[3*t+k]=kTriangles[t][k];
+            }else if(!Finite3(body.size)||body.size[0]<=0){
+                error="primitive size";delete w;return nullptr;
+            }else if(body.shape==MMS_PHYSICS_SHAPE_BOX){
+                if(body.size[1]<=0||body.size[2]<=0){error="box size";delete w;return nullptr;}
+                std::array<float,24> box;BoxVertices(body.size[0],body.size[1],body.size[2],st.world,box);
+                world_points.assign(box.begin(),box.end());
+                tris.resize(36);for(uint32_t t=0;t<12;++t)for(uint32_t k=0;k<3;++k)tris[3*t+k]=kTriangles[t][k];
+            }else{
+                PrimitivePoints(body.shape,body.size,local);
+                if(local.size()<12){error="primitive points";delete w;return nullptr;}
+                btConvexHullShape shape(reinterpret_cast<const btScalar*>(local.data()),static_cast<int>(local.size()/3),3*sizeof(float));
+                btShapeHull hullMesh(&shape);
+                if(!hullMesh.buildHull(0.f)||hullMesh.numVertices()<4||hullMesh.numIndices()<12){error="primitive hull";delete w;return nullptr;}
+                const btVector3* hv=hullMesh.getVertexPointer();
+                const unsigned* hi=hullMesh.getIndexPointer();
+                world_points.resize(3*hullMesh.numVertices());
+                for(int v=0;v<hullMesh.numVertices();++v){
+                    const btVector3& q=hv[v];
+                    world_points[3*v+0]=st.world[0]*q.x()+st.world[4]*q.y()+st.world[8]*q.z()+st.world[12];
+                    world_points[3*v+1]=st.world[1]*q.x()+st.world[5]*q.y()+st.world[9]*q.z()+st.world[13];
+                    world_points[3*v+2]=st.world[2]*q.x()+st.world[6]*q.y()+st.world[10]*q.z()+st.world[14];
+                }
+                tris.assign(hi,hi+hullMesh.numIndices());
+            }
         }
         d.vertices[i]=std::move(world_points);d.indices[i]=std::move(tris);
         const uint32_t vertexCount=static_cast<uint32_t>(d.vertices[i].size()/3);
         const uint32_t triangleCount=static_cast<uint32_t>(d.indices[i].size()/3);
         if(vertexCount<4||triangleCount<4){error="hull too small";delete w;return nullptr;}
         for(uint32_t index:d.indices[i])if(index>=vertexCount){error="hull index out of range";delete w;return nullptr;}
-        float volume=hull?1.f:8.f*body.size[0]*body.size[1]*body.size[2];
-        if(hull){
-            float signedVolume=0.f;
-            for(uint32_t t=0;t<triangleCount;++t){
-                const uint32_t a=d.indices[i][3*t],b=d.indices[i][3*t+1],c=d.indices[i][3*t+2];
-                const float* pa=&d.vertices[i][3*a];const float* pb=&d.vertices[i][3*b];const float* pc=&d.vertices[i][3*c];
-                signedVolume+=pa[0]*(pb[1]*pc[2]-pb[2]*pc[1])-pa[1]*(pb[0]*pc[2]-pb[2]*pc[0])+pa[2]*(pb[0]*pc[1]-pb[1]*pc[0]);
-            }
-            volume=std::fabs(signedVolume)/6.f;
-            if(!(volume>1e-12f)){error="hull volume";delete w;return nullptr;}
+        float signedVolume=0.f;
+        for(uint32_t t=0;t<triangleCount;++t){
+            const uint32_t a=d.indices[i][3*t],b=d.indices[i][3*t+1],c=d.indices[i][3*t+2];
+            const float* pa=&d.vertices[i][3*a];const float* pb=&d.vertices[i][3*b];const float* pc=&d.vertices[i][3*c];
+            signedVolume+=pa[0]*(pb[1]*pc[2]-pb[2]*pc[1])-pa[1]*(pb[0]*pc[2]-pb[2]*pc[0])+pa[2]*(pb[0]*pc[1]-pb[1]*pc[0]);
+        }
+        const float volume=std::fabs(signedVolume)/6.f;
+        if(!(volume>1e-12f)){error="body volume";delete w;return nullptr;}
+        // The bridge root channel requires a FREE body that is the enabled parent
+        // of a known joint. A kinematic body outside that domain stays pinned at
+        // its initial pose instead of being root-driven.
+        bool rootEligible=false;
+        if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC){
+            for(uint32_t j=0;j<scene.jointCount;++j)
+                if(scene.joints[j].bodyA==i&&scene.joints[j].disableLinkedCollision==0){rootEligible=true;break;}
         }
         auto& desc=d.bodies[i];std::memset(&desc,0,sizeof(desc));
         desc.header_size=sizeof(desc);desc.version=1;desc.body_id=i;
-        desc.kind=body.motion==MMS_PHYSICS_MOTION_DYNAMIC?0u:(body.motion==MMS_PHYSICS_MOTION_STATIC?1u:2u);
-        if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC)d.kinematic_bodies.push_back(i);
+        // A root-driven kinematic body must be a free PDRD row so the root install
+        // can own it; a kinematic body without a parent joint keeps the static pin.
+        desc.kind=(body.motion==MMS_PHYSICS_MOTION_STATIC||(body.motion==MMS_PHYSICS_MOTION_KINEMATIC&&!rootEligible))?1u:0u;
+        // World centroid and its body-local offset, used for both the root
+        // channel (centroid pose) and readback (origin = centroid - R * offset).
+        float inverseWorld[16];InvertRigid(st.world,inverseWorld);
+        float worldCentroid[3]={0.f,0.f,0.f};
+        for(uint32_t v=0;v<vertexCount;++v)
+            for(int axis=0;axis<3;++axis)worldCentroid[axis]+=d.vertices[i][3*v+axis];
+        for(int axis=0;axis<3;++axis)worldCentroid[axis]/=float(vertexCount);
+        TransformPoint3(inverseWorld,worldCentroid,d.centroid_local[i].data());
+        if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC&&rootEligible){
+            Impl::KinematicRef ref;ref.body=i;
+            for(int axis=0;axis<3;++axis)ref.centroid_world[axis]=double(worldCentroid[axis]);
+            std::memcpy(ref.initial,st.world,sizeof(ref.initial));
+            std::memcpy(ref.inverse_initial,inverseWorld,sizeof(ref.inverse_initial));
+            d.kinematic.push_back(ref);
+        }else if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC){
+            ++d.pinned_kinematic;
+        }
         desc.vertex_count=vertexCount;desc.triangle_count=triangleCount;desc.tetrahedron_count=0;
         desc.vertices=d.vertices[i].data();desc.triangles=d.indices[i].data();desc.tetrahedra=nullptr;
-        desc.density=body.mass/volume;desc.volume=volume;
+        desc.density=bodyMass/volume;desc.volume=volume;
     }
     d.joints.resize(scene.jointCount);
     for(uint32_t j=0;j<scene.jointCount;++j){
@@ -141,7 +280,21 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         if(src.bodyA>=scene.bodyCount||src.bodyB>=scene.bodyCount||src.bodyA==src.bodyB){error="joint body";delete w;return nullptr;}
         auto& dst=d.joints[j];std::memset(&dst,0,sizeof(dst));
         dst.header_size=sizeof(dst);dst.version=1;dst.body_a=src.bodyA;dst.body_b=src.bodyB;
-        const auto kindOf=[&](uint32_t b){const auto m=scene.bodies[b].motion;return m==MMS_PHYSICS_MOTION_STATIC?1u:(m==MMS_PHYSICS_MOTION_KINEMATIC?2u:0u);};
+        // The solver's joint record only distinguishes dynamic (0) from a pinned
+        // static root (1). A kinematic body is root-driven and pinned the same
+        // way, so it maps to 1; WORLD (2) is refused by the joint wire.
+        // Only a truly static body is a pinned joint endpoint. A kinematic body
+        // stays a free PDRD row so the root channel can own it; declaring it a
+        // static root here would make the joint install lock it.
+        const auto kindOf=[&](uint32_t b){
+            const auto motion=scene.bodies[b].motion;
+            if(motion==MMS_PHYSICS_MOTION_STATIC)return 1u;
+            if(motion==MMS_PHYSICS_MOTION_KINEMATIC){
+                for(const auto& ref:d.kinematic)if(ref.body==b)return 0u; // root-owned stays free
+                return 1u; // pinned at the initial pose
+            }
+            return 0u;
+        };
         dst.body_a_kind=kindOf(src.bodyA);dst.body_b_kind=kindOf(src.bodyB);
         dst.flags=1u|4u;
         if(!src.disableLinkedCollision)dst.flags|=2u;
@@ -167,19 +320,26 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
     desc.world_scaling=1.f;desc.frame_dt=1.f/60.f;desc.fps=60.0;
     const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.empty()?nullptr:d.pairs.data(),static_cast<uint32_t>(d.pairs.size()),&d.bridge);
     if(status!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"create failed";delete w;return nullptr;}
-    if(!d.kinematic_bodies.empty()){
-        d.root_keys.resize(d.kinematic_bodies.size());
-        d.root_bodies.resize(d.kinematic_bodies.size());
-        for(std::size_t k=0;k<d.kinematic_bodies.size();++k){
-            const uint32_t bodyIndex=d.kinematic_bodies[k];
-            const auto& st=scene.initialStates[bodyIndex];
-            auto& key=d.root_keys[k];std::memset(&key,0,sizeof(key));
-            key.time_s=0.0;
-            key.center_world_m[0]=st.world[12];key.center_world_m[1]=st.world[13];key.center_world_m[2]=st.world[14];
-            QuaternionFromMatrix(st.world,key.rotation_world_wxyz);
+    if(!d.kinematic.empty()){
+        // The root wire wants at least two keys for a kinematic body even when
+        // the pose only arrives later through the per-step update, so seed a
+        // hold pair at the initial pose.
+        d.root_keys.resize(2*d.kinematic.size());
+        d.root_bodies.resize(d.kinematic.size());
+        for(std::size_t k=0;k<d.kinematic.size();++k){
+            const auto& ref=d.kinematic[k];
+            // Delta is identity at t=0, so the seeded pose is the rest centroid
+            // with an identity rotation (rest vectors already hold orientation).
+            const double identity[4]={1.0,0.0,0.0,0.0};
+            for(int slot=0;slot<2;++slot){
+                auto& key=d.root_keys[2*k+slot];std::memset(&key,0,sizeof(key));
+                key.time_s=slot==0?0.0:1.0;
+                for(int axis=0;axis<3;++axis)key.center_world_m[axis]=ref.centroid_world[axis];
+                std::memcpy(key.rotation_world_wxyz,identity,sizeof(identity));
+            }
             auto& rb=d.root_bodies[k];std::memset(&rb,0,sizeof(rb));
-            rb.header_size=sizeof(rb);rb.version=1;rb.body_id=bodyIndex;rb.mode=1;
-            rb.key_count=1;rb.keys=&d.root_keys[k];rb.control_count=0;rb.controls=nullptr;
+            rb.header_size=sizeof(rb);rb.version=1;rb.body_id=ref.body;rb.mode=1;
+            rb.key_count=2;rb.keys=&d.root_keys[2*k];rb.control_count=0;rb.controls=nullptr;
         }
         PpfMmsRootMotionSetV1 set{};set.header_size=sizeof(set);set.version=1;set.body_controls=0;
         set.body_count=static_cast<uint32_t>(d.root_bodies.size());set.bodies=d.root_bodies.data();
@@ -196,7 +356,12 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
     std::vector<PpfMmsBodyOutput> out(impl_->body_count);
     for(uint32_t i=0;i<impl_->body_count;++i){
         auto& p=in[i];std::memset(&p,0,sizeof(p));p.index=i;
-        if(Finite3(step.input[i].linearVelocity)&&Finite3(step.input[i].angularVelocity)){
+        // The solver refuses ANY explicit velocity/force override while a root is
+        // installed, not just for the root bodies. With roots present the step is
+        // therefore pure solver physics: host velocities and forces are advisory
+        // and are not forwarded. Scenes without roots keep the override channel.
+        const bool rootsActive=!impl_->kinematic.empty();
+        if(!rootsActive&&Finite3(step.input[i].linearVelocity)&&Finite3(step.input[i].angularVelocity)){
             p.flags=PPF_MMS_INPUT_VELOCITY;
             std::memcpy(p.linear_velocity,step.input[i].linearVelocity,sizeof(p.linear_velocity));
             if(Finite3(step.input[i].force)&&(step.input[i].force[0]!=0.f||step.input[i].force[1]!=0.f||step.input[i].force[2]!=0.f)){
@@ -206,14 +371,18 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
         }
     }
     std::vector<PpfMmsRootPoseUpdateV1> updates;
-    updates.reserve(impl_->kinematic_bodies.size());
-    for(uint32_t bodyIndex:impl_->kinematic_bodies){
-        const auto& world=step.input[bodyIndex].world;
+    updates.reserve(impl_->kinematic.size());
+    for(const auto& ref:impl_->kinematic){
+        const auto& world=step.input[ref.body].world;
         if(!Finite16(world))return MMS_E_ARGUMENT;
+        // The bridge poses are rigid deltas from the created frame: delta = M * M0^-1.
+        float delta[16];Multiply16(world,ref.inverse_initial,delta);
+        const float centroid[3]={float(ref.centroid_world[0]),float(ref.centroid_world[1]),float(ref.centroid_world[2])};
+        float center[3];TransformPoint3(delta,centroid,center);
         PpfMmsRootPoseUpdateV1 update{};std::memset(&update,0,sizeof(update));
-        update.header_size=sizeof(update);update.version=1;update.body_id=bodyIndex;
-        update.center_world_m[0]=world[12];update.center_world_m[1]=world[13];update.center_world_m[2]=world[14];
-        QuaternionFromMatrix(world,update.rotation_world_wxyz);
+        update.header_size=sizeof(update);update.version=1;update.body_id=ref.body;
+        for(int axis=0;axis<3;++axis)update.center_world_m[axis]=double(center[axis]);
+        QuaternionFromMatrix(delta,update.rotation_world_wxyz);
         updates.push_back(update);
     }
     if(!updates.empty()){
@@ -222,12 +391,32 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
     }
     PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();si.dt=step.seconds>0?step.seconds:1.f/60.f;
     PpfMmsStepOutput so{};so.body_count=impl_->body_count;so.outputs=out.data();
-    if(ppf_mms_step(impl_->bridge,&si,&so)!=PPF_MMS_STATUS_OK)return MMS_E_FAILED;
+    const int32_t stepStatus=ppf_mms_step(impl_->bridge,&si,&so);
+    if(stepStatus!=PPF_MMS_STATUS_OK){
+        if(getenv("MMS_PPF_DIAG"))
+            std::fprintf(stderr,"MMS_PPF_DIAG step failed status=%d err=%s\n",
+                         int(stepStatus),ppf_mms_last_error()?ppf_mms_last_error():"(none)");
+        return MMS_E_FAILED;
+    }
     for(uint32_t i=0;i<impl_->body_count;++i){
         auto& dst=step.output[i];
+        dst.id=step.input[i].id;
         std::memcpy(dst.linearVelocity,out[i].linear_velocity,sizeof(dst.linearVelocity));
         std::memcpy(dst.angularVelocity,out[i].angular_velocity,sizeof(dst.angularVelocity));
-        MatrixFromPose(out[i].position,out[i].quaternion,dst.world);
+        if(impl_->motions[i]!=MMS_PHYSICS_MOTION_DYNAMIC){
+            // The host requires a non-dynamic body to keep the pose it passed in,
+            // so static and kinematic bodies echo the host frame and only the
+            // dynamic ones take the solver's centroid result.
+            std::memcpy(dst.world,step.input[i].world,sizeof(dst.world));
+        }else{
+            // The bridge reports every body as (centroid, rotation). The host frame
+            // is the authored origin, so subtract the rotated body-local centroid.
+            float world[16];MatrixFromPose(out[i].position,out[i].quaternion,world);
+            float offset[3];TransformPoint3(world,impl_->centroid_local[i].data(),offset);
+            world[12]-=offset[0];world[13]-=offset[1];world[14]-=offset[2];
+            std::memcpy(dst.world,world,sizeof(world));
+        }
+
         dst.force[0]=dst.force[1]=dst.force[2]=0;dst.torque[0]=dst.torque[1]=dst.torque[2]=0;
     }
     return MMS_OK;
