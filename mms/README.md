@@ -206,6 +206,16 @@ adapter 在创建时用 GJK + EPA 穿透求解器在世界坐标凸包上测一�
 
 默认仍走本地求解器；场景不支持、桥缺失或桥返回失败时打印 `MMS_PPF_BRIDGE fallback: <原因>` 到 stderr 并回退。要达到实时，需要换 CUDA 后端或压低 dispatch 数量，二者都还没做。
 
+### 怎么选中上游求解器
+
+引擎设置（服务 1.4）里有 `solver` 一项：`local`（默认，内置 Bullet/PDRD）或 `upstream`（完整 PPF 求解器）。设置面板改完即生效，下一次创建世界时按新值选路。
+
+环境变量 `MMS_PPF_BRIDGE=1` 仍然强制上游，A/B 与诊断照旧可用。两者是「或」的关系。
+
+宿主把每引擎的设置持久化在 `data/settings.json` 的 `physicsEngineSettings` 段，按引擎显示名（本插件是 `PPF-Bone`）分键，并在首次建世界前回放。
+
+实测（不设任何环境变量，只把 `{"solver":"upstream"}` 写进持久化设置）：桥接报告 `MMS_PPF_BRIDGE active` 两次、5 次 advance、无 CG 失败、无宿主拒绝；把这段设置去掉再跑，桥接报告 0 次，仍走本地求解器。
+
 CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER/EXIT`）现在只在设置 `PPF_CPU_TRACE=1` 时输出：这些行每次派发要写 4 至 5 行 stderr，而一步有 21 万次派发，打开时会把单步从 1 至 3 秒拖到 5 至 20 秒。
 
 ## 诊断（默认关闭）
