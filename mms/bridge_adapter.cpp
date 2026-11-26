@@ -1,0 +1,108 @@
+#include "bridge_adapter.hpp"
+#include "ppf_mms_bridge.h"
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace ppf::mms {
+namespace {
+constexpr std::array<std::array<uint32_t,3>,12> kTriangles{{
+    {{0,2,1}},{{0,3,2}},{{4,5,6}},{{4,6,7}},{{0,1,5}},{{0,5,4}},
+    {{1,2,6}},{{1,6,5}},{{2,3,7}},{{2,7,6}},{{3,0,4}},{{3,4,7}}
+}};
+
+bool Finite3(const float* v){return std::isfinite(v[0])&&std::isfinite(v[1])&&std::isfinite(v[2]);}
+bool Finite16(const float* m){for(int i=0;i<16;++i)if(!std::isfinite(m[i]))return false;return true;}
+
+void BoxVertices(float hx,float hy,float hz,const float* world,std::array<float,24>& out){
+    const float local[8][3]={{-hx,-hy,-hz},{hx,-hy,-hz},{hx,hy,-hz},{-hx,hy,-hz},
+                             {-hx,-hy,hz},{hx,-hy,hz},{hx,hy,hz},{-hx,hy,hz}};
+    for(int i=0;i<8;++i){
+        const float x=local[i][0],y=local[i][1],z=local[i][2];
+        out[3*i+0]=world[0]*x+world[4]*y+world[8]*z+world[12];
+        out[3*i+1]=world[1]*x+world[5]*y+world[9]*z+world[13];
+        out[3*i+2]=world[2]*x+world[6]*y+world[10]*z+world[14];
+    }
+}
+
+void MatrixFromPose(const float* p,const float* q,float* out){
+    const float x=q[0],y=q[1],z=q[2],w=q[3];
+    out[0]=1-2*(y*y+z*z);out[1]=2*(x*y+z*w);out[2]=2*(x*z-y*w);out[3]=0;
+    out[4]=2*(x*y-z*w);out[5]=1-2*(x*x+z*z);out[6]=2*(y*z+x*w);out[7]=0;
+    out[8]=2*(x*z+y*w);out[9]=2*(y*z-x*w);out[10]=1-2*(x*x+y*y);out[11]=0;
+    out[12]=p[0];out[13]=p[1];out[14]=p[2];out[15]=1;
+}
+} // namespace
+
+struct BridgeWorld::Impl {
+    PpfMmsBridge* bridge=nullptr;
+    uint32_t body_count=0;
+    std::vector<std::array<float,24>> vertices;
+    std::vector<std::array<uint32_t,36>> indices;
+    std::vector<PpfMmsBodyDescV2> bodies;
+    std::vector<PpfMmsCollisionPairV1> pairs;
+};
+
+BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,std::string& error){
+    if(scene.bodyCount==0||scene.bodyCount>4096){error="body count";return nullptr;}
+    if(!scene.bodies||!scene.initialStates){error="missing bodies/states";return nullptr;}
+    if(scene.jointCount){error="joints are not in the box milestone";return nullptr;}
+    if(mesh&&mesh->hullCount){error="hulls are not in the box milestone";return nullptr;}
+    auto* w=new(std::nothrow) BridgeWorld; if(!w)return nullptr;
+    w->impl_=new(std::nothrow) Impl; if(!w->impl_){delete w;return nullptr;}
+    auto& d=*w->impl_; d.body_count=scene.bodyCount;
+    d.vertices.resize(scene.bodyCount);d.indices.resize(scene.bodyCount);d.bodies.resize(scene.bodyCount);
+    for(uint32_t i=0;i<scene.bodyCount;++i){
+        const auto& body=scene.bodies[i];const auto& st=scene.initialStates[i];
+        if(body.shape!=MMS_PHYSICS_SHAPE_BOX||body.motion>MMS_PHYSICS_MOTION_KINEMATIC){error="only box bodies";delete w;return nullptr;}
+        if(!Finite3(body.size)||body.size[0]<=0||body.size[1]<=0||body.size[2]<=0){error="box size";delete w;return nullptr;}
+        if(!Finite16(st.world)||!std::isfinite(body.mass)||!(body.mass>0)){error="state/mass";delete w;return nullptr;}
+        BoxVertices(body.size[0],body.size[1],body.size[2],st.world,d.vertices[i]);
+        for(uint32_t t=0;t<12;++t)for(uint32_t k=0;k<3;++k)d.indices[i][3*t+k]=kTriangles[t][k];
+        const float volume=8.f*body.size[0]*body.size[1]*body.size[2];
+        auto& desc=d.bodies[i];std::memset(&desc,0,sizeof(desc));
+        desc.header_size=sizeof(desc);desc.version=1;desc.body_id=i;
+        desc.kind=body.motion==MMS_PHYSICS_MOTION_DYNAMIC?0u:(body.motion==MMS_PHYSICS_MOTION_STATIC?1u:2u);
+        desc.vertex_count=8;desc.triangle_count=12;desc.tetrahedron_count=0;
+        desc.vertices=d.vertices[i].data();desc.triangles=d.indices[i].data();desc.tetrahedra=nullptr;
+        desc.density=body.mass/volume;desc.volume=volume;
+    }
+    PpfMmsSceneDescV2 desc{};desc.header_size=sizeof(desc);desc.version=2;desc.body_count=d.body_count;desc.body_count=d.body_count;
+    desc.bodies=d.bodies.data();desc.joint_count=0;desc.joints=nullptr;desc.gravity[0]=0.f;desc.gravity[1]=-9.81f;desc.gravity[2]=0.f;
+    desc.world_scaling=1.f;desc.frame_dt=1.f/60.f;desc.fps=60.0;
+    const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.data(),0,&d.bridge);
+    if(status!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"create failed";delete w;return nullptr;}
+    return w;
+}
+
+MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
+    if(!impl_||!impl_->bridge)return MMS_E_NOT_READY;
+    if(step.stateCount!=impl_->body_count||!step.input||!step.output)return MMS_E_ARGUMENT;
+    std::vector<PpfMmsBodyInput> in(impl_->body_count);
+    std::vector<PpfMmsBodyOutput> out(impl_->body_count);
+    for(uint32_t i=0;i<impl_->body_count;++i){
+        auto& p=in[i];std::memset(&p,0,sizeof(p));p.index=i;
+        if(Finite3(step.input[i].linearVelocity)&&Finite3(step.input[i].angularVelocity)){
+            p.flags=PPF_MMS_INPUT_VELOCITY;
+            std::memcpy(p.linear_velocity,step.input[i].linearVelocity,sizeof(p.linear_velocity));
+        }
+    }
+    PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();si.dt=step.seconds>0?step.seconds:1.f/60.f;
+    PpfMmsStepOutput so{};so.body_count=impl_->body_count;so.outputs=out.data();
+    if(ppf_mms_step(impl_->bridge,&si,&so)!=PPF_MMS_STATUS_OK)return MMS_E_FAILED;
+    for(uint32_t i=0;i<impl_->body_count;++i){
+        auto& dst=step.output[i];
+        std::memcpy(dst.linearVelocity,out[i].linear_velocity,sizeof(dst.linearVelocity));
+        std::memcpy(dst.angularVelocity,out[i].angular_velocity,sizeof(dst.angularVelocity));
+        MatrixFromPose(out[i].position,out[i].quaternion,dst.world);
+        dst.force[0]=dst.force[1]=dst.force[2]=0;dst.torque[0]=dst.torque[1]=dst.torque[2]=0;
+    }
+    return MMS_OK;
+}
+
+BridgeWorld::~BridgeWorld(){
+    if(impl_){if(impl_->bridge)ppf_mms_destroy(impl_->bridge);delete impl_;}
+}
+} // namespace ppf::mms
