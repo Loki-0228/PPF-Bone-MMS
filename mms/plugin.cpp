@@ -12,7 +12,7 @@ using EngineSettings = ppf::mms::EngineSettings;
 // Settings schema returned through MmsPhysicsSolverWithSettingsV1. The non-ASCII
 // labels use \u escapes so this stays a valid UTF-8 JSON document regardless of
 // the code page the C++ compiler used for the source file.
-constexpr char settingsSchemaJson[] = R"json({"schemaVersion":1,"items":[{"id":"computeDevice","kind":"enum","label":{"zh":"\u8ba1\u7b97\u8bbe\u5907","en":"Compute device","ja":"\u8a08\u7b97\u30c7\u30d0\u30a4\u30b9"},"default":"cpu","options":[{"value":"cpu","label":{"zh":"CPU","en":"CPU","ja":"CPU"}},{"value":"cuda","label":{"zh":"CUDA","en":"CUDA","ja":"CUDA"},"available":false,"note":{"zh":"\u672c\u6784\u5efa\u672a\u5305\u542b CUDA \u6c42\u89e3\u540e\u7aef","en":"This build has no CUDA backend","ja":"\u3053\u306e\u30d3\u30eb\u30c9\u306b\u306f CUDA \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u304c\u3042\u308a\u307e\u305b\u3093"}}]},{"id":"maxSubsteps","kind":"int","label":{"zh":"\u6700\u5927\u5185\u90e8\u5b50\u6b65","en":"Max internal substeps","ja":"\u5185\u90e8\u30b5\u30d6\u30b9\u30c6\u30c3\u30d7\u4e0a\u9650"},"default":8,"min":1,"max":8}]})json";
+constexpr char settingsSchemaJson[] = R"json({"schemaVersion":1,"items":[{"id":"computeDevice","kind":"enum","label":{"zh":"\u8ba1\u7b97\u8bbe\u5907","en":"Compute device","ja":"\u8a08\u7b97\u30c7\u30d0\u30a4\u30b9"},"default":"cpu","options":[{"value":"cpu","label":{"zh":"CPU","en":"CPU","ja":"CPU"}},{"value":"cuda","label":{"zh":"CUDA","en":"CUDA","ja":"CUDA"},"available":false,"note":{"zh":"\u672c\u6784\u5efa\u672a\u5305\u542b CUDA \u6c42\u89e3\u540e\u7aef","en":"This build has no CUDA backend","ja":"\u3053\u306e\u30d3\u30eb\u30c9\u306b\u306f CUDA \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u304c\u3042\u308a\u307e\u305b\u3093"}}]},{"id":"maxSubsteps","kind":"int","label":{"zh":"\u6700\u5927\u5185\u90e8\u5b50\u6b65","en":"Max internal substeps","ja":"\u5185\u90e8\u30b5\u30d6\u30b9\u30c6\u30c3\u30d7\u4e0a\u9650"},"default":8,"min":1,"max":8},{"id":"solver","kind":"enum","label":{"zh":"\u6c42\u89e3\u5668","en":"Solver","ja":"\u30bd\u30eb\u30d0\u30fc"},"default":"local","options":[{"value":"local","label":{"zh":"\u5185\u7f6e Bullet","en":"Built-in Bullet","ja":"\u7d44\u307f\u8fbc\u307f Bullet"}},{"value":"upstream","label":{"zh":"\u4e0a\u6e38 PPF","en":"Upstream PPF","ja":"\u4e0a\u6d41 PPF"},"note":{"zh":"\u5b8c\u6574 PPF \u6c42\u89e3\u5668\uff1bCPU \u540e\u7aef\u5355\u6b65\u9700\u8981\u6570\u79d2","en":"The complete PPF solver; the CPU backend needs seconds per step","ja":"\u5b8c\u5168\u306a PPF \u30bd\u30eb\u30d0\u30fc\u3002CPU \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u306f 1 \u30b9\u30c6\u30c3\u30d7\u306b\u6570\u79d2\u304b\u304b\u308a\u307e\u3059"}}]}]})json";
 
 constexpr std::size_t maxSettingsJsonBytes = 4096;
 
@@ -30,6 +30,8 @@ public:
         bool cuda = false;
         bool hasMaxSubsteps = false;
         unsigned maxSubsteps = 0;
+        bool hasSolver = false;
+        bool upstreamSolver = false;
         SkipSpace();
         if (!Consume('{')) return MMS_E_ARGUMENT;
         SkipSpace();
@@ -56,6 +58,15 @@ public:
                     if (!ParseInteger(number) || number < 1 || number > 8) return MMS_E_ARGUMENT;
                     hasMaxSubsteps = true;
                     maxSubsteps = static_cast<unsigned>(number);
+                } else if (std::strcmp(key, "solver") == 0) {
+                    char value[16];
+                    if (!ParseString(value, sizeof(value))) return MMS_E_ARGUMENT;
+                    if (std::strcmp(value, "local") == 0 || std::strcmp(value, "upstream") == 0) {
+                        hasSolver = true;
+                        upstreamSolver = std::strcmp(value, "upstream") == 0;
+                    } else {
+                        return MMS_E_ARGUMENT;
+                    }
                 } else if (!SkipValue(1)) {
                     return MMS_E_ARGUMENT;
                 }
@@ -75,6 +86,10 @@ public:
         if (cuda) return MMS_E_UNSUPPORTED;
         if (hasDevice) settings.computeDevice = EngineSettings::ComputeDevice::cpu;
         if (hasMaxSubsteps) settings.maxSubsteps = maxSubsteps;
+        if (hasSolver) {
+            settings.solver = upstreamSolver ? EngineSettings::SolverBackend::upstream
+                                             : EngineSettings::SolverBackend::local;
+        }
         return MMS_OK;
     }
 

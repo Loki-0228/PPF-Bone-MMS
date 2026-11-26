@@ -733,7 +733,11 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
         for (uint32_t i = 0; i < scene->jointCount; ++i) {
             if (!ValidJoint(scene->joints[i], scene->bodyCount)) return MMS_E_ARGUMENT;
         }
-        if (EnvEnabled(L"MMS_PPF_BRIDGE")) {
+        // The environment variable still forces the upstream solver on, so the
+        // A/B runs and the smoke checks keep working without touching settings.
+        const auto* engine = static_cast<const EngineSettings*>(user);
+        const bool upstreamSelected = engine && engine->solver == EngineSettings::SolverBackend::upstream;
+        if (upstreamSelected || EnvEnabled(L"MMS_PPF_BRIDGE")) {
             std::string why;
             const unsigned maxSubsteps = user
                 ? std::clamp(static_cast<const EngineSettings*>(user)->maxSubsteps, 1u, defaultMaxSubsteps)

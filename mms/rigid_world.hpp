@@ -21,6 +21,13 @@ struct EngineSettings {
     enum class ComputeDevice : uint32_t { cpu, cuda };
     ComputeDevice computeDevice = ComputeDevice::cpu;
     unsigned maxSubsteps = defaultMaxSubsteps;
+    // Which solver answers the scene. The local one is the built-in Bullet/PDRD
+    // loop this plugin has always shipped; upstream hands the whole scene to
+    // ppf_mms_bridge.dll, the complete PPF solver. Upstream is correct on the
+    // measured scenes but needs seconds per step on the CPU backend, so it is a
+    // per-engine choice rather than the default.
+    enum class SolverBackend : uint32_t { local, upstream };
+    SolverBackend solver = SolverBackend::local;
 };
 
 // Real-time pacing from the optional service-1.3 step timing. These helpers are

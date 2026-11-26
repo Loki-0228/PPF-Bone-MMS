@@ -648,6 +648,9 @@ void CheckEngineSettings(Host& host, const MmsPhysicsSolverV1& api) {
           json.find("\"min\":1") != std::string_view::npos &&
           json.find("\"max\":8") != std::string_view::npos,
           "the settings schema bounds the substep limit");
+    Check(json.find("\"id\":\"solver\"") != std::string_view::npos &&
+          json.find("\"value\":\"upstream\"") != std::string_view::npos,
+          "the settings schema offers the upstream solver");
     Check(RequireSettingsSchema(host) == schema, "the schema stays valid for the solver lifetime");
 
     // One dynamic body with a strong force and speed: the travel stability
@@ -716,6 +719,46 @@ void CheckEngineSettings(Host& host, const MmsPhysicsSolverV1& api) {
     Check(std::abs(runLegacy(5) - defaultTravel) < 1e-6f, "empty settings restore the default substeps");
     Check(ApplySettings(host, nullptr) == MMS_OK, "NULL settings restore the defaults again");
     Check(std::abs(runLegacy(5) - defaultTravel) < 1e-6f, "NULL settings restore the default substeps");
+}
+
+// The engine setting has to reach world creation: selecting the upstream solver
+// through applySettings must be enough, with no environment variable in play.
+//
+// WHAT THIS ASSERTS AND WHAT IT DOES NOT: it covers the parse (accepted names,
+// rejected names, the reset), and that a scene still steps under the upstream
+// selection. Whether that selection actually reached the bridge is NOT visible
+// through the solver API, so it is checked from the log instead: the run below
+// uses three bodies and no other check does, so a single
+// "MMS_PPF_BRIDGE active: bodies=3" line in the captured stderr is that scene
+// taking the bridge. The smoke test itself cannot read its own stderr.
+void CheckSolverSetting(Host& host, const MmsPhysicsSolverV1& api) {
+    // THREE bodies on purpose: the bridge announces itself as
+    // "MMS_PPF_BRIDGE active: bodies=<n>", and no other check in this file uses
+    // three, so the run below is identifiable in the log by its body count.
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX),
+                             Body(3, MMS_PHYSICS_SHAPE_BOX)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f), Pose(3, 0.f, 4.f)};
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    const auto runOnce = [&](const char* message) {
+        Scene<3> world(api, bodies, states);
+        world.StepSeconds(2, 1.f / 60.f, message);
+        return world.state[0].world[13];
+    };
+    Check(ApplySettings(host, "{\"solver\":\"local\"}") == MMS_OK,
+          "applySettings accepts the local solver");
+    Check(std::isfinite(runOnce("step the local solver scene")),
+          "the local solver setting steps a scene");
+    Check(ApplySettings(host, "{\"solver\":\"upstream\"}") == MMS_OK,
+          "applySettings accepts the upstream solver");
+    Check(ApplySettings(host, "{\"solver\":\"bogus\"}") == MMS_E_ARGUMENT,
+          "an unknown solver name reports an argument error");
+    // The rejected name leaves the previous value in effect, so this run still
+    // selects upstream.
+    Check(std::isfinite(runOnce("step the upstream solver scene")),
+          "the upstream solver setting steps a scene");
+    Check(ApplySettings(host, nullptr) == MMS_OK, "NULL settings restore the default solver");
+    Check(std::isfinite(runOnce("step after restoring the default solver")),
+          "the default solver steps a scene");
 }
 
 void CheckMeshHulls(const MmsPhysicsSolverV1& api) {
@@ -1074,6 +1117,7 @@ int wmain(int argc, wchar_t** argv) {
           (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS),
           "solver advertises step timing and engine settings on a 1.4 host");
     CheckEngineSettings(settingsHost, settingsHost.solver);
+    CheckSolverSetting(settingsHost, settingsHost.solver);
     Check(plugin.stop(settingsInstance) == MMS_OK && !settingsHost.active && !settingsHost.solver.create,
           "unregister the settings solver when stopping");
     plugin.destroy(settingsInstance);
