@@ -27,7 +27,7 @@ mod checkpoint_state_marker;
 mod checkpoint_sand;
 mod checkpoint_values;
 mod resume_request;
-mod joint_root_motion_wire;
+pub mod joint_root_motion_wire;
 mod joint_root_motion_binding;
 mod joint_root_motion_state;
 mod joint_root_motion_gpu;

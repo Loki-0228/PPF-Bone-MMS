@@ -215,6 +215,66 @@ impl View {
 
 // Production helpers. Callers retain ownership of native Newton/CCD history.
 
+/// Install roots supplied by an in-memory scene (bridge) instead of
+/// `OwnedJointScene`. The validation is intentionally the same as
+/// `install_native`: exact body identity, FREE native body, an enabled known
+/// parent joint, native rest/initial fit, pin disjointness and `bind_native_frames_with_body_controls`.
+/// `known_parent_body_indices` is the union of rigid and material known-parent
+/// roots; bridge callers pass the body_a indices of enabled joints. This slice
+/// chooses a KINEMATIC prescribed endpoint; dynamic takeover/body controls stay
+/// on the existing OwnedJointScene path.
+pub unsafe fn install_in_memory<D:Device>(device:&mut D,data:&crate::data::DataSet,
+    state:&mut super::state::SolverState,
+    scene_uuid:&str,
+    bodies:&[(String,u32)],
+    roots:&[ValidatedRootMotion],
+    known_parent_body_indices:&[u32],
+    body_controls_v1:bool,
+    sealed_initial:Option<&[f32]>) -> super::scene::FatalResult<()> {
+    if roots.is_empty(){return Ok(());}
+    use crate::joint_root_motion_wire::{BodyIdentity,NativeFrameEvidence};
+    if state.rigid.any_joint||state.rigid.any_translation_lock||state.rigid.any_rotation_lock||data.translation_lock.size>0 {
+        return Err(super::scene::Fatal::invariant("ROOT_MOTION_NATIVE_CAPABILITY: aggregate/native lock composition is unavailable"));
+    }
+    let props=super::scene::slice(&data.prop.pdrd_body);
+    let list=super::scene::slice(&data.pdrd_vert_list);
+    let rest=super::scene::slice(&data.pdrd_rest_centered);
+    if sealed_initial.is_none(){state.positions.download(device)?;}
+    let positions=sealed_initial.unwrap_or_else(|| state.positions.host());
+    let ids:Vec<_>=bodies.iter().map(|(uuid,index)|BodyIdentity{uuid,runtime_body_index:*index}).collect();
+    let mut spans=Vec::new();let mut rr=Vec::new();let mut xx=Vec::new();let mut tolerances=Vec::new();
+    for r in roots {
+        let p=props.get(r.runtime_body_index as usize).ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: native row absent"))?;
+        let start=p.vertex_start as usize;let count=p.vertex_count as usize;
+        let members=list.get(start..start+count).ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: native span absent"))?;
+        let mut y=Vec::new();let mut x=Vec::new();let mut extent=0.0_f64;let mut world=1.0_f64;
+        for (i,&v) in members.iter().enumerate() {
+            let rest=rest.get(start+i).ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: native rest absent"))?;
+            let components=positions.get(3*v as usize..3*v as usize+3).ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: native vertex absent"))?;
+            let a:[f64;3]=std::array::from_fn(|a|f64::from(rest[a]));
+            let b:[f64;3]=std::array::from_fn(|a|f64::from(components[a]));
+            extent=extent.max(a.iter().map(|v|v*v).sum::<f64>().sqrt());world=world.max(b.iter().map(|v|v.abs()).fold(0.0,f64::max));
+            y.push(a);x.push(b);
+        }
+        spans.push(members);rr.push(y);xx.push(x);
+        tolerances.push((16.0*f64::from(f32::EPSILON)*extent).max(4.0*f64::from(f32::EPSILON)*world));
+    }
+    let evidence:Vec<_>=roots.iter().enumerate().map(|(i,r)|NativeFrameEvidence{
+        context_scene_uuid:scene_uuid,context_bodies:&ids,joint_bodies:&ids,
+        native_body:BodyIdentity{uuid:&r.body_uuid,runtime_body_index:r.runtime_body_index},
+        native_body_is_free:props[r.runtime_body_index as usize].joint_mode==0,
+        has_enabled_known_parent_joint:known_parent_body_indices.contains(&r.runtime_body_index),
+        vertex_indices:spans[i],rest_centered_m:&rr[i],initial_world_m:&xx[i],fit_tolerance_m:tolerances[i],
+    }).collect();
+    let vertex_props=super::scene::slice(&data.prop.vertex);
+    let pins:Vec<_>=vertex_props.iter().enumerate().filter(|(_,p)|p.fix_index>0||p.pull_index>0).map(|(v,_)|v as u32).collect();
+    crate::joint_root_motion_binding::bind_native_frames_with_body_controls(roots,&evidence,&pins,body_controls_v1).map_err(fault)?;
+    let generation=crate::status_writer::launch_id().and_then(|s|u64::from_str_radix(&s,16).ok())
+        .filter(|n|*n!=0).unwrap_or(1);
+    state.roots.install(device,generation,roots.to_vec(),props.iter().map(|p|(p.vertex_start,p.vertex_count)).collect())?;
+    Ok(())
+}
+
 pub unsafe fn install_native<D:Device>(device:&mut D,data:&crate::data::DataSet,
     state:&mut super::state::SolverState,owned:&crate::joint::OwnedJointScene,sealed_initial:Option<&[f32]>)->super::scene::FatalResult<()> {
     if owned.roots.is_empty(){return Ok(());}

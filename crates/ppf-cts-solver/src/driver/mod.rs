@@ -2538,6 +2538,27 @@ pub(crate) fn install_soft_joints_from_rest(owned:&crate::soft_joint::OwnedSoftS
     })
 }
 
+/// Install in-memory (bridge) prescribed roots. The caller supplies the body
+/// UUID/index table and the known-parent body indices; the native fit/evidence
+/// and pin checks are the same as the sealed root path. Kinematic is the chosen
+/// bridge mode for the first acceptance scene.
+pub(crate) fn install_in_memory_roots(
+    scene_uuid:&str,
+    bodies:&[(String,u32)],
+    roots:&[crate::joint_root_motion_wire::ValidatedRootMotion],
+    known_parent_body_indices:&[u32],
+    body_controls_v1:bool,
+) -> FatalResult<()> {
+    if roots.is_empty(){return Ok(());}
+    let mut guard=SOLVER.lock().map_err(|_|Fatal::invariant("root install: poisoned solver"))?;
+    let state=guard.as_mut().ok_or_else(||Fatal::invariant("root install before initialization"))?;
+    let scene=require_scene("install_in_memory_roots");
+    let data=unsafe{scene.data()};
+    with_device(|device| unsafe {
+        roots::install_in_memory(device,data,state,scene_uuid,bodies,roots,known_parent_body_indices,body_controls_v1,None)
+    })
+}
+
 /// Plan exact FEM endpoint before the host constructs scheduled constraints.
 /// Ordinary scenes retain their original endpoint and arrays byte-for-byte.
 pub(crate) fn prepare_fem_control_constraint(constraint:&mut Constraint,time:f64,dt:f32,playback:f32)->FatalResult<Option<f64>> {

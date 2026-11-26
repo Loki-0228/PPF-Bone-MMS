@@ -140,6 +140,7 @@ struct NativeBody {
 struct NativeBridge {
     session: ppf_cts_solver::bridge::BridgeSession,
     bodies: Vec<NativeBody>,
+    spec: ppf_cts_solver::bridge::BridgeScene,
 }
 
 struct Body {
@@ -500,6 +501,7 @@ unsafe fn create_v2_impl(
         world_scaling: desc.world_scaling,
         frame_dt: desc.frame_dt,
         fps: desc.fps,
+        disabled_pairs: Vec::new(),
     };
     let session = match ppf_cts_solver::bridge::BridgeSession::create(&spec) {
         Ok(session) => session,
@@ -510,7 +512,7 @@ unsafe fn create_v2_impl(
     };
     *out = Box::into_raw(Box::new(PpfMmsBridge {
         bodies: Vec::new(),
-        native: Some(NativeBridge { session, bodies: native_bodies }),
+        native: Some(NativeBridge { session, bodies: native_bodies, spec }),
         frame: 0,
         joints: Vec::new(),
     }));
@@ -566,6 +568,240 @@ pub unsafe extern "C" fn ppf_mms_create_v2(
             if !out.is_null() {
                 *out = ptr::null_mut();
             }
+            PPF_MMS_STATUS_PANIC
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpfMmsRootKeyV1 {
+    pub time_s: f64,
+    pub center_world_m: [f64; 3],
+    pub rotation_world_wxyz: [f64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpfMmsRootControlEventV1 {
+    pub time_s: f64,
+    pub mode: u32,
+    pub pose_binding: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpfMmsRootBodyV1 {
+    pub header_size: u32,
+    pub version: u32,
+    pub body_id: u32,
+    pub mode: u32,
+    pub key_count: u32,
+    pub keys: *const PpfMmsRootKeyV1,
+    pub control_count: u32,
+    pub controls: *const PpfMmsRootControlEventV1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpfMmsRootMotionSetV1 {
+    pub header_size: u32,
+    pub version: u32,
+    pub body_controls: u32,
+    pub body_count: u32,
+    pub bodies: *const PpfMmsRootBodyV1,
+}
+
+/// Install in-memory prescribed roots before the first step. This is the
+/// bridge body-control/root channel; the chosen mode is KINEMATIC. The
+/// C++-side records are a separate owner; this function only copies and
+/// validates them.
+#[no_mangle]
+pub unsafe extern "C" fn ppf_mms_set_root_motion_v1(
+    bridge: *mut PpfMmsBridge,
+    roots: *const PpfMmsRootMotionSetV1,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if bridge.is_null() || roots.is_null() {
+            set_error("ppf_mms_set_root_motion_v1: null bridge or root set");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let set = &*roots;
+        if set.header_size as usize != core::mem::size_of::<PpfMmsRootMotionSetV1>()
+            || set.version != 1 || set.body_controls > 1
+        {
+            set_error("ppf_mms_set_root_motion_v1: unsupported header/version/flags");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if set.body_count == 0 || set.body_count > 128 || set.bodies.is_null() {
+            set_error("ppf_mms_set_root_motion_v1: body_count must be 1..=128");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let bridge = &mut *bridge;
+        let Some(native) = bridge.native.as_mut() else {
+            set_error("ppf_mms_set_root_motion_v1: native bridge is not initialized");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        };
+        let mut motions = Vec::with_capacity(set.body_count as usize);
+        for i in 0..set.body_count as usize {
+            let body = *set.bodies.add(i);
+            if body.header_size as usize != core::mem::size_of::<PpfMmsRootBodyV1>()
+                || body.version != 1
+            {
+                set_error(format!("ppf_mms_set_root_motion_v1: body {i} header/version mismatch"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            if body.body_id as usize >= native.bodies.len() {
+                set_error(format!("ppf_mms_set_root_motion_v1: body {} is out of range", body.body_id));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            let mode = match body.mode {
+                0 => ppf_cts_solver::joint_root_motion_wire::RootMotionMode::Static,
+                1 => ppf_cts_solver::joint_root_motion_wire::RootMotionMode::Kinematic,
+                _ => {
+                    set_error("ppf_mms_set_root_motion_v1: bridge root mode must be 0 static or 1 kinematic");
+                    return PPF_MMS_STATUS_INVALID_ARGUMENT;
+                }
+            };
+            if body.key_count == 0 || body.key_count > 4096 || body.keys.is_null() {
+                set_error(format!("ppf_mms_set_root_motion_v1: body {} key_count invalid", body.body_id));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            let mut keys = Vec::with_capacity(body.key_count as usize);
+            for k in 0..body.key_count as usize {
+                let raw = *body.keys.add(k);
+                if !raw.time_s.is_finite() || raw.time_s < 0.0
+                    || raw.center_world_m.iter().any(|v| !v.is_finite())
+                    || raw.rotation_world_wxyz.iter().any(|v| !v.is_finite())
+                {
+                    set_error(format!("ppf_mms_set_root_motion_v1: body {} key {k} is not finite", body.body_id));
+                    return PPF_MMS_STATUS_INVALID_ARGUMENT;
+                }
+                keys.push(ppf_cts_solver::joint_root_motion_wire::NormalizedKey {
+                    time_s: raw.time_s,
+                    pose: ppf_cts_solver::joint_root_motion_wire::RootPose {
+                        center_world_m: raw.center_world_m,
+                        rotation_world_wxyz: raw.rotation_world_wxyz,
+                    },
+                });
+            }
+            let mut controls = Vec::with_capacity(body.control_count as usize);
+            if body.control_count > 0 {
+                if body.controls.is_null() || body.control_count > 4096 {
+                    set_error("ppf_mms_set_root_motion_v1: invalid control block");
+                    return PPF_MMS_STATUS_INVALID_ARGUMENT;
+                }
+                for c in 0..body.control_count as usize {
+                    let raw = *body.controls.add(c);
+                    let mode = match raw.mode {
+                        0 => ppf_cts_solver::joint_root_motion_wire::RootControlMode::Static,
+                        1 => ppf_cts_solver::joint_root_motion_wire::RootControlMode::Kinematic,
+                        2 => ppf_cts_solver::joint_root_motion_wire::RootControlMode::Dynamic,
+                        _ => {
+                            set_error("ppf_mms_set_root_motion_v1: unknown control mode");
+                            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+                        }
+                    };
+                    let pose_binding = match raw.pose_binding {
+                        0 => None,
+                        1 => Some(ppf_cts_solver::joint_root_motion_wire::PoseBinding::Absolute),
+                        2 => Some(ppf_cts_solver::joint_root_motion_wire::PoseBinding::CurrentHold),
+                        3 => Some(ppf_cts_solver::joint_root_motion_wire::PoseBinding::RigidDeltaV1),
+                        _ => {
+                            set_error("ppf_mms_set_root_motion_v1: unknown pose binding");
+                            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+                        }
+                    };
+                    controls.push(ppf_cts_solver::joint_root_motion_wire::RootControlEvent {
+                        time_s: raw.time_s, mode, pose_binding,
+                    });
+                }
+            }
+            motions.push(ppf_cts_solver::bridge::BridgeRootMotion {
+                body_index: body.body_id,
+                body_uuid: ppf_cts_solver::bridge::bridge_body_uuid(body.body_id),
+                mode, keys, control_events: controls,
+            });
+        }
+        match native.session.install_roots(&motions) {
+            Ok(()) => { clear_error(); PPF_MMS_STATUS_OK }
+            Err(message) => { set_error(format!("ppf_mms_set_root_motion_v1: {message}")); PPF_MMS_STATUS_STEP_ERROR }
+        }
+    })) {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("ppf_mms_set_root_motion_v1: panic contained at the DLL boundary");
+            PPF_MMS_STATUS_PANIC
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpfMmsCollisionPairV1 {
+    pub body_a: u32,
+    pub body_b: u32,
+    pub reserved: u32,
+}
+
+/// Install explicit connected-collision exclusions before the first step.
+/// This rebuilds the native session so `Scene::from_bridge` resolves joints
+/// with the pair allowlist and installs the owner-pair CSR. The joint record
+/// must still be authored with `FLAG_COLLIDE_CONNECTED` cleared for each pair;
+/// `ppf_cts_joints::abi::resolve` accepts that only when the exact pair is
+/// present here.
+#[no_mangle]
+pub unsafe extern "C" fn ppf_mms_set_disabled_collision_pairs_v1(
+    bridge: *mut PpfMmsBridge,
+    pairs: *const PpfMmsCollisionPairV1,
+    count: u32,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if bridge.is_null() {
+            set_error("ppf_mms_set_disabled_collision_pairs_v1: bridge is null");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        if count == 0 || count > 65_536 || pairs.is_null() {
+            set_error("ppf_mms_set_disabled_collision_pairs_v1: count must be 1..=65536 with a non-null list");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let bridge = &mut *bridge;
+        if bridge.frame != 0 {
+            set_error("ppf_mms_set_disabled_collision_pairs_v1: pairs must be set before the first step");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let Some(native) = bridge.native.as_mut() else {
+            set_error("ppf_mms_set_disabled_collision_pairs_v1: native bridge is not initialized");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        };
+        let mut normalized = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            let pair = *pairs.add(i);
+            if pair.reserved != 0 || pair.body_a >= native.bodies.len() as u32 || pair.body_b >= native.bodies.len() as u32 || pair.body_a == pair.body_b {
+                set_error(format!("ppf_mms_set_disabled_collision_pairs_v1: pair {i} is invalid"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            normalized.push((pair.body_a.min(pair.body_b), pair.body_a.max(pair.body_b)));
+        }
+        normalized.sort_unstable();normalized.dedup();
+        let mut spec = native.spec.clone();
+        spec.disabled_pairs = normalized;
+        let session = match ppf_cts_solver::bridge::BridgeSession::create(&spec) {
+            Ok(session) => session,
+            Err(message) => {
+                set_error(format!("ppf_mms_set_disabled_collision_pairs_v1: {message}"));
+                return PPF_MMS_STATUS_STEP_ERROR;
+            }
+        };
+        native.session = session;
+        native.spec = spec;
+        clear_error();
+        PPF_MMS_STATUS_OK
+    })) {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("ppf_mms_set_disabled_collision_pairs_v1: panic contained at the DLL boundary");
             PPF_MMS_STATUS_PANIC
         }
     }

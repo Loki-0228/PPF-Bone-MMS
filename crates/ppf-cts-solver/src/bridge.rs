@@ -33,6 +33,24 @@ pub struct BridgeBody {
     pub volume: f32,
 }
 
+/// One in-memory root-prescribed body. `body_uuid` must be a canonical
+/// non-world UUID; keys use the sealed root sampler (linear center + shortest
+/// slerp). The bridge chooses KINEMATIC prescribed endpoints.
+#[derive(Clone, Debug)]
+pub struct BridgeRootMotion {
+    pub body_index: u32,
+    pub body_uuid: String,
+    pub mode: crate::joint_root_motion_wire::RootMotionMode,
+    pub keys: Vec<crate::joint_root_motion_wire::NormalizedKey>,
+    pub control_events: Vec<crate::joint_root_motion_wire::RootControlEvent>,
+}
+
+/// Canonical nonzero UUID used for bridge bodies that do not carry an authored
+/// root identity. Kept deterministic so repeated creates hash identically.
+pub fn bridge_body_uuid(index: u32) -> String {
+    format!("00000000-0000-4000-8000-{:012x}", u64::from(index) + 1)
+}
+
 /// A complete in-memory scene request. Body indices in `joints` refer to
 /// `bodies`.
 #[derive(Clone, Debug)]
@@ -43,6 +61,10 @@ pub struct BridgeScene {
     pub world_scaling: f32,
     pub frame_dt: f32,
     pub fps: f64,
+    /// Runtime body-index pairs whose collision is explicitly disabled. The
+    /// joint ABI must still be allowed to clear FLAG_COLLIDE_CONNECTED for
+    /// exactly these pairs; an empty list preserves the historical refusal.
+    pub disabled_pairs: Vec<(u32, u32)>,
 }
 
 impl Default for BridgeScene {
@@ -54,6 +76,7 @@ impl Default for BridgeScene {
             world_scaling: 1.0,
             frame_dt: 1.0 / 60.0,
             fps: 60.0,
+            disabled_pairs: Vec::new(),
         }
     }
 }
@@ -203,7 +226,7 @@ impl BridgeSession {
             .collect();
         let mut scene = crate::scene::Scene::from_bridge(spec)?;
         let backend_mesh = scene.make_mesh();
-        let dataset = Box::new(crate::cli::fresh_authority_dataset(&mut scene));
+        let mut dataset = Box::new(crate::cli::fresh_authority_dataset(&mut scene));
         let args = scene.args();
         let param = Box::new(crate::builder::make_param(&args));
         if !crate::backend::Backend::bridge_initialize(&dataset, &param) {
@@ -217,6 +240,28 @@ impl BridgeSession {
             let owned = crate::soft_joint::from_bridge_mms(rows, "bridge-scene".to_string());
             crate::driver::install_soft_joints_from_rest(&owned, false)
                 .map_err(|fatal| format!("bridge joint install: {}", fatal.detail))?;
+        }
+        if !spec.disabled_pairs.is_empty() {
+            let owners: Vec<crate::connected_collision_native::OwnerInput> = ranges.iter().enumerate().map(|(index, &(start, count))| {
+                crate::connected_collision_native::OwnerInput {
+                    uuid: bridge_body_uuid(index as u32),
+                    object: index as u32,
+                    members: (start..start + count).map(|v| v as u32).collect(),
+                }
+            }).collect();
+            let mut pairs: Vec<(usize, usize)> = spec.disabled_pairs.iter().map(|&(a, b)| {
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                (lo as usize, hi as usize)
+            }).collect();
+            if pairs.iter().any(|&(a, b)| a >= owners.len() || b >= owners.len() || a == b) {
+                return Err("bridge disabled pair names an unknown or identical body".to_string());
+            }
+            pairs.sort_unstable();pairs.dedup();
+            let prepared = crate::connected_collision_native::Prepared::from_in_memory(
+                "", "", owners, pairs, Vec::new(), dataset.vertex.curr.size as usize, 0,
+            ).map_err(|message| format!("bridge connected-collision prepare: {message}"))?;
+            let table = prepared.build_default().map_err(|message| format!("bridge connected-collision build: {message}"))?;
+            dataset.start_link = table;
         }
         let backend = crate::backend::Backend::new(backend_mesh);
         guard.disarm();
@@ -236,6 +281,62 @@ impl BridgeSession {
         })
     }
 
+
+    /// Install in-memory prescribed roots before the first step. Kinematic
+    /// endpoints are the bridge choice; keys are validated by the same
+    /// `ValidatedRootMotion::from_in_memory` rules as a sealed sidecar.
+    pub fn install_roots(&mut self, roots: &[BridgeRootMotion]) -> Result<(), String> {
+        if roots.is_empty() { return Ok(()); }
+        if self.frame >= 0 {
+            return Err("bridge roots must be installed before the first step".to_string());
+        }
+        let mut validated = Vec::with_capacity(roots.len());
+        let mut seen = std::collections::HashSet::new();
+        for root in roots {
+            if root.body_index as usize >= self.ranges.len() {
+                return Err(format!("root body {} is out of range", root.body_index));
+            }
+            if !seen.insert(root.body_index) {
+                return Err(format!("root body {} is listed twice", root.body_index));
+            }
+            let body_uuid = if root.body_uuid.is_empty() {
+                bridge_body_uuid(root.body_index)
+            } else {
+                root.body_uuid.clone()
+            };
+            if root.mode == crate::joint_root_motion_wire::RootMotionMode::Dynamic {
+                return Err("bridge root install chooses kinematic endpoints; dynamic takeover is not installed".to_string());
+            }
+            validated.push(crate::joint_root_motion_wire::ValidatedRootMotion::from_in_memory(
+                "00000000-0000-4000-8000-000000000001".to_string(),
+                body_uuid,
+                root.body_index,
+                root.mode,
+                root.keys.clone(),
+                root.control_events.clone(),
+                false,
+            ).map_err(|e| format!("bridge root: {e}"))?);
+        }
+        let mut bodies: Vec<(String,u32)> = (0..self.ranges.len())
+            .map(|index| (bridge_body_uuid(index as u32), index as u32))
+            .collect();
+        for root in &validated {
+            if let Some((uuid, _)) = bodies.get_mut(root.runtime_body_index as usize) {
+                *uuid = root.body_uuid.clone();
+            }
+        }
+        let known_parent: Vec<u32> = self.scene.bridge_joints.iter()
+            .filter(|joint| joint.enabled)
+            .map(|joint| joint.body_a)
+            .collect();
+        crate::driver::install_in_memory_roots(
+            "00000000-0000-4000-8000-000000000001",
+            &bodies,
+            &validated,
+            &known_parent,
+            false,
+        ).map_err(|fatal| format!("bridge root install: {}", fatal.detail))
+    }
 
     fn body_centroid_at(&self, body: usize) -> Result<[f32; 3], String> {
         let &(start, count) = self
@@ -463,6 +564,27 @@ mod tests {
         let mut reopened = BridgeSession::create(&spec).expect("session recreate");
         reopened.step(1.0 / 60.0).expect("reopened native step");
         assert!(reopened.time() > 0.0);
+    }
+
+    #[test]
+    fn bridge_installs_a_kinematic_root_and_advances() {
+        let mut spec = BridgeScene::two_box_scene();
+        spec.joints.push(free_joint(0, 1));
+        spec.gravity = [0.0, 0.0, 0.0];
+        let mut session = BridgeSession::create(&spec).expect("session create");
+        let root = BridgeRootMotion {
+            body_index: 0,
+            body_uuid: bridge_body_uuid(0),
+            mode: crate::joint_root_motion_wire::RootMotionMode::Kinematic,
+            keys: vec![
+                crate::joint_root_motion_wire::NormalizedKey { time_s: 0.0, pose: crate::joint_root_motion_wire::RootPose { center_world_m: [0.5, 0.5, 0.5], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } },
+                crate::joint_root_motion_wire::NormalizedKey { time_s: 1.0, pose: crate::joint_root_motion_wire::RootPose { center_world_m: [0.6, 0.5, 0.5], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } },
+            ],
+            control_events: Vec::new(),
+        };
+        session.install_roots(&[root]).expect("bridge root install");
+        session.step(1.0 / 60.0).expect("root-prescribed first step");
+        assert!(session.vertices().iter().all(|v| v.is_finite()));
     }
 
     #[test]

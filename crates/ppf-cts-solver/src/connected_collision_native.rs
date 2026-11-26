@@ -47,6 +47,78 @@ mod cross_pair_tests {
 }
 #[derive(Debug,Clone)]
 pub struct Prepared { pub proof:cc::Proof, pub base:Vec<u32>, pub dynamic:usize, pub static_count:usize, pub base_sha256:String }
+
+/// Public owner input for the in-memory constructor. The file path's
+/// `cc::Owner` stays private; bridge callers use this public shape.
+#[derive(Debug,Clone)]
+pub struct OwnerInput { pub uuid:String, pub object:u32, pub members:Vec<u32> }
+
+impl Prepared {
+    /// Build the CSR with the allocator's default fault policy. Bridge callers
+    /// use this when they intentionally do not write a file receipt.
+    pub fn build_default(&self)->cc::Result<crate::cvecvec::CVecVec<u32>> {
+        self.build(&mut cc::Allocation::default())
+    }
+
+    /// Build the retained owner-pair proof directly from an in-memory scene.
+    /// This is the constructor the bridge uses instead of the file sidecar:
+    /// `owners` are canonical body UUIDs with their complete sorted member
+    /// sets, `pairs` are canonical owner-index pairs, and `base` is the
+    /// already-sealed combined-pool link list. The same uniqueness, ordering
+    /// and ownership-domain checks as `prepare` apply; no sidecar bytes are
+    /// accepted as authority.
+    pub fn from_in_memory(
+        scene_inputs_sha256:&str,
+        payload_sha256:&str,
+        owners:Vec<OwnerInput>,
+        mut pairs:Vec<(usize,usize)>,
+        base:Vec<u32>,
+        dynamic:usize,
+        static_count:usize,
+    ) -> cc::Result<Self> {
+        let owners: Vec<cc::Owner> = owners.into_iter().map(|owner| cc::Owner {
+            uuid: owner.uuid, object: owner.object, members: owner.members,
+        }).collect();
+        if owners.is_empty() { return Err(bad("OWNERSHIP","at least one owner required")); }
+        if base.len()%2!=0 { return Err(bad("BASE_LINK","odd base pair list")); }
+        let pool=dynamic.checked_add(static_count).ok_or_else(||bad("CAPACITY","pool overflow"))?;
+        cc::checked_layout(dynamic,static_count,0)?;
+        for (i,owner) in owners.iter().enumerate() {
+            if !joint::canonical_uuid(&owner.uuid).as_ref().is_some_and(|s|s==&owner.uuid) {
+                return Err(bad("OWNERSHIP","owner UUID must be canonical lowercase"));
+            }
+            if owner.members.is_empty() || owner.members.windows(2).any(|w|w[0]>=w[1]) {
+                return Err(bad("OWNERSHIP","owner members must be nonempty sorted unique"));
+            }
+            for &v in &owner.members {
+                if v as usize>=dynamic { return Err(bad("OWNERSHIP","owner member outside dynamic domain")); }
+            }
+            if owners[..i].iter().any(|a|a.uuid==owner.uuid || a.object==owner.object) {
+                return Err(bad("OWNERSHIP","duplicate UUID or aliased object owner"));
+            }
+        }
+        for p in base.chunks_exact(2) {
+            if p[0] as usize>=pool || p[1] as usize>=pool || p[0]==p[1] || (p[0] as usize>=dynamic && p[1] as usize>=dynamic) {
+                return Err(bad("BASE_LINK","invalid original combined-pool pair"));
+            }
+        }
+        if pairs.iter().any(|&(a,b)|a>=b || a>=owners.len() || b>=owners.len()) {
+            return Err(bad("PAIR","canonical distinct owner indices required"));
+        }
+        pairs.sort_unstable();pairs.dedup();
+        let pair_count=pairs.len();
+        use sha2::{Digest,Sha256};
+        let mut ph=Sha256::new();
+        for &(a,b) in &pairs {ph.update(owners[a].uuid.as_bytes());ph.update(b"\t");ph.update(owners[b].uuid.as_bytes());ph.update(b"\n");}
+        let pair_sha256=format!("{:x}",ph.finalize());
+        let mut oh=Sha256::new();oh.update(b"ppf.bone_connected.owner/v1\n");
+        for o in &owners {oh.update(o.uuid.as_bytes());oh.update(b"\n");oh.update(o.object.to_le_bytes());for v in &o.members {oh.update(v.to_le_bytes());}oh.update(b"\n");}
+        let owner_sha256=format!("{:x}",oh.finalize());
+        let input_sha256=joint::sha256(format!("ppf.bone_connected.input/v1\n{}\n{}\n\n",scene_inputs_sha256,payload_sha256).as_bytes());
+        let base_sha256=joint::sha256(unsafe{std::slice::from_raw_parts(base.as_ptr().cast::<u8>(),base.len()*4)});
+        Ok(Self{proof:cc::Proof{owners,pairs,input_sha256,pair_sha256,owner_sha256},base,dynamic,static_count,base_sha256})
+    }
+}
 pub use crate::connected_collision_checkpoint::{Marker,record_checkpoint,validate_checkpoint_dir};
 fn bad(code:&str,msg:&str)->String {format!("BONE_CONNECTED_{code}: {msg}")}
 fn words(bytes:&[u8],width:usize)->cc::Result<Vec<u32>> {
@@ -147,4 +219,23 @@ pub fn install(data:&mut crate::data::DataSet,prepared:&Prepared,load:i32,out:&P
     let bytes=serde_json::to_vec_pretty(&report).map_err(|e|bad("RECEIPT_IO",&e.to_string()))?;
     std::fs::write(out.join("bone_connected_collision_host_prepared.json"),bytes).map_err(|e|bad("RECEIPT_IO",&e.to_string()))?;
     data.start_link=table;Ok(marker)
+}
+
+
+#[cfg(test)]
+mod in_memory_prepared_tests {
+    use super::*;
+    #[test]
+    fn builds_a_prepared_pair_table_from_owners_without_a_sidecar() {
+        let owners=vec![
+            OwnerInput { uuid:"11111111-1111-4111-8111-111111111111".into(), object:0, members:vec![0,1,2,3] },
+            OwnerInput { uuid:"22222222-2222-4222-8222-222222222222".into(), object:1, members:vec![4,5,6,7] },
+        ];
+        let prepared=Prepared::from_in_memory("scene-inputs","payload",owners,vec![(0,1)],vec![],8,0).unwrap();
+        assert_eq!(prepared.proof.pairs,vec![(0,1)]);
+        assert_eq!(prepared.dynamic,8);
+        let table=prepared.build_default().unwrap();
+        assert_eq!(table.size,8);
+        assert!(table.nnz>0);
+    }
 }

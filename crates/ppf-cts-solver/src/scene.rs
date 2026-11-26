@@ -992,6 +992,7 @@ impl Scene {
         let mut tri_density: Vec<f32> = Vec::with_capacity(n_tri);
         let mut pins: Vec<Pin> = Vec::new();
         let mut collider_mask = vec![0u8; n_vert];
+        let mut object_vert_index = vec![0u32; n_vert];
         let mut vertex_start = 0usize;
         let mut any_collider = false;
 
@@ -1064,6 +1065,7 @@ impl Scene {
 
             for local in 0..count {
                 pdrd_index[vertex_start + local] = body_id as u32 + 1;
+                object_vert_index[vertex_start + local] = body_id as u32;
                 pdrd_list.push((vertex_start + local) as u32);
             }
             pdrd_rows.extend([
@@ -1132,8 +1134,12 @@ impl Scene {
             .joints
             .iter()
             .map(|joint| {
-                ppf_cts_joints::abi::resolve(joint, ws as f64)
-                    .map_err(|e| format!("6DOF joint: {e:?}"))
+                ppf_cts_joints::abi::resolve_with_disabled_pairs(
+                    joint,
+                    ws as f64,
+                    &spec.disabled_pairs,
+                )
+                .map_err(|e| format!("6DOF joint: {e:?}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -1171,7 +1177,7 @@ impl Scene {
             bend_rest_vert: None,
             bend_rest_vert_mask: Vec::new(),
             collider_vert_mask: if any_collider { collider_mask } else { Vec::new() },
-            object_vert_index: Vec::new(),
+            object_vert_index,
             group_vert_index: Vec::new(),
             intersect_policy: Vec::new(),
             collision_filter: Vec::new(),

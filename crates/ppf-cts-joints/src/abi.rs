@@ -112,7 +112,36 @@ fn axis_spec(axis: &PpfMmsAxisSpringV1, angular: bool, path: &str)
 
 /// Validate one ABI joint and resolve it into a record. `scale` is the scene
 /// world scale; linear lengths and equilibrium multiply by it.
+///
+/// This preserves the historical contract: a joint without
+/// `FLAG_COLLIDE_CONNECTED` is refused because the record alone cannot carry
+/// the pair filter.
 pub fn resolve(joint: &PpfMmsJointSpring6DofV1, scale: f64) -> Result<ResolvedSpring6Dof, crate::JointSpecError> {
+    resolve_with_disabled_pairs(joint, scale, &[])
+}
+
+/// Resolve a joint whose endpoints are explicitly excluded by an owner-pair
+/// filter. `disabled_pairs` are runtime body-index pairs in either order. A
+/// missing `FLAG_COLLIDE_CONNECTED` is accepted only when this exact endpoint
+/// pair is present; otherwise the historical
+/// `JOINT_SPRING6DOF_COLLISION_UNSUPPORTED` refusal remains. The returned
+/// record still has `collide_connected == false`, so the caller must install
+/// the corresponding pair filter (connected_collision_native::Prepared) before
+/// stepping.
+pub fn resolve_with_disabled_pairs(
+    joint: &PpfMmsJointSpring6DofV1,
+    scale: f64,
+    disabled_pairs: &[(u32, u32)],
+) -> Result<ResolvedSpring6Dof, crate::JointSpecError> {
+    let disabled_explicit = disabled_pairs.iter().any(|&(a, b)| {
+        (a == joint.body_a && b == joint.body_b) || (a == joint.body_b && b == joint.body_a)
+    });
+    if joint.flags & FLAG_COLLIDE_CONNECTED == 0 && !disabled_explicit {
+        return Err(crate::JointSpecError::new(
+            validate::COLLISION, "flags",
+            "linked-collision filtering has no explicit owner-pair entry; keep collisions on or install the pair sidecar",
+        ));
+    }
     if joint.header_size != JOINT_SIZE {
         return Err(validate::bad("header_size", "unexpected joint record size"));
     }
@@ -130,12 +159,6 @@ pub fn resolve(joint: &PpfMmsJointSpring6DofV1, scale: f64) -> Result<ResolvedSp
     }
     if joint.flags & FLAG_USE_LINEAR_FRAME_A == 0 {
         return Err(validate::unsupported("flags", "use_linear_reference_frame_a must be set"));
-    }
-    if joint.flags & FLAG_COLLIDE_CONNECTED == 0 {
-        return Err(crate::JointSpecError::new(
-            validate::COLLISION, "flags",
-            "linked-collision filtering is not carried by the first spring6dof patch; keep collisions on",
-        ));
     }
     if joint.coordinate_model != COORDINATE_MODEL_BULLET_EULER_XYZ {
         return Err(validate::unsupported("coordinate_model", "unsupported coordinate model"));
@@ -241,5 +264,27 @@ mod tests {
         assert_eq!(resolved.record.upper[0], 0.4);
         assert_eq!(resolved.record.equilibrium[0], 0.1);
         assert_eq!(resolved.record.equilibrium[3], 0.25);
+    }
+}
+
+
+#[cfg(test)]
+mod disabled_pair_authoring_tests {
+    use super::*;
+    use crate::record;
+    fn joint() -> PpfMmsJointSpring6DofV1 {
+        let axis=PpfMmsAxisSpringV1 { mode:record::MODE_FREE, lower:0.0, upper:0.0, spring_enabled:0, stiffness:0.0, damping:0.0, equilibrium:0.0, reserved:0 };
+        let mut m=[0.0f32;16];m[0]=1.0;m[5]=1.0;m[10]=1.0;m[15]=1.0;
+        PpfMmsJointSpring6DofV1 { header_size:JOINT_SIZE, version:JOINT_VERSION, body_a:0, body_b:1, body_a_kind:BODY_KIND_DYNAMIC, body_b_kind:BODY_KIND_DYNAMIC,
+            flags:FLAG_ENABLED|FLAG_COLLIDE_CONNECTED|FLAG_USE_LINEAR_FRAME_A, coordinate_model:COORDINATE_MODEL_BULLET_EULER_XYZ,
+            frame_a:m, frame_b:m, linear:[axis;3], angular:[axis;3], limit_weight_linear:0.0, limit_weight_angular:0.0, reserved:[0,0] }
+    }
+    #[test]
+    fn disabled_connected_collision_requires_an_explicit_pair() {
+        let mut value=joint();
+        value.flags &= !FLAG_COLLIDE_CONNECTED;
+        assert_eq!(resolve(&value,1.0).unwrap_err().code,"JOINT_SPRING6DOF_COLLISION_UNSUPPORTED");
+        assert!(resolve_with_disabled_pairs(&value,1.0,&[(1,0)]).unwrap().collide_connected==false);
+        assert_eq!(resolve_with_disabled_pairs(&value,1.0,&[(0,2)]).unwrap_err().code,"JOINT_SPRING6DOF_COLLISION_UNSUPPORTED");
     }
 }

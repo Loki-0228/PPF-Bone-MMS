@@ -114,6 +114,61 @@ _Static_assert(sizeof(PpfMmsJointSpring6DofV1) == 368, "PpfMmsJointSpring6DofV1 
 #endif
 
 /* -------------------------------------------------------------------------
+ * In-memory root-prescribed / body-control channel (ABI-HOST OWNED).
+ *
+ * Kinematic is the accepted bridge mode for the first acceptance scene. Keys
+ * use the sealed root sampler: linear center + shortest-arc slerp; the first
+ * key is t=0 and times are strictly increasing. `mode`: 0 static, 1 kinematic.
+ * `pose_binding`: 0 none, 1 absolute, 2 current_hold, 3 rigid_delta_v1.
+ * The body UUID is derived from body_id by the bridge; a root must name an
+ * existing body and be installed before the first step.
+ * ------------------------------------------------------------------------- */
+typedef struct PpfMmsRootKeyV1 {
+    double time_s;
+    double center_world_m[3];
+    double rotation_world_wxyz[4];
+} PpfMmsRootKeyV1;
+
+typedef struct PpfMmsRootControlEventV1 {
+    double time_s;
+    uint32_t mode;          /* 0 static, 1 kinematic, 2 dynamic */
+    uint32_t pose_binding;  /* 0 none, 1 absolute, 2 current_hold, 3 rigid_delta_v1 */
+    uint32_t reserved;      /* 0 */
+} PpfMmsRootControlEventV1;
+
+typedef struct PpfMmsRootBodyV1 {
+    uint32_t header_size;
+    uint32_t version;       /* 1 */
+    uint32_t body_id;
+    uint32_t mode;          /* 0 static, 1 kinematic */
+    uint32_t key_count;
+    const PpfMmsRootKeyV1* keys;
+    uint32_t control_count;
+    const PpfMmsRootControlEventV1* controls;
+} PpfMmsRootBodyV1;
+
+typedef struct PpfMmsRootMotionSetV1 {
+    uint32_t header_size;
+    uint32_t version;       /* 1 */
+    uint32_t body_controls; /* 0/1; 1 currently refused for bridge install */
+    uint32_t body_count;
+    const PpfMmsRootBodyV1* bodies;
+} PpfMmsRootMotionSetV1;
+
+int32_t ppf_mms_set_root_motion_v1(PpfMmsBridge* bridge, const PpfMmsRootMotionSetV1* roots);
+
+/* Explicit owner-pair collision exclusions. Call before the first step; the
+ * joint record must clear FLAG_COLLIDE_CONNECTED for exactly these pairs. */
+typedef struct PpfMmsCollisionPairV1 {
+    uint32_t body_a;
+    uint32_t body_b;
+    uint32_t reserved; /* 0 */
+} PpfMmsCollisionPairV1;
+
+int32_t ppf_mms_set_disabled_collision_pairs_v1(
+    PpfMmsBridge* bridge, const PpfMmsCollisionPairV1* pairs, uint32_t count);
+
+/* -------------------------------------------------------------------------
  * Real-core path (v2): the bridge drives the in-process solver library.
  * Vertices are world-space metres; triangles/tetrahedra index into the body's
  * own vertex block. kind: 0 dynamic PDRD, 1 static (hard pinned), 2 kinematic

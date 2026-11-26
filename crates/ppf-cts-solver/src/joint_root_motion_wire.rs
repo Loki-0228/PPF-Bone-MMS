@@ -644,6 +644,91 @@ pub fn sample_normalized_keys(body:&str, keys:&[NormalizedKey], time_s:f64)->Roo
         }
     }
 impl ValidatedRootMotion {
+    /// Build a root directly from an in-memory authoring program, without a
+    /// CBOR sidecar. The validation is the same as the sealed v1/v2/v3 path:
+    /// canonical non-world UUIDs, one scene, finite strictly increasing keys,
+    /// first key at t=0, normalized/shortest-arc quaternions, and the control
+    /// event policy. `body_controls` is the scene-level feature bit; dynamic
+    /// modes and pose-binding events are refused without it.
+    pub fn from_in_memory(
+        scene_uuid: String,
+        body_uuid: String,
+        runtime_body_index: u32,
+        mode: RootMotionMode,
+        keys: Vec<NormalizedKey>,
+        control_events: Vec<RootControlEvent>,
+        body_controls: bool,
+    ) -> RootResult<Self> {
+        if !canonical_nonworld_uuid(&scene_uuid) {
+            return Err(error(CODE_BODY_BINDING, None, None, "scene_uuid", "nonzero canonical lowercase UUID required"));
+        }
+        if !canonical_nonworld_uuid(&body_uuid) {
+            return Err(error(CODE_BODY_BINDING, Some(&body_uuid), None, "body_uuid", "nonzero canonical lowercase UUID required"));
+        }
+        if mode == RootMotionMode::Dynamic && !body_controls {
+            return Err(error(CODE_REQUIRED_FEATURES, Some(&body_uuid), None, "mode", "dynamic root mode requires pdrd_body_controls_v1"));
+        }
+        if keys.is_empty() {
+            return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), None, "keys", "at least one key required"));
+        }
+        if keys.len() > MAX_KEYS_PER_ROOT_V2 {
+            return Err(error(CODE_CAPACITY_OVERFLOW, Some(&body_uuid), None, "keys", "per-root key count exceeds 4096"));
+        }
+        let mut out: Vec<NormalizedKey> = Vec::with_capacity(keys.len());
+        for (i, key) in keys.into_iter().enumerate() {
+            if !key.time_s.is_finite() || key.time_s < 0.0 || (i == 0 && key.time_s != 0.0) {
+                return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), Some(i), "time_s", "finite nonnegative key times required, first at zero"));
+            }
+            if out.last().is_some_and(|prev| key.time_s <= prev.time_s) {
+                return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), Some(i), "time_s", "strictly increasing key times required"));
+            }
+            let mut center = key.pose.center_world_m;
+            if center.iter().any(|v| !v.is_finite()) {
+                return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), Some(i), "center_world_m", "finite f64 required"));
+            }
+            let mut q = key.pose.rotation_world_wxyz;
+            if q.iter().any(|v| !v.is_finite()) {
+                return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), Some(i), "rotation_world_wxyz", "finite f64 required"));
+            }
+            let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if !norm.is_finite() || (norm - 1.0).abs() > 1e-6 {
+                return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), Some(i), "rotation_world_wxyz", "quaternion norm outside 1e-6 of one"));
+            }
+            for v in &mut q { *v /= norm; }
+            if let Some(prev) = out.last() {
+                let mut dot = dot4(prev.pose.rotation_world_wxyz, q);
+                if dot < 0.0 { for v in &mut q { *v = -*v; } dot = -dot; }
+                if dot <= 1e-8 {
+                    return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), Some(i), "rotation_world_wxyz", "ambiguous adjacent half-turn"));
+                }
+            }
+            out.push(NormalizedKey { time_s: key.time_s, pose: RootPose { center_world_m: center, rotation_world_wxyz: q } });
+        }
+        if mode == RootMotionMode::Static && control_events.is_empty() && out.len() != 1 {
+            return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), None, "body.keys", "static needs exactly one key unless control events are present"));
+        }
+        if mode == RootMotionMode::Kinematic && out.len() < 2 && control_events.is_empty() {
+            return Err(error(CODE_INVALID_KEYS, Some(&body_uuid), None, "body.keys", "kinematic needs at least two keys unless control events are present"));
+        }
+        let wire_events: Vec<RootControlEventWire> = control_events.iter().map(|event| RootControlEventWire {
+            time_s: WireF64(event.time_s),
+            mode: match event.mode {
+                RootControlMode::Static => RootControlMode::Static,
+                RootControlMode::Kinematic => RootControlMode::Kinematic,
+                RootControlMode::Dynamic => RootControlMode::Dynamic,
+            },
+            pose_binding: event.pose_binding,
+        }).collect();
+        let validated_events = validate_controls(&wire_events, mode, &body_uuid)?;
+        if !body_controls && (mode == RootMotionMode::Dynamic || validated_events.iter().any(|event| event.pose_binding.is_some())) {
+            return Err(error(CODE_REQUIRED_FEATURES, Some(&body_uuid), None, "control_events", "dynamic mode/pose binding requires pdrd_body_controls_v1"));
+        }
+        Ok(ValidatedRootMotion {
+            scene_uuid, body_uuid, runtime_body_index, mode,
+            keys: out, control_events: validated_events, reference_transform: None,
+        })
+    }
+
     /// Stateless, deterministic world-native-frame sample at physical T.
     pub fn sample(&self, time_s: f64) -> RootResult<RootPose> {
         sample_normalized_keys(&self.body_uuid,&self.keys,time_s)
@@ -975,5 +1060,38 @@ impl ValidatedRootMotion {
             }
         }
         Ok(max_residual)
+    }
+}
+
+
+#[cfg(test)]
+mod in_memory_authoring_tests {
+    use super::*;
+    fn key(t:f64,x:f64)->NormalizedKey {
+        NormalizedKey { time_s:t, pose: RootPose { center_world_m:[x,0.0,0.0], rotation_world_wxyz:[1.0,0.0,0.0,0.0] } }
+    }
+    #[test]
+    fn builds_and_samples_a_kinematic_root_without_a_sidecar() {
+        let root=ValidatedRootMotion::from_in_memory(
+            "11111111-1111-4111-8111-111111111111".into(),
+            "22222222-2222-4222-8222-222222222222".into(),
+            7, RootMotionMode::Kinematic,
+            vec![key(0.0,0.0),key(1.0,2.0)], vec![], false,
+        ).unwrap();
+        assert_eq!(root.runtime_body_index,7);
+        assert_eq!(root.sample(0.5).unwrap().center_world_m[0],1.0);
+    }
+    #[test]
+    fn static_needs_one_key_and_controls_need_the_feature() {
+        assert!(ValidatedRootMotion::from_in_memory(
+            "11111111-1111-4111-8111-111111111111".into(),
+            "22222222-2222-4222-8222-222222222222".into(),
+            0, RootMotionMode::Static, vec![key(0.0,0.0),key(1.0,1.0)], vec![], false,
+        ).is_err());
+        assert!(ValidatedRootMotion::from_in_memory(
+            "11111111-1111-4111-8111-111111111111".into(),
+            "22222222-2222-4222-8222-222222222222".into(),
+            0, RootMotionMode::Dynamic, vec![key(0.0,0.0)], vec![], false,
+        ).is_err());
     }
 }
