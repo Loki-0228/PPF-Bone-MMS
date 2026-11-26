@@ -148,6 +148,35 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 未声明该能力或宿主低于 1.5 时 `create` 仍收到 `MmsPhysicsSceneV1`（`{40, 1, 0}`），全部刚体使用原始形状代理，行为与之前版本一致。
 
+## 上游求解器桥接（实验，默认关闭）
+
+除内置的 PDRD 刚体循环外，插件还可以把整个场景交给上游 PPF 求解器（`ppf_mms_bridge.dll`，由 `crates/ppf-mms-bridge` 以 C ABI 导出）。该路径默认关闭，只有设置环境变量 `MMS_PPF_BRIDGE=1` 时才尝试；不设置时行为与本版本之前完全相同，仍走本地 Bullet/PDRD 循环。
+
+`plugin.json` 通过 `nativeDependencies` 声明 `ppf_mms_bridge.dll`，构建时把它链接为导入库并复制到 `build/Release/PPFBone`。插件与桥之间只传 C ABI 的 POD 记录，不跨模块传 STL 容器、C++ 对象或异常。
+
+### 场景映射
+
+| MMS 输入 | 桥接表示 |
+| --- | --- |
+| `MmsPhysicsBodyHullV1` 点云 | `btShapeHull` 求凸包三角网格，顶点变换到世界坐标后交给 `PpfMmsBodyDescV2` |
+| 无点云的盒 / 球 / Y 轴胶囊 | 盒用 8 顶点 12 三角形；球和胶囊先采样再求凸包 |
+| 平面 | 桥只接受闭合网格，平面表示为贴着表面下方的薄板 |
+| `MmsPhysicsJointV1` | `PpfMmsJointSpring6DofV1`，含每轴模式、弹簧、阻尼、平衡点与限位权重 |
+| `disableLinkedCollision` | `PpfMmsCollisionPairV1`，随 `ppf_mms_create_v2_with_pairs` 在创建期安装 |
+| 每步速度 / 力 | `PPF_MMS_INPUT_VELOCITY` / `PPF_MMS_INPUT_FORCE`（力是单步速度冲量，见桥头文件的语义说明） |
+
+桥的 root 通道要求被驱动刚体是自由的 PDRD 刚体，并且是某个已启用关节的父端。满足条件的运动学刚体在创建时以自由刚体传入并注册为 root，之后每步通过 `ppf_mms_update_root_motion_v1` 跟随宿主位姿；不满足条件的运动学刚体按静态钉在初始位姿。
+
+桥返回的是每个刚体的质心位姿，不是 MMS 传入的原点变换。读回时用刚体局部质心偏移把质心还原成原点；非动态刚体直接回显宿主传入的位姿，满足宿主对非动态刚体必须保持位姿的要求。
+
+### 当前状态
+
+已用宿主 ABI 1.5 的真实场景验证到创建阶段：`rigid140`（46 个刚体、27 个关节）能整场经桥创建，46 个刚体全部转成凸包刚体，27 个关节按 `SOFT_INSTALL rows=27 bodies=46` 安装。
+
+首步仍被上游求解器拒绝：PCG 在一万次迭代上限内不收敛（相对残差 0.68 至 0.05，`pcg_success=false`，其余 CCD、相交、Newton、pin、接触分离标志均为 true）。去掉关节、重力、root、平面和限制刚体数的对照都仍然失败，说明不是单一元素引起，尚未定位根因。
+
+因此该路径还不能替代本地循环：场景不支持、桥缺失或桥返回失败时，插件打印 `MMS_PPF_BRIDGE fallback: <原因>` 到 stderr 并回退本地求解器。默认仍走本地求解器，不应据此认为插件已经在用上游求解器。
+
 ## 诊断（默认关闭）
 
 以下环境变量只增加日志或提供 A/B 对照；不设置时物理行为与之前版本完全一致。两者都在创建世界时读取；简化开关在构建每个宿主凸包时读取。
@@ -158,6 +187,7 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
   `summary steps=<n> avgStepMs=<f> minStepMs=<f> maxStepMs=<f> avgContactMs=<f> avgSolveMs=<f> hullBuildMs=<f> hulls=<n> hullVertexTotal=<n> hullVertexMax=<n>`。
   关闭时不做 QPC 调用，也不创建或追加日志文件。
 - `MMS_PPF_HULL_SIMPLIFY=0`：关闭密集点云的 `btShapeHull` 简化，作为 A/B 对照；不设置或为非 0 值时保持默认的简化行为。该开关只改变接触形状的顶点预算，物理参数与其他默认路径不变。
+- `MMS_PPF_BRIDGE=1`：创建世界时优先尝试上游求解器桥接，失败或场景不支持时回退本地循环并打印原因。该变量不是开关某个优化，而是选择另一条求解路径，默认关闭。
 
 ## 测试
 
