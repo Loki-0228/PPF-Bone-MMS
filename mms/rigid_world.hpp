@@ -67,6 +67,33 @@ inline unsigned SubstepsWithinPace(unsigned normalized, unsigned pace, unsigned 
     return std::clamp(std::min(normalized, pace), 1u, maxSubsteps);
 }
 
+// Optional service-1.3 step attributes. The host marks such a step with
+// h.minor >= 1 and a size covering MmsPhysicsStepV1_1; the base fields keep
+// their original meaning (seconds is authored 30 fps timeline time).
+struct StepTiming {
+    float timelineSpeed;
+    uint32_t stepRateHz;
+    uint32_t referenceRateHz;
+    float frameBudgetSeconds;
+};
+
+inline constexpr uint32_t maxTimingRate = 1000;
+
+inline bool ReadStepTiming(const MmsPhysicsStepV1& step, StepTiming& timing) {
+    if (step.h.minor < 1 || step.h.size < sizeof(MmsPhysicsStepV1_1)) return false;
+    const auto& timed = reinterpret_cast<const MmsPhysicsStepV1_1&>(step);
+    // A malformed record keeps the legacy base fields instead of failing the step.
+    if (!std::isfinite(timed.timelineSpeed) || !(timed.timelineSpeed > 0.f)) return false;
+    if (timed.stepRateHz < 1 || timed.stepRateHz > maxTimingRate) return false;
+    if (timed.referenceRateHz < 1 || timed.referenceRateHz > maxTimingRate) return false;
+    // The host frame budget is wall-clock seconds per catch-up pass; zero means
+    // offline simulation and is valid, negative or over one second is malformed.
+    if (!std::isfinite(timed.frameBudgetSeconds) || timed.frameBudgetSeconds < 0.f ||
+        timed.frameBudgetSeconds > 1.f) return false;
+    timing = {timed.timelineSpeed, timed.stepRateHz, timed.referenceRateHz, timed.frameBudgetSeconds};
+    return true;
+}
+
 MmsResult MMS_CALL CreateWorld(void*, const MmsPhysicsSceneV1*, MmsPhysicsWorld*) noexcept;
 MmsResult MMS_CALL StepWorld(void*, MmsPhysicsWorld, const MmsPhysicsStepV1*) noexcept;
 void MMS_CALL DestroyWorld(void*, MmsPhysicsWorld) noexcept;

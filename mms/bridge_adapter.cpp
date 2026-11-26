@@ -1,4 +1,5 @@
 #include "bridge_adapter.hpp"
+#include "rigid_world.hpp"
 #include "ppf_mms_bridge.h"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <btBulletCollisionCommon.h>
 #include <BulletCollision/CollisionShapes/btShapeHull.h>
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -125,7 +127,20 @@ struct BridgeWorld::Impl {
     std::vector<KinematicRef> kinematic;
     std::vector<PpfMmsRootKeyV1> root_keys;
     std::vector<PpfMmsRootBodyV1> root_bodies;
+    // The host pose each root received on the previous step, so the substep
+    // split can carry the root along instead of snapping it at step start.
+    // The centroid pose each root held on the previous host step, in the same
+    // form the per-step update carries, so a substep split can interpolate
+    // between them instead of snapping the root a whole step ahead.
+    std::vector<PpfMmsRootPoseUpdateV1> root_previous;
+    std::vector<PpfMmsRootPoseUpdateV1> root_posed; // scratch, reused per substep
     uint32_t pinned_kinematic=0; // kinematic bodies the root channel cannot own
+    // The service-1.3 substep split: the host's authored step is consumed at
+    // referenceRateHz, so changing the playback frame rate changes how much
+    // authored time one host step covers without changing the solver's dt.
+    unsigned max_substeps=1;
+    float step_cost=0.f;       // EMA of one host step's wall seconds
+    unsigned last_substeps=1;
 };
 
 // Row-major inverse of a rigid transform (rotation orthonormal, translation p).
@@ -152,12 +167,13 @@ void TransformPoint3(const float* m,const float* p,float* out){
         out[row]=m[4*row+0]*p[0]+m[4*row+1]*p[1]+m[4*row+2]*p[2]+m[4*row+3];
 }
 
-BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,std::string& error){
+BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,unsigned maxSubsteps,std::string& error){
     if(scene.bodyCount==0||scene.bodyCount>4096){error="body count";return nullptr;}
     if(!scene.bodies||!scene.initialStates){error="missing bodies/states";return nullptr;}
     auto* w=new(std::nothrow) BridgeWorld; if(!w)return nullptr;
     w->impl_=new(std::nothrow) Impl; if(!w->impl_){delete w;return nullptr;}
     auto& d=*w->impl_; d.body_count=scene.bodyCount;
+    d.max_substeps=std::max(1u,std::min(maxSubsteps,8u));
     d.vertices.resize(scene.bodyCount);d.indices.resize(scene.bodyCount);d.bodies.resize(scene.bodyCount);
     d.centroid_local.resize(scene.bodyCount);
     d.motions.resize(scene.bodyCount);
@@ -382,6 +398,19 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
             rb.header_size=sizeof(rb);rb.version=1;rb.body_id=ref.body;rb.mode=1;
             rb.key_count=2;rb.keys=&d.root_keys[2*k];rb.control_count=0;rb.controls=nullptr;
         }
+        // The substep split interpolates from the previous host pose, so seed it
+        // with the pose the roots were installed at.
+        // Delta is identity at the created frame, so every root starts at its
+        // rest centroid with an identity rotation; the rest vectors already
+        // carry the body's orientation.
+        d.root_previous.resize(d.kinematic.size());
+        d.root_posed.resize(d.kinematic.size());
+        for(std::size_t k=0;k<d.kinematic.size();++k){
+            auto& start=d.root_previous[k];std::memset(&start,0,sizeof(start));
+            start.header_size=sizeof(start);start.version=1;start.body_id=d.kinematic[k].body;
+            for(int axis=0;axis<3;++axis)start.center_world_m[axis]=d.kinematic[k].centroid_world[axis];
+            start.rotation_world_wxyz[0]=1.0;
+        }
         PpfMmsRootMotionSetV1 set{};set.header_size=sizeof(set);set.version=1;set.body_controls=0;
         set.body_count=static_cast<uint32_t>(d.root_bodies.size());set.bodies=d.root_bodies.data();
         const int32_t rootStatus=ppf_mms_set_root_motion_v1(d.bridge,&set);
@@ -426,19 +455,70 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
         QuaternionFromMatrix(delta,update.rotation_world_wxyz);
         updates.push_back(update);
     }
-    if(!updates.empty()){
-        const int32_t rootStatus=ppf_mms_update_root_motion_v1(impl_->bridge,updates.data(),static_cast<uint32_t>(updates.size()));
-        if(rootStatus!=PPF_MMS_STATUS_OK)return MMS_E_FAILED;
+    // The host's authored step must be consumed at referenceRateHz, exactly as
+    // the local solver does: otherwise the bridge's internal dt follows the
+    // playback frame rate (one 1/30 advance at 30 fps, one 1/30 and one 1/60 at
+    // 60 fps) and the same authored time integrates differently. Split the host
+    // step into substeps of the reference length, then let the wall budget cap
+    // the count on a real-time host.
+    const float hostSeconds=step.seconds>0.f?step.seconds:1.f/60.f;
+    unsigned substeps=1;
+    StepTiming timing{};
+    if(ReadStepTiming(step,timing)){
+        constexpr float rateEpsilon=1e-4f;
+        const float referenceSteps=std::ceil(hostSeconds*float(timing.referenceRateHz)-rateEpsilon);
+        const auto normalized=static_cast<unsigned>(
+            std::clamp(referenceSteps,1.f,float(impl_->max_substeps)));
+        substeps=normalized;
+        const auto pace=PacedSubsteps(StepWallBudget(timing.stepRateHz,timing.frameBudgetSeconds),
+                                      impl_->step_cost,impl_->last_substeps,impl_->max_substeps);
+        substeps=SubstepsWithinPace(normalized,pace,impl_->max_substeps);
     }
-    PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();si.dt=step.seconds>0?step.seconds:1.f/60.f;
-    PpfMmsStepOutput so{};so.body_count=impl_->body_count;so.outputs=out.data();
-    const int32_t stepStatus=ppf_mms_step(impl_->bridge,&si,&so);
-    if(stepStatus!=PPF_MMS_STATUS_OK){
-        if(getenv("MMS_PPF_DIAG"))
-            std::fprintf(stderr,"MMS_PPF_DIAG step failed status=%d err=%s\n",
-                         int(stepStatus),ppf_mms_last_error()?ppf_mms_last_error():"(none)");
-        return MMS_E_FAILED;
+    if(getenv("MMS_PPF_DIAG"))
+        std::fprintf(stderr,"MMS_PPF_DIAG substeps=%u hostSeconds=%.6f\n",substeps,double(hostSeconds));
+    const auto stepStart=std::chrono::steady_clock::now();
+    for(unsigned sub=0;sub<substeps;++sub){
+        if(!updates.empty()){
+            // Carry the root from its last pose to this step's pose across the
+            // substeps, so a split does not move the root a whole step early.
+            const float t=float(sub+1)/float(substeps);
+            auto& posed=impl_->root_posed;
+            for(std::size_t k=0;k<updates.size();++k){
+                const auto& previous=impl_->root_previous[k];
+                auto& pose=posed[k];
+                pose=updates[k];
+                for(int axis=0;axis<3;++axis)
+                    pose.center_world_m[axis]=previous.center_world_m[axis]+
+                        (updates[k].center_world_m[axis]-previous.center_world_m[axis])*double(t);
+                // nlerp is enough: one substep moves the root a fraction of a step.
+                double blended[4];double norm=0.0;
+                for(int q=0;q<4;++q){
+                    blended[q]=previous.rotation_world_wxyz[q]+
+                        (updates[k].rotation_world_wxyz[q]-previous.rotation_world_wxyz[q])*double(t);
+                    norm+=blended[q]*blended[q];
+                }
+                norm=std::sqrt(norm);
+                if(norm>0.0)for(int q=0;q<4;++q)pose.rotation_world_wxyz[q]=blended[q]/norm;
+            }
+            const int32_t rootStatus=ppf_mms_update_root_motion_v1(impl_->bridge,posed.data(),
+                                                                   static_cast<uint32_t>(posed.size()));
+            if(rootStatus!=PPF_MMS_STATUS_OK)return MMS_E_FAILED;
+        }
+        PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();
+        si.dt=hostSeconds/float(substeps);
+        PpfMmsStepOutput so{};so.body_count=impl_->body_count;so.outputs=out.data();
+        const int32_t stepStatus=ppf_mms_step(impl_->bridge,&si,&so);
+        if(stepStatus!=PPF_MMS_STATUS_OK){
+            if(getenv("MMS_PPF_DIAG"))
+                std::fprintf(stderr,"MMS_PPF_DIAG step failed status=%d err=%s\n",
+                             int(stepStatus),ppf_mms_last_error()?ppf_mms_last_error():"(none)");
+            return MMS_E_FAILED;
+        }
     }
+    impl_->last_substeps=substeps;
+    impl_->step_cost=UpdateStepCost(impl_->step_cost,
+        std::chrono::duration<float>(std::chrono::steady_clock::now()-stepStart).count());
+    for(std::size_t k=0;k<updates.size();++k)impl_->root_previous[k]=updates[k];
     for(uint32_t i=0;i<impl_->body_count;++i){
         auto& dst=step.output[i];
         dst.id=step.input[i].id;

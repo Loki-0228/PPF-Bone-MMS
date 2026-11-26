@@ -21,7 +21,6 @@ namespace ppf::mms {
 namespace {
 
 constexpr float infinity = std::numeric_limits<float>::infinity();
-constexpr uint32_t maxTimingRate = 1000;
 constexpr uint32_t maxHullPoints = 65536;
 
 // One body's optional collision points from the service-1.5 scene extension.
@@ -65,31 +64,6 @@ double ElapsedMilliseconds(const LARGE_INTEGER& begin, const LARGE_INTEGER& end)
     if (frequency.QuadPart <= 0) return 0.0;
     return 1000.0 * static_cast<double>(end.QuadPart - begin.QuadPart) /
         static_cast<double>(frequency.QuadPart);
-}
-
-// Optional service-1.3 step attributes. The host marks such a step with
-// h.minor >= 1 and a size covering MmsPhysicsStepV1_1; the base fields keep
-// their original meaning (seconds is authored 30 fps timeline time).
-struct StepTiming {
-    float timelineSpeed;
-    uint32_t stepRateHz;
-    uint32_t referenceRateHz;
-    float frameBudgetSeconds;
-};
-
-bool ReadStepTiming(const MmsPhysicsStepV1& step, StepTiming& timing) {
-    if (step.h.minor < 1 || step.h.size < sizeof(MmsPhysicsStepV1_1)) return false;
-    const auto& timed = reinterpret_cast<const MmsPhysicsStepV1_1&>(step);
-    // A malformed record keeps the legacy base fields instead of failing the step.
-    if (!std::isfinite(timed.timelineSpeed) || !(timed.timelineSpeed > 0.f)) return false;
-    if (timed.stepRateHz < 1 || timed.stepRateHz > maxTimingRate) return false;
-    if (timed.referenceRateHz < 1 || timed.referenceRateHz > maxTimingRate) return false;
-    // The host frame budget is wall-clock seconds per catch-up pass; zero means
-    // offline simulation and is valid, negative or over one second is malformed.
-    if (!std::isfinite(timed.frameBudgetSeconds) || timed.frameBudgetSeconds < 0.f ||
-        timed.frameBudgetSeconds > 1.f) return false;
-    timing = {timed.timelineSpeed, timed.stepRateHz, timed.referenceRateHz, timed.frameBudgetSeconds};
-    return true;
 }
 
 btVector3 ReadVector(const float* v) { return {v[0], v[1], v[2]}; }
@@ -761,8 +735,12 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
         }
         if (EnvEnabled(L"MMS_PPF_BRIDGE")) {
             std::string why;
+            const unsigned maxSubsteps = user
+                ? std::clamp(static_cast<const EngineSettings*>(user)->maxSubsteps, 1u, defaultMaxSubsteps)
+                : defaultMaxSubsteps;
             if (auto* bridge = BridgeWorld::Create(*scene,
-                    meshScene ? reinterpret_cast<const MmsPhysicsSceneV1_1*>(scene) : nullptr, why)) {
+                    meshScene ? reinterpret_cast<const MmsPhysicsSceneV1_1*>(scene) : nullptr,
+                    maxSubsteps, why)) {
                 auto* slot = new WorldSlot;
                 slot->bridge = bridge;
                 *out = reinterpret_cast<MmsPhysicsWorld>(slot);

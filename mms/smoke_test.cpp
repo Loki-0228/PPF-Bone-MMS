@@ -892,6 +892,45 @@ void CheckBridgeAdapter(const MmsPhysicsSolverV1& api) {
 }
 
 
+// The bridge must consume the host's authored step at referenceRateHz, exactly
+// as the local solver does. A 1/30 authored step at 60 Hz therefore has to land
+// where two 1/60 steps land; if the split is missing, the bridge takes one
+// 1/30 advance and the trajectories diverge.
+void CheckBridgeSubsteps(const MmsPhysicsSolverV1& api) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
+    // A contact scene, not a free fall: an exact integrator lands a falling box
+    // in the same place at either step length, so only a resting contact can
+    // tell the substep split apart. A box floor rather than a plane, because the
+    // bridge represents a plane as a slab and the difference would be the
+    // representation, not the step length.
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX),
+                             Body(2, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC)};
+    auto floor = Body(2, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC);
+    floor.size[0] = 4.f;
+    floor.size[1] = .25f;
+    floor.size[2] = 4.f;
+    bodies[1] = floor;
+    auto states = std::array{Pose(1, 0.f, 6.f), Pose(2)};
+    states[1].world[13] = -.25f;
+    // One bridge session at a time in this process, so the two runs are
+    // sequential: an 8 x 1/30 authored run against a 16 x 1/60 one.
+    float landed[2] = {0.f, 0.f};
+    const Timing wide{1.f / 30.f, 1.f, 30, 60, 0.f};
+    const Timing narrow{1.f / 60.f, 1.f, 60, 60, 0.f};
+    for (int run = 0; run < 2; ++run) {
+        Scene<2> world(api, bodies, states);
+        if (run == 0) world.StepTimed(8, wide, "step one authored 1/30 frame through the bridge");
+        else world.StepTimed(16, narrow, "step two authored 1/60 frames through the bridge");
+        landed[run] = world.state[0].world[13];
+    }
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    // With the split the two runs land on the same point (the measured drop is
+    // exactly 0). Without it the 1/30 run lands 0.043 lower, so this bound has
+    // teeth rather than merely being satisfied.
+    Check(std::abs(landed[0] - landed[1]) < .01f,
+          "bridge consumes the authored step at the reference rate");
+}
+
 void CheckBridgeJoint(const MmsPhysicsSolverV1& api) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX)};
@@ -1036,6 +1075,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
     CheckDiagnostics(meshHost.solver, lastHullVertexCount);
     CheckBridgeAdapter(meshHost.solver);
+    CheckBridgeSubsteps(meshHost.solver);
     CheckBridgeJoint(meshHost.solver);
     CheckBridgeHull(meshHost.solver);
     CheckBridgeKinematicRoot(meshHost.solver);
