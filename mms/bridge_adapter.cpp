@@ -315,7 +315,27 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         }
         dst.limit_weight_linear=200000.f;dst.limit_weight_angular=2000.f;
     }
-    PpfMmsSceneDescV2 desc{};desc.header_size=sizeof(desc);desc.version=2;desc.body_count=d.body_count;desc.body_count=d.body_count;
+    // MMS carries a per-body collision group/mask, the Bullet checkCollideWith
+    // rule. The bridge has no group/mask field, only an explicit disabled-pair
+    // table, so translate the masks into it: a pair collides only when each
+    // body's group bit is inside the other body's mask. MMD uses this to keep
+    // neighbouring rigid bodies (shared bone, chained hair) out of contact; the
+    // bridge would otherwise collide every pair.
+    for(uint32_t i=0;i<d.body_count;++i)
+        for(uint32_t j=i+1;j<d.body_count;++j){
+            int32_t gi=scene.bodies[i].collisionGroup,mi=scene.bodies[i].collisionMask;
+            int32_t gj=scene.bodies[j].collisionGroup,mj=scene.bodies[j].collisionMask;
+            // An unset (zero) group or mask means "collide with everything"; a
+            // bare ABI test scene leaves both at zero.
+            if(gi==0)gi=1;if(gj==0)gj=1;
+            if(mi==0)mi=-1;if(mj==0)mj=-1;
+            if((gi&mj)!=0&&(gj&mi)!=0)continue;
+            bool already=false;
+            for(const auto& p:d.pairs)
+                if((p.body_a==i&&p.body_b==j)||(p.body_a==j&&p.body_b==i)){already=true;break;}
+            if(!already)d.pairs.push_back({i,j,0});
+        }
+    PpfMmsSceneDescV2 desc{};desc.header_size=sizeof(desc);desc.version=2;desc.body_count=d.body_count;
     desc.bodies=d.bodies.data();desc.joint_count=scene.jointCount;desc.joints=d.joints.empty()?nullptr:d.joints.data();desc.gravity[0]=0.f;desc.gravity[1]=-9.81f;desc.gravity[2]=0.f;
     desc.world_scaling=1.f;desc.frame_dt=1.f/60.f;desc.fps=60.0;
     const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.empty()?nullptr:d.pairs.data(),static_cast<uint32_t>(d.pairs.size()),&d.bridge);
