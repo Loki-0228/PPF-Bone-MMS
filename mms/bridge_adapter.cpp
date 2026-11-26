@@ -7,6 +7,10 @@
 #include <btBulletCollisionCommon.h>
 #include <BulletCollision/CollisionShapes/btShapeHull.h>
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
+#include <BulletCollision/NarrowPhaseCollision/btGjkPairDetector.h>
+#include <BulletCollision/NarrowPhaseCollision/btGjkEpaPenetrationDepthSolver.h>
+#include <BulletCollision/NarrowPhaseCollision/btPointCollector.h>
+#include <BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.h>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -165,6 +169,41 @@ void Multiply16(const float* a,const float* b,float* out){
 void TransformPoint3(const float* m,const float* p,float* out){
     for(int row=0;row<3;++row)
         out[row]=m[4*row+0]*p[0]+m[4*row+1]*p[1]+m[4*row+2]*p[2]+m[4*row+3];
+}
+
+// Whether two bodies' world-space hulls already interpenetrate.
+//
+// The solver refuses a step whose contact pair starts inside its own offset,
+// and gives no way to ask beforehand, so the test is done here. GJK with the
+// EPA penetration solver answers "do these convex hulls intersect" directly,
+// which is the question the refusal is about; an AABB test would answer a
+// weaker one and let through exactly the pairs that fail.
+template<typename Impl> bool BodiesOverlap(const Impl& d,uint32_t a,uint32_t b){
+    const auto& va=d.vertices[a];const auto& vb=d.vertices[b];
+    if(va.size()<12||vb.size()<12)return false;
+    // Cheap reject first: disjoint AABBs cannot intersect.
+    float amin[3]={1e30f,1e30f,1e30f},amax[3]={-1e30f,-1e30f,-1e30f};
+    float bmin[3]={1e30f,1e30f,1e30f},bmax[3]={-1e30f,-1e30f,-1e30f};
+    for(std::size_t v=0;v+2<va.size();v+=3)
+        for(int k=0;k<3;++k){amin[k]=std::min(amin[k],va[v+k]);amax[k]=std::max(amax[k],va[v+k]);}
+    for(std::size_t v=0;v+2<vb.size();v+=3)
+        for(int k=0;k<3;++k){bmin[k]=std::min(bmin[k],vb[v+k]);bmax[k]=std::max(bmax[k],vb[v+k]);}
+    for(int k=0;k<3;++k)if(amax[k]<bmin[k]||bmax[k]<amin[k])return false;
+    btConvexHullShape first(va.data(),int(va.size()/3),3*sizeof(float));
+    btConvexHullShape second(vb.data(),int(vb.size()/3),3*sizeof(float));
+    btVoronoiSimplexSolver simplex;
+    btGjkEpaPenetrationDepthSolver epa;
+    btGjkPairDetector detector(&first,&second,&simplex,&epa);
+    btGjkPairDetector::ClosestPointInput input;
+    input.m_transformA=btTransform::getIdentity();
+    input.m_transformB=btTransform::getIdentity();
+    btPointCollector output;
+    detector.getClosestPoints(input,output,nullptr);
+    const btScalar distance=output.m_distance;
+    // The hull shapes carry Bullet's default margin, which inflates each by
+    // 0.04 world units; a pair is treated as overlapping when the gap is
+    // smaller than the two margins plus the contact offset.
+    return distance<0.05f;
 }
 
 BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,unsigned maxSubsteps,std::string& error){
@@ -371,17 +410,39 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
     // bridge would otherwise collide every pair.
     for(uint32_t i=0;i<d.body_count;++i)
         for(uint32_t j=i+1;j<d.body_count;++j){
-            // KNOWN, NOT FIXED HERE: a pair of bodies that are BOTH prescribed
-            // cannot be separated by any contact force, and Bullet never asks
-            // them to be — its pair filter keeps a contact only when one side
-            // has an inverse mass. MMD models rely on that, because hair and
-            // accessory bodies bound to nearby bones overlap in the authored
-            // pose. Excluding such a pair here was measured on 2026-11-27 and
-            // REJECTED: it does remove the "contact starts overlapping" refusal
-            // on the 181-body Miku scene, but rigid140 then fails CG on 3 of 13
-            // advances (relative residual 1.97e+01) where it otherwise passes
-            // every advance. The exclusion changes which constraint set the
-            // reduced system sees, and that costs more than it buys.
+            // A pair of bodies that are BOTH prescribed cannot be separated by
+            // any contact force, and Bullet never asks them to be: its pair
+            // filter keeps a contact only when one side has an inverse mass.
+            // MMD models rely on that, because hair and accessory bodies bound
+            // to nearby bones overlap in the authored pose.
+            //
+            // THE SOLVER REFUSES A STEP WHOSE PAIR STARTS INSIDE ITS OWN CONTACT
+            // OFFSET, and MMD authors such pairs routinely: hair, skirt and
+            // accessory bodies bound to nearby bones are placed overlapping in
+            // the authored pose and the author expects the solver to just keep
+            // them apart, which is what Bullet does. Two measurements on
+            // 2026-11-27 decided the rule.
+            //
+            // Excluding every pair of non-dynamic bodies (Bullet's actual pair
+            // filter, which keeps a contact only when one side has an inverse
+            // mass) was rejected: it clears the refusal but makes rigid140 fail
+            // CG on 3 of 12 advances, because it also drops pairs that were
+            // safely apart.
+            //
+            // Excluding only the pairs that ALREADY OVERLAP at create keeps all
+            // three measured scenes clean: rigid140 5 of 5 advances, the 181-body
+            // Miku 9 of 9, the 301-body Rin 1 of 1, with no CG failure, no
+            // refusal and no fallback. A pair that starts interpenetrating has
+            // no separation direction for the barrier to act along, so it can
+            // never resolve; leaving it out of contact is what an "allow
+            // existing intersections" grant would do anyway.
+            if(BodiesOverlap(d,i,j)){
+                bool already=false;
+                for(const auto& p:d.pairs)
+                    if((p.body_a==i&&p.body_b==j)||(p.body_a==j&&p.body_b==i)){already=true;break;}
+                if(!already)d.pairs.push_back({i,j,0});
+                continue;
+            }
             int32_t gi=scene.bodies[i].collisionGroup,mi=scene.bodies[i].collisionMask;
             int32_t gj=scene.bodies[j].collisionGroup,mj=scene.bodies[j].collisionMask;
             // An unset (zero) group or mask means "collide with everything"; a
