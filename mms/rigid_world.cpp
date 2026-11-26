@@ -1,6 +1,7 @@
 #include "rigid_world.hpp"
 #include "collision_proxy.hpp"
 #include "ppf_kernels.hpp"
+#include "bridge_adapter.hpp"
 
 #include <btBulletCollisionCommon.h>
 
@@ -712,6 +713,11 @@ private:
 
 } // namespace
 
+struct WorldSlot {
+    World* local = nullptr;
+    BridgeWorld* bridge = nullptr;
+};
+
 MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPhysicsWorld* out) noexcept {
     if (!out) return MMS_E_ARGUMENT;
     *out = nullptr;
@@ -753,8 +759,21 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
         for (uint32_t i = 0; i < scene->jointCount; ++i) {
             if (!ValidJoint(scene->joints[i], scene->bodyCount)) return MMS_E_ARGUMENT;
         }
-        *out = reinterpret_cast<MmsPhysicsWorld>(
-            new World(*scene, static_cast<const EngineSettings*>(user), hulls));
+        if (EnvEnabled(L"MMS_PPF_BRIDGE")) {
+            std::string why;
+            if (auto* bridge = BridgeWorld::Create(*scene,
+                    meshScene ? reinterpret_cast<const MmsPhysicsSceneV1_1*>(scene) : nullptr, why)) {
+                auto* slot = new WorldSlot;
+                slot->bridge = bridge;
+                *out = reinterpret_cast<MmsPhysicsWorld>(slot);
+                return MMS_OK;
+            }
+            const std::string trace = "MMS_PPF_BRIDGE fallback: " + why + "\n";
+            OutputDebugStringA(trace.c_str());
+        }
+        auto* slot = new WorldSlot;
+        slot->local = new World(*scene, static_cast<const EngineSettings*>(user), hulls);
+        *out = reinterpret_cast<MmsPhysicsWorld>(slot);
         return MMS_OK;
     } catch (const std::bad_alloc&) {
         return MMS_E_MEMORY;
@@ -770,7 +789,9 @@ MmsResult MMS_CALL StepWorld(void*, MmsPhysicsWorld world, const MmsPhysicsStepV
     // advertise MMS_PHYSICS_CAP_STEP_TIMING keeps seeing minor 0 and the legacy
     // base fields, and a malformed extended record falls back to those fields.
     try {
-        return reinterpret_cast<World*>(world)->Step(*step);
+        auto* slot = reinterpret_cast<WorldSlot*>(world);
+        if (slot->bridge) return slot->bridge->Step(*step);
+        return slot->local->Step(*step);
     } catch (const std::bad_alloc&) {
         return MMS_E_MEMORY;
     } catch (...) {
@@ -778,6 +799,12 @@ MmsResult MMS_CALL StepWorld(void*, MmsPhysicsWorld world, const MmsPhysicsStepV
     }
 }
 
-void MMS_CALL DestroyWorld(void*, MmsPhysicsWorld world) noexcept { delete reinterpret_cast<World*>(world); }
+void MMS_CALL DestroyWorld(void*, MmsPhysicsWorld world) noexcept {
+    auto* slot = reinterpret_cast<WorldSlot*>(world);
+    if (!slot) return;
+    delete slot->bridge;
+    delete slot->local;
+    delete slot;
+}
 
 } // namespace ppf::mms

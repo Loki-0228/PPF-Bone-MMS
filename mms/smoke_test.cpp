@@ -877,7 +877,23 @@ void CheckDiagnostics(const MmsPhysicsSolverV1& api, uint32_t (*lastHullVertexCo
     SetEnvironmentVariableA("MMS_PPF_HULL_SIMPLIFY", nullptr);
 }
 
+
+
+
+void CheckBridgeAdapter(const MmsPhysicsSolverV1& api) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    Scene<2> bridge(api, bodies, states);
+    bridge.StepSeconds(30, 1.f / 60.f, "step the plugin with the bridge adapter");
+    Check(std::isfinite(bridge.state[0].world[13]) && bridge.state[0].world[13] < 0.f,
+          "bridge adapter readback falls through the plugin CreateWorld/StepWorld path");
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+}
+
 } // namespace
+
+
 
 int wmain(int argc, wchar_t** argv) {
     Check(argc == 2, "usage: mms_ppf_smoke MmsPPFBone.dll");
@@ -969,6 +985,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckMeshHulls(meshHost.solver);
     CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
     CheckDiagnostics(meshHost.solver, lastHullVertexCount);
+    CheckBridgeAdapter(meshHost.solver);
     Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);
