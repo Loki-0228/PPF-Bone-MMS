@@ -112,6 +112,17 @@ pub fn merge_records(records: &[DiagRecord]) -> Diag {
     }
 }
 
+/// Whether the per-dispatch stderr trace is on.
+///
+/// The trace is opt-in because it costs real time: a rigid140 scene issues
+/// roughly 210,000 dispatches per solved step, and every one of them would
+/// otherwise write several lines to stderr. Set `PPF_CPU_TRACE=1` to bring it
+/// back when a hung or misordered launch needs to be localized.
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PPF_CPU_TRACE").is_some_and(|v| v != "0"))
+}
+
 /// One launch per kernel id, supplied by the caller.
 ///
 /// This is the whole of what this target knows about a kernel: an address to
@@ -376,9 +387,13 @@ impl Encoder for HostEncoder<'_> {
         check_shape(decl, extent, args, args_bytes)?;
         match &mut self.sink {
             Sink::Immediate(device) => {
-                eprintln!("CPU_DISPATCH kernel={}", decl.name);
+                if trace_enabled() {
+                    eprintln!("CPU_DISPATCH kernel={}", decl.name);
+                }
                 let diag = device.execute(decl, extent, args);
-                eprintln!("CPU_DISPATCH_DONE kernel={}", decl.name);
+                if trace_enabled() {
+                    eprintln!("CPU_DISPATCH_DONE kernel={}", decl.name);
+                }
                 self.diag.failures += diag.failures;
                 if self.diag.first.is_none() {
                     self.diag.first = diag.first;
@@ -864,13 +879,19 @@ impl HostDevice {
             } else {
                 std::ptr::null_mut()
             };
-            eprintln!("CPU_LAUNCH name={} count={} serial=true group_width={}", decl.name, count, group_width);
+            if trace_enabled() {
+                eprintln!("CPU_LAUNCH name={} count={} serial=true group_width={}", decl.name, count, group_width);
+            }
             launch(args, 0, count, group_width, slot);
-            eprintln!("CPU_LAUNCH_OK name={}", decl.name);
+            if trace_enabled() {
+                eprintln!("CPU_LAUNCH_OK name={}", decl.name);
+            }
             return merge(std::slice::from_ref(&raw), decl.diag);
         }
 
-        eprintln!("CPU_LAUNCH_PAR name={} count={} group_width={}", decl.name, count, group_width);
+        if trace_enabled() {
+            eprintln!("CPU_LAUNCH_PAR name={} count={} group_width={}", decl.name, count, group_width);
+        }
         let mut chunk = sched::chunk_for(decl.nanos_per_item, total);
         if disjoint_probe {
             chunk = chunk.max(total.div_ceil(rayon::current_num_threads().saturating_mul(4)));
@@ -894,7 +915,9 @@ impl HostDevice {
                 // is read and never written; and each chunk owns its own
                 // diagnostic record. The address crosses as an integer because a
                 // raw pointer is not `Sync`.
-                eprintln!("CPU_LAUNCH_BODY_ENTER name={} begin={} end={}", decl.name, begin, end);
+                if trace_enabled() {
+                    eprintln!("CPU_LAUNCH_BODY_ENTER name={} begin={} end={}", decl.name, begin, end);
+                }
                 unsafe { launch(address as *const u8, begin, end, group_width, slot) };
             });
         merge(&raws, decl.diag)
@@ -1122,7 +1145,9 @@ impl Device for HostDevice {
         let raw = (args as *const A).cast::<u8>();
         unsafe { check_shape(decl, extent, raw, std::mem::size_of::<A>())?; }
         self.counters.syncs += 1;
-        eprintln!("CPU_RUN_ENTER region={}", region);
+        if trace_enabled() {
+            eprintln!("CPU_RUN_ENTER region={}", region);
+        }
         // Only the caller-certified scratch path bypasses the shared scatter
         // declaration. The normal device launch always respects it.
         let diag = unsafe { self.execute_mode(decl, extent, raw, true) };
@@ -1493,7 +1518,9 @@ impl Device for HostDevice {
             diag: Diag::default(),
         };
         body(&mut encoder)?;
-        eprintln!("CPU_RUN_EXIT region={}", region);
+        if trace_enabled() {
+            eprintln!("CPU_RUN_EXIT region={}", region);
+        }
         let diag = std::mem::take(&mut encoder.diag);
         if diag.is_clean() {
             Ok(diag)
