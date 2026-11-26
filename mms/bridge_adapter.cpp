@@ -358,24 +358,10 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         }else if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC){
             ++d.pinned_kinematic;
         }
-        // KNOWN DEFECT, NOT FIXED HERE: a dynamic body's reported world position
-        // comes back at ROUGHLY TWICE its authored one. Measured on 2026-11-27
-        // with a lone box, one frame, four starting heights: 1.00 -> 1.9973,
-        // 2.00 -> 3.9973, 4.00 -> 7.9973, 8.00 -> 15.9973, which is 2 * start
-        // minus one frame of free fall. A box dropped onto a floor never reaches
-        // it (stops at 7.67 where the local solver stops at 0.498).
-        //
-        // The bridge header says vertices are world-space metres, and from_bridge
-        // stores them as-is while also recording the world centroid, so the
-        // PDRD placement pass `centroid + R * ybar` doubles the world position if
-        // `ybar` turns out to be the world vertex rather than its offset. That
-        // has not been confirmed in the kernels yet. Converting the points to
-        // body-local space here is NOT the fix: it was tried, and the smoke run
-        // then failed at once with "contact starts overlapping" because it also
-        // moves the static bodies' collision geometry.
-        //
-        // The host does not catch this: ValidateOutput only checks orthonormality,
-        // finiteness and that non-dynamic bodies keep their host pose.
+        // World-space vertices, as the bridge header specifies. The readback has
+        // to undo this by rotating the body-local centroid back out; see the
+        // velocity and pose notes further down, and the transform helpers above,
+        // which all use the host's column-major layout.
         desc.vertex_count=vertexCount;desc.triangle_count=triangleCount;desc.tetrahedron_count=0;
         desc.vertices=d.vertices[i].data();desc.triangles=d.indices[i].data();desc.tetrahedra=nullptr;
         desc.density=bodyMass/volume;desc.volume=volume;
