@@ -156,8 +156,12 @@ impl BridgeScene {
                     return Err(format!("joint {i} references missing body {body}"));
                 }
             }
-            ppf_cts_joints::abi::resolve(joint, self.world_scaling as f64)
-                .map_err(|e| format!("joint {i}: {e:?}"))?;
+            ppf_cts_joints::abi::resolve_with_disabled_pairs(
+                joint,
+                self.world_scaling as f64,
+                &self.disabled_pairs,
+            )
+            .map_err(|e| format!("joint {i}: {e:?}"))?;
         }
         Ok(())
     }
@@ -584,6 +588,30 @@ mod tests {
         };
         session.install_roots(&[root]).expect("bridge root install");
         session.step(1.0 / 60.0).expect("root-prescribed first step");
+        assert!(session.vertices().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn bridge_disabled_pair_and_kinematic_root_coexist_and_advance() {
+        let mut spec = BridgeScene::two_box_scene();
+        let mut joint = free_joint(0, 1);
+        joint.flags &= !FLAG_COLLIDE_CONNECTED;
+        spec.joints.push(joint);
+        spec.disabled_pairs = vec![(0, 1)];
+        spec.gravity = [0.0, 0.0, 0.0];
+        let mut session = BridgeSession::create(&spec).expect("create with disabled pair");
+        let root = BridgeRootMotion {
+            body_index: 0,
+            body_uuid: bridge_body_uuid(0),
+            mode: crate::joint_root_motion_wire::RootMotionMode::Kinematic,
+            keys: vec![
+                crate::joint_root_motion_wire::NormalizedKey { time_s: 0.0, pose: crate::joint_root_motion_wire::RootPose { center_world_m: [0.5, 0.5, 0.5], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } },
+                crate::joint_root_motion_wire::NormalizedKey { time_s: 1.0, pose: crate::joint_root_motion_wire::RootPose { center_world_m: [0.6, 0.5, 0.5], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } },
+            ],
+            control_events: Vec::new(),
+        };
+        session.install_roots(&[root]).expect("root install after pair create");
+        session.step(1.0 / 60.0).expect("coexisting pair+root first step");
         assert!(session.vertices().iter().all(|v| v.is_finite()));
     }
 

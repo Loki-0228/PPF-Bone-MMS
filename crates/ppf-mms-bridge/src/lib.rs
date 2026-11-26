@@ -354,8 +354,10 @@ unsafe fn step_impl(
     PPF_MMS_STATUS_OK
 }
 
-unsafe fn create_v2_impl(
+unsafe fn create_v2_impl_with_pairs(
     scene: *const PpfMmsSceneDescV2,
+    pairs: *const PpfMmsCollisionPairV1,
+    pair_count: u32,
     out: *mut *mut PpfMmsBridge,
 ) -> i32 {
     if out.is_null() {
@@ -488,12 +490,24 @@ unsafe fn create_v2_impl(
             return PPF_MMS_STATUS_INVALID_ARGUMENT;
         }
         joints.extend_from_slice(std::slice::from_raw_parts(desc.joints, desc.joint_count as usize));
-        if let Err(message) = joint_abi::validate_joints(&joints) {
-            set_error(message);
-            return PPF_MMS_STATUS_INVALID_ARGUMENT;
-        }
     }
 
+    let mut disabled_pairs = Vec::with_capacity(pair_count as usize);
+    if pair_count > 0 {
+        if pairs.is_null() || pair_count > 65_536 {
+            set_error("ppf_mms_create_v2_with_pairs: invalid collision pair block");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        for i in 0..pair_count as usize {
+            let pair = *pairs.add(i);
+            if pair.reserved != 0 || pair.body_a >= desc.body_count || pair.body_b >= desc.body_count || pair.body_a == pair.body_b {
+                set_error(format!("ppf_mms_create_v2_with_pairs: collision pair {i} is invalid"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            disabled_pairs.push((pair.body_a.min(pair.body_b), pair.body_a.max(pair.body_b)));
+        }
+        disabled_pairs.sort_unstable();disabled_pairs.dedup();
+    }
     let spec = ppf_cts_solver::bridge::BridgeScene {
         bodies,
         joints,
@@ -501,7 +515,7 @@ unsafe fn create_v2_impl(
         world_scaling: desc.world_scaling,
         frame_dt: desc.frame_dt,
         fps: desc.fps,
-        disabled_pairs: Vec::new(),
+        disabled_pairs,
     };
     let session = match ppf_cts_solver::bridge::BridgeSession::create(&spec) {
         Ok(session) => session,
@@ -518,6 +532,30 @@ unsafe fn create_v2_impl(
     }));
     clear_error();
     PPF_MMS_STATUS_OK
+}
+
+unsafe fn create_v2_impl(
+    scene: *const PpfMmsSceneDescV2,
+    out: *mut *mut PpfMmsBridge,
+) -> i32 {
+    create_v2_impl_with_pairs(scene, ptr::null(), 0, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ppf_mms_create_v2_with_pairs(
+    scene: *const PpfMmsSceneDescV2,
+    pairs: *const PpfMmsCollisionPairV1,
+    count: u32,
+    out: *mut *mut PpfMmsBridge,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| create_v2_impl_with_pairs(scene, pairs, count, out))) {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("ppf_mms_create_v2_with_pairs: panic contained at the DLL boundary");
+            if !out.is_null() { *out = ptr::null_mut(); }
+            PPF_MMS_STATUS_PANIC
+        }
+    }
 }
 
 #[no_mangle]
@@ -612,6 +650,21 @@ pub struct PpfMmsRootMotionSetV1 {
     pub body_count: u32,
     pub bodies: *const PpfMmsRootBodyV1,
 }
+
+const _: () = assert!(core::mem::size_of::<PpfMmsRootKeyV1>() == 64);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootKeyV1, center_world_m) == 8);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootKeyV1, rotation_world_wxyz) == 32);
+const _: () = assert!(core::mem::size_of::<PpfMmsRootControlEventV1>() == 24);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootControlEventV1, mode) == 8);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootControlEventV1, pose_binding) == 12);
+const _: () = assert!(core::mem::size_of::<PpfMmsRootBodyV1>() == 48);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootBodyV1, body_id) == 8);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootBodyV1, key_count) == 16);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootBodyV1, keys) == 24);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootBodyV1, controls) == 40);
+const _: () = assert!(core::mem::size_of::<PpfMmsRootMotionSetV1>() == 24);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootMotionSetV1, body_count) == 12);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootMotionSetV1, bodies) == 16);
 
 /// Install in-memory prescribed roots before the first step. This is the
 /// bridge body-control/root channel; the chosen mode is KINEMATIC. The
@@ -745,6 +798,9 @@ pub struct PpfMmsCollisionPairV1 {
     pub reserved: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<PpfMmsCollisionPairV1>() == 12);
+const _: () = assert!(core::mem::offset_of!(PpfMmsCollisionPairV1, body_b) == 4);
+
 /// Install explicit connected-collision exclusions before the first step.
 /// This rebuilds the native session so `Scene::from_bridge` resolves joints
 /// with the pair allowlist and installs the owner-pair CSR. The joint record
@@ -766,38 +822,11 @@ pub unsafe extern "C" fn ppf_mms_set_disabled_collision_pairs_v1(
             set_error("ppf_mms_set_disabled_collision_pairs_v1: count must be 1..=65536 with a non-null list");
             return PPF_MMS_STATUS_INVALID_ARGUMENT;
         }
-        let bridge = &mut *bridge;
-        if bridge.frame != 0 {
-            set_error("ppf_mms_set_disabled_collision_pairs_v1: pairs must be set before the first step");
-            return PPF_MMS_STATUS_INVALID_ARGUMENT;
-        }
-        let Some(native) = bridge.native.as_mut() else {
-            set_error("ppf_mms_set_disabled_collision_pairs_v1: native bridge is not initialized");
-            return PPF_MMS_STATUS_INVALID_ARGUMENT;
-        };
-        let mut normalized = Vec::with_capacity(count as usize);
-        for i in 0..count as usize {
-            let pair = *pairs.add(i);
-            if pair.reserved != 0 || pair.body_a >= native.bodies.len() as u32 || pair.body_b >= native.bodies.len() as u32 || pair.body_a == pair.body_b {
-                set_error(format!("ppf_mms_set_disabled_collision_pairs_v1: pair {i} is invalid"));
-                return PPF_MMS_STATUS_INVALID_ARGUMENT;
-            }
-            normalized.push((pair.body_a.min(pair.body_b), pair.body_a.max(pair.body_b)));
-        }
-        normalized.sort_unstable();normalized.dedup();
-        let mut spec = native.spec.clone();
-        spec.disabled_pairs = normalized;
-        let session = match ppf_cts_solver::bridge::BridgeSession::create(&spec) {
-            Ok(session) => session,
-            Err(message) => {
-                set_error(format!("ppf_mms_set_disabled_collision_pairs_v1: {message}"));
-                return PPF_MMS_STATUS_STEP_ERROR;
-            }
-        };
-        native.session = session;
-        native.spec = spec;
-        clear_error();
-        PPF_MMS_STATUS_OK
+        // DEPRECATED. Rebuilding a live BridgeSession would need to release the
+        // single-session guard and would drop any installed roots. Use
+        // ppf_mms_create_v2_with_pairs instead, before the session exists.
+        set_error("ppf_mms_set_disabled_collision_pairs_v1: deprecated; pass the pairs to ppf_mms_create_v2_with_pairs so they are installed with the scene");
+        PPF_MMS_STATUS_INVALID_ARGUMENT
     })) {
         Ok(status) => status,
         Err(_) => {

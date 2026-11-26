@@ -165,8 +165,39 @@ typedef struct PpfMmsCollisionPairV1 {
     uint32_t reserved; /* 0 */
 } PpfMmsCollisionPairV1;
 
+/* DEPRECATED: rebuilding a live session drops roots and re-acquires the
+ * single-session guard while the old BridgeSession is still alive. Pass the
+ * pairs to ppf_mms_create_v2_with_pairs instead. */
 int32_t ppf_mms_set_disabled_collision_pairs_v1(
     PpfMmsBridge* bridge, const PpfMmsCollisionPairV1* pairs, uint32_t count);
+
+#if defined(__cplusplus)
+static_assert(sizeof(PpfMmsRootKeyV1) == 64, "PpfMmsRootKeyV1 size");
+static_assert(offsetof(PpfMmsRootKeyV1, time_s) == 0, "PpfMmsRootKeyV1.time_s");
+static_assert(offsetof(PpfMmsRootKeyV1, center_world_m) == 8, "PpfMmsRootKeyV1.center_world_m");
+static_assert(offsetof(PpfMmsRootKeyV1, rotation_world_wxyz) == 32, "PpfMmsRootKeyV1.rotation_world_wxyz");
+static_assert(sizeof(PpfMmsRootControlEventV1) == 24, "PpfMmsRootControlEventV1 size");
+static_assert(offsetof(PpfMmsRootControlEventV1, time_s) == 0, "PpfMmsRootControlEventV1.time_s");
+static_assert(offsetof(PpfMmsRootControlEventV1, mode) == 8, "PpfMmsRootControlEventV1.mode");
+static_assert(offsetof(PpfMmsRootControlEventV1, pose_binding) == 12, "PpfMmsRootControlEventV1.pose_binding");
+static_assert(sizeof(PpfMmsRootBodyV1) == 48, "PpfMmsRootBodyV1 size");
+static_assert(offsetof(PpfMmsRootBodyV1, body_id) == 8, "PpfMmsRootBodyV1.body_id");
+static_assert(offsetof(PpfMmsRootBodyV1, key_count) == 16, "PpfMmsRootBodyV1.key_count");
+static_assert(offsetof(PpfMmsRootBodyV1, keys) == 24, "PpfMmsRootBodyV1.keys");
+static_assert(offsetof(PpfMmsRootBodyV1, controls) == 40, "PpfMmsRootBodyV1.controls");
+static_assert(sizeof(PpfMmsRootMotionSetV1) == 24, "PpfMmsRootMotionSetV1 size");
+static_assert(offsetof(PpfMmsRootMotionSetV1, body_count) == 12, "PpfMmsRootMotionSetV1.body_count");
+static_assert(offsetof(PpfMmsRootMotionSetV1, bodies) == 16, "PpfMmsRootMotionSetV1.bodies");
+static_assert(sizeof(PpfMmsCollisionPairV1) == 12, "PpfMmsCollisionPairV1 size");
+static_assert(offsetof(PpfMmsCollisionPairV1, body_a) == 0, "PpfMmsCollisionPairV1.body_a");
+static_assert(offsetof(PpfMmsCollisionPairV1, body_b) == 4, "PpfMmsCollisionPairV1.body_b");
+#else
+_Static_assert(sizeof(PpfMmsRootKeyV1) == 64, "PpfMmsRootKeyV1 size");
+_Static_assert(sizeof(PpfMmsRootControlEventV1) == 24, "PpfMmsRootControlEventV1 size");
+_Static_assert(sizeof(PpfMmsRootBodyV1) == 48, "PpfMmsRootBodyV1 size");
+_Static_assert(sizeof(PpfMmsRootMotionSetV1) == 24, "PpfMmsRootMotionSetV1 size");
+_Static_assert(sizeof(PpfMmsCollisionPairV1) == 12, "PpfMmsCollisionPairV1 size");
+#endif
 
 /* -------------------------------------------------------------------------
  * Real-core path (v2): the bridge drives the in-process solver library.
@@ -210,6 +241,15 @@ typedef struct PpfMmsSceneDescV2 {
 } PpfMmsSceneDescV2;
 
 int32_t ppf_mms_create_v2(const PpfMmsSceneDescV2* scene, PpfMmsBridge** out);
+
+/* Create with explicit disabled connected-collision owner pairs. This is the
+ * supported path: the pairs are installed while the scene is built, before the
+ * single-session guard's lifetime is visible to the caller. */
+int32_t ppf_mms_create_v2_with_pairs(
+    const PpfMmsSceneDescV2* scene,
+    const PpfMmsCollisionPairV1* pairs,
+    uint32_t count,
+    PpfMmsBridge** out);
 
 int32_t ppf_mms_set_joints_v1(PpfMmsBridge* bridge, const PpfMmsJointSpring6DofV1* joints, uint32_t count);
 
