@@ -313,19 +313,7 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
             aa.spring_enabled=src.springEnabled[3+a]?1u:0u;
             aa.stiffness=src.stiffness[3+a];aa.damping=src.damping[3+a];aa.equilibrium=src.equilibrium[3+a];
         }
-        // A limit weight is a stiffness (N/m, Nm/rad). 200000 N/m on a body of
-        // about one kilogram at dt = 1/60 is k*dt^2/m ~ 55, far past the
-        // explicit-integration stability bound of 2. Derive it from the two
-        // endpoint masses instead: k = alpha*(m_a+m_b)/dt^2.
-        if(!getenv("MMS_PPF_LEGACY_LW")){
-            const double dt=1.0/60.0;
-            const double alpha=getenv("MMS_PPF_LW_ALPHA")?atof(getenv("MMS_PPF_LW_ALPHA")):0.01;
-            const double ma=d.bodies[src.bodyA].density*d.bodies[src.bodyA].volume;
-            const double mb=d.bodies[src.bodyB].density*d.bodies[src.bodyB].volume;
-            dst.limit_weight_linear=float(alpha*(ma+mb)/(dt*dt));
-            dst.limit_weight_angular=dst.limit_weight_linear*0.01f;
-        }else{
-            // A limit weight is a stiffness (N/m and Nm/rad), so a fixed value is
+        // A limit weight is a stiffness (N/m and Nm/rad), so a fixed value is
         // only correct for one mass scale. 200000 N/m on a body of about one
         // kilogram at dt = 1/60 gives k*dt^2/m ~ 55, far past the
         // explicit-integration stability bound of 2; MMD rigid bodies are
@@ -333,14 +321,19 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         // CG iteration cap (relative residual 6.8e-1) and the bridge is refused.
         // Derive the weight from the two endpoint masses instead,
         // k = alpha*(m_a+m_b)/dt^2, with alpha well inside the stability bound.
-        {
+        //
+        // MMS_PPF_LEGACY_LW restores the fixed pair for an A/B against the old
+        // behaviour; diagnostic only, never set in normal use.
+        if(!getenv("MMS_PPF_LEGACY_LW")){
             const double dt=1.0/60.0;
-            const double alpha=0.01;
+            const double alpha=getenv("MMS_PPF_LW_ALPHA")?atof(getenv("MMS_PPF_LW_ALPHA")):0.01;
             const double ma=d.bodies[src.bodyA].density*d.bodies[src.bodyA].volume;
             const double mb=d.bodies[src.bodyB].density*d.bodies[src.bodyB].volume;
             dst.limit_weight_linear=float(alpha*(ma+mb)/(dt*dt));
             dst.limit_weight_angular=float(dst.limit_weight_linear*0.01);
-        }
+        }else{
+            dst.limit_weight_linear=200000.f;
+            dst.limit_weight_angular=2000.f;
         }
     }
     // MMS carries a per-body collision group/mask, the Bullet checkCollideWith
