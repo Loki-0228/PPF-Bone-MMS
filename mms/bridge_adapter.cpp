@@ -56,8 +56,9 @@ void QuaternionFromMatrix(const float* m,double* out){
         w=(m10-m01)/s;x=(m02+m20)/s;y=(m12+m21)/s;z=0.25*s;
     }
     const double length=std::sqrt(x*x+y*y+z*z+w*w);
-    if(!(length>1e-12)||!std::isfinite(length)){out[0]=0.0;out[1]=0.0;out[2]=0.0;out[3]=1.0;return;}
-    out[0]=x/length;out[1]=y/length;out[2]=z/length;out[3]=w/length;
+    // The bridge's quaternion fields are (w, x, y, z): identity is 1,0,0,0.
+    if(!(length>1e-12)||!std::isfinite(length)){out[0]=1.0;out[1]=0.0;out[2]=0.0;out[3]=0.0;return;}
+    out[0]=w/length;out[1]=x/length;out[2]=y/length;out[3]=z/length;
 }
 
 // Body-local sample points for an analytic primitive. btShapeHull turns them
@@ -99,7 +100,8 @@ void PrimitivePoints(uint32_t shape,const float* size,std::vector<float>& out){
 }
 
 void MatrixFromPose(const float* p,const float* q,float* out){
-    const float x=q[0],y=q[1],z=q[2],w=q[3];
+    // (w, x, y, z), matching the bridge's quaternion layout.
+    const float w=q[0],x=q[1],y=q[2],z=q[3];
     out[0]=1-2*(y*y+z*z);out[1]=2*(x*y+z*w);out[2]=2*(x*z-y*w);out[3]=0;
     out[4]=2*(x*y-z*w);out[5]=1-2*(x*x+z*z);out[6]=2*(y*z+x*w);out[7]=0;
     out[8]=2*(x*z+y*w);out[9]=2*(y*z-x*w);out[10]=1-2*(x*x+y*y);out[11]=0;
@@ -127,6 +129,21 @@ struct BridgeWorld::Impl {
     // The bridge reports each body's centroid, not its authored origin, so the
     // local centroid offset is needed to rebuild the host transform on readback.
     std::vector<std::array<float,3>> centroid_local;
+    // The bridge reports a zero velocity for every body (bridge/lib.rs fills the
+    // output with constants), so the adapter has to derive it from the positions
+    // it just read. Without this the host feeds a zero velocity back in on the
+    // next step — the advisory override channel replaces the solver's own
+    // velocity — and a falling body restarts from rest every frame: measured as
+    // a constant 0.163 m/s drift, which is exactly one frame of gravity per
+    // step, instead of accelerating.
+    std::vector<std::array<float,3>> previous_position;
+    // The velocity reported to the host last step. The host echoes it straight
+    // back, and forwarding that echo as an override pins the body at a constant
+    // speed — the solver never integrates gravity on top of it, measured as a
+    // steady 0.163 m/s instead of free fall. So the override is only sent when
+    // the host actually changed the value.
+    std::vector<std::array<float,3>> previous_velocity;
+    bool has_previous_position=false;
     std::vector<uint32_t> motions;
     std::vector<KinematicRef> kinematic;
     std::vector<PpfMmsRootKeyV1> root_keys;
@@ -147,28 +164,33 @@ struct BridgeWorld::Impl {
     unsigned last_substeps=1;
 };
 
-// Row-major inverse of a rigid transform (rotation orthonormal, translation p).
+// Inverse of a rigid transform in the COLUMN-MAJOR layout the host uses, where
+// element (r, c) sits at 4*c+r and the translation is at 12, 13, 14. Writing the
+// translation to 3/7/11 and then clearing those slots — as this did — silently
+// returned the rotation alone with no translation at all.
 void InvertRigid(const float* m,float* out){
     for(int row=0;row<3;++row)
         for(int column=0;column<3;++column)
-            out[4*row+column]=m[4*column+row];
+            out[4*column+row]=m[4*row+column];
     for(int row=0;row<3;++row)
-        out[4*row+3]=-(out[4*row+0]*m[12]+out[4*row+1]*m[13]+out[4*row+2]*m[14]);
+        out[12+row]=-(out[row]*m[12]+out[4+row]*m[13]+out[8+row]*m[14]);
     out[3]=out[7]=out[11]=0.f;out[15]=1.f;
 }
 
+// Column-major product out = a * b, matching the host's matrices.
 void Multiply16(const float* a,const float* b,float* out){
-    for(int row=0;row<4;++row)
-        for(int column=0;column<4;++column){
+    for(int column=0;column<4;++column)
+        for(int row=0;row<4;++row){
             float sum=0.f;
-            for(int k=0;k<4;++k)sum+=a[4*row+k]*b[4*k+column];
-            out[4*row+column]=sum;
+            for(int k=0;k<4;++k)sum+=a[4*k+row]*b[4*column+k];
+            out[4*column+row]=sum;
         }
 }
 
+// Column-major transform of a point: out = R * p + t, with (r, c) at 4*c+r.
 void TransformPoint3(const float* m,const float* p,float* out){
     for(int row=0;row<3;++row)
-        out[row]=m[4*row+0]*p[0]+m[4*row+1]*p[1]+m[4*row+2]*p[2]+m[4*row+3];
+        out[row]=m[row]*p[0]+m[4+row]*p[1]+m[8+row]*p[2]+m[12+row];
 }
 
 // Whether two bodies' world-space hulls already interpenetrate.
@@ -316,6 +338,17 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
             for(int axis=0;axis<3;++axis)worldCentroid[axis]+=d.vertices[i][3*v+axis];
         for(int axis=0;axis<3;++axis)worldCentroid[axis]/=float(vertexCount);
         TransformPoint3(inverseWorld,worldCentroid,d.centroid_local[i].data());
+        // The origin the host handed over is the position the first step's
+        // velocity is measured from.
+        d.previous_position.resize(scene.bodyCount);
+        d.previous_position[i]={st.world[12],st.world[13],st.world[14]};
+        if(std::getenv("MMS_PPF_DIAG_POSE")){
+            std::fprintf(stderr,"MMS_CREATE body=%u wc=(%.4f,%.4f,%.4f) invT=(%.4f,%.4f,%.4f) invRow1=(%.3f,%.3f,%.3f) cl=(%.4f,%.4f,%.4f)\n",
+                i,double(worldCentroid[0]),double(worldCentroid[1]),double(worldCentroid[2]),
+                double(inverseWorld[12]),double(inverseWorld[13]),double(inverseWorld[14]),
+                double(inverseWorld[4]),double(inverseWorld[5]),double(inverseWorld[6]),
+                double(d.centroid_local[i][0]),double(d.centroid_local[i][1]),double(d.centroid_local[i][2]));
+        }
         if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC&&rootEligible){
             Impl::KinematicRef ref;ref.body=i;
             for(int axis=0;axis<3;++axis)ref.centroid_world[axis]=double(worldCentroid[axis]);
@@ -534,7 +567,15 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
         // therefore pure solver physics: host velocities and forces are advisory
         // and are not forwarded. Scenes without roots keep the override channel.
         const bool rootsActive=!impl_->kinematic.empty();
-        if(!rootsActive&&Finite3(step.input[i].linearVelocity)&&Finite3(step.input[i].angularVelocity)){
+        bool hostChangedVelocity=true;
+        if(impl_->previous_velocity.size()>i){
+            const auto& reported=impl_->previous_velocity[i];
+            hostChangedVelocity=false;
+            for(int axis=0;axis<3;++axis)
+                if(std::fabs(reported[axis]-step.input[i].linearVelocity[axis])>1e-2f)hostChangedVelocity=true;
+        }
+        if(!rootsActive&&hostChangedVelocity&&Finite3(step.input[i].linearVelocity)&&
+           Finite3(step.input[i].angularVelocity)){
             p.flags=PPF_MMS_INPUT_VELOCITY;
             std::memcpy(p.linear_velocity,step.input[i].linearVelocity,sizeof(p.linear_velocity));
             if(Finite3(step.input[i].force)&&(step.input[i].force[0]!=0.f||step.input[i].force[1]!=0.f||step.input[i].force[2]!=0.f)){
@@ -627,6 +668,15 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
         dst.id=step.input[i].id;
         std::memcpy(dst.linearVelocity,out[i].linear_velocity,sizeof(dst.linearVelocity));
         std::memcpy(dst.angularVelocity,out[i].angular_velocity,sizeof(dst.angularVelocity));
+        if(impl_->has_previous_position&&impl_->motions[i]==MMS_PHYSICS_MOTION_DYNAMIC){
+            const float seconds=step.seconds>0.f?step.seconds:(1.f/60.f);
+            const auto& previous=impl_->previous_position[i];
+            // Written before the pose below so the host carries the solver's real
+            // momentum into the next step instead of restarting from rest.
+            const float world[3]={dst.world[12],dst.world[13],dst.world[14]};
+            for(int axis=0;axis<3;++axis)
+                dst.linearVelocity[axis]=(world[axis]-previous[axis])/seconds;
+        }
         if(impl_->motions[i]!=MMS_PHYSICS_MOTION_DYNAMIC){
             // The host requires a non-dynamic body to keep the pose it passed in,
             // so static and kinematic bodies echo the host frame and only the
@@ -636,13 +686,37 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
             // The bridge reports every body as (centroid, rotation). The host frame
             // is the authored origin, so subtract the rotated body-local centroid.
             float world[16];MatrixFromPose(out[i].position,out[i].quaternion,world);
-            float offset[3];TransformPoint3(world,impl_->centroid_local[i].data(),offset);
+            // Rotate the body-local centroid, WITHOUT the matrix translation:
+            // the world matrix already holds the centroid position, and adding
+            // it in again here is what made every dynamic body report zero.
+            const float* local=impl_->centroid_local[i].data();
+            float offset[3];
+            for(int row=0;row<3;++row)
+                offset[row]=world[row]*local[0]+world[4+row]*local[1]+world[8+row]*local[2];
             world[12]-=offset[0];world[13]-=offset[1];world[14]-=offset[2];
+            if(std::getenv("MMS_PPF_DIAG_POSE")){
+                std::fprintf(stderr,"MMS_POSE body=%u pos=(%.4f,%.4f,%.4f) cl=(%.4f,%.4f,%.4f) off=(%.4f,%.4f,%.4f) out=(%.4f,%.4f,%.4f)\n",
+                    i,double(out[i].position[0]),double(out[i].position[1]),double(out[i].position[2]),
+                    double(impl_->centroid_local[i][0]),double(impl_->centroid_local[i][1]),double(impl_->centroid_local[i][2]),
+                    double(offset[0]),double(offset[1]),double(offset[2]),
+                    double(world[12]),double(world[13]),double(world[14]));
+            }
             std::memcpy(dst.world,world,sizeof(world));
         }
 
         dst.force[0]=dst.force[1]=dst.force[2]=0;dst.torque[0]=dst.torque[1]=dst.torque[2]=0;
     }
+    // Remember where every body ended up, so the next step can report how fast it
+    // got there.
+    impl_->previous_velocity.resize(impl_->body_count);
+    for(uint32_t i=0;i<impl_->body_count;++i){
+        impl_->previous_position[i]={step.output[i].world[12],step.output[i].world[13],
+                                     step.output[i].world[14]};
+        impl_->previous_velocity[i]={step.output[i].linearVelocity[0],
+                                     step.output[i].linearVelocity[1],
+                                     step.output[i].linearVelocity[2]};
+    }
+    impl_->has_previous_position=true;
     return MMS_OK;
 }
 

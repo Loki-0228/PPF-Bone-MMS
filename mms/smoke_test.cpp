@@ -761,6 +761,45 @@ void CheckSolverSetting(Host& host, const MmsPhysicsSolverV1& api) {
           "the default solver steps a scene");
 }
 
+// Do the two solvers agree on what the scene DOES, not merely on producing a
+// finite answer? A box dropped onto a static floor has to come to rest at the
+// same height under either backend. This is the assertion that caught the
+// bridge reporting every dynamic body at roughly twice its authored position:
+// the bridge run settled at 7.67 where the floor put the box at 0.498.
+void CheckSolverAgreement(Host& host, const MmsPhysicsSolverV1& api) {
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX),
+                             Body(2, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC)};
+    bodies[1].size[0] = 4.f;
+    bodies[1].size[1] = .25f;
+    bodies[1].size[2] = 4.f;
+    auto states = std::array{Pose(1, 0.f, 4.f), Pose(2)};
+    states[1].world[13] = -.25f;
+    // THE TWO BACKENDS GET GRAVITY THROUGH DIFFERENT CHANNELS, which this test
+    // has to respect or it compares nothing. The local solver integrates only
+    // the host's per-body force, and the host supplies gravity that way
+    // (physics_simulation.cpp adds mass * gravity to force). The bridge has a
+    // gravity vector of its own, so it needs no force. Mass 2 times -9.81 is
+    // -19.62.
+    const auto settle = [&](const char* message, bool withHostGravity) {
+        SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+        auto initial = states;
+        if (withHostGravity) initial[0].force[1] = -19.62f;
+        Scene<2> world(api, bodies, initial);
+        world.StepSeconds(120, 1.f / 60.f, message);
+        return world.state[0].world[13];
+    };
+    Check(ApplySettings(host, "{\"solver\":\"local\"}") == MMS_OK, "select the local solver");
+    const float localHeight = settle("settle the local solver scene", true);
+    Check(ApplySettings(host, "{\"solver\":\"upstream\"}") == MMS_OK, "select the upstream solver");
+    const float upstreamHeight = settle("settle the upstream solver scene", false);
+    Check(ApplySettings(host, nullptr) == MMS_OK, "restore the default solver after comparing");
+    std::fprintf(stderr, "MMS_SOLVER_SETTLE local=%.6f upstream=%.6f\n",
+                 double(localHeight), double(upstreamHeight));
+    Check(std::isfinite(localHeight) && std::isfinite(upstreamHeight) &&
+              std::abs(localHeight - upstreamHeight) < .25f,
+          "both solvers settle the same scene at the same height");
+}
+
 void CheckMeshHulls(const MmsPhysicsSolverV1& api) {
     static_assert(sizeof(MmsPhysicsSceneV1_1) == 56 && offsetof(MmsPhysicsSceneV1_1, hullCount) == 40 &&
         offsetof(MmsPhysicsSceneV1_1, hulls) == 48 && sizeof(MmsPhysicsBodyHullV1) == 16 &&
@@ -953,7 +992,11 @@ void CheckBridgeSubsteps(const MmsPhysicsSolverV1& api) {
     floor.size[1] = .25f;
     floor.size[2] = 4.f;
     bodies[1] = floor;
-    auto states = std::array{Pose(1, 0.f, 6.f), Pose(2)};
+    // Close enough that the box REACHES the floor inside the 0.2667 s both runs
+    // cover. Dropped from 6 it never lands, and an exact integrator then makes
+    // the two step lengths agree on their own, so the comparison says nothing
+    // about the split. Resting at 0.5 from 0.7 takes about 0.2 s.
+    auto states = std::array{Pose(1, 0.f, .7f), Pose(2)};
     states[1].world[13] = -.25f;
     // One bridge session at a time in this process, so the two runs are
     // sequential: an 8 x 1/30 authored run against a 16 x 1/60 one.
@@ -967,6 +1010,8 @@ void CheckBridgeSubsteps(const MmsPhysicsSolverV1& api) {
         landed[run] = world.state[0].world[13];
     }
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    std::fprintf(stderr, "MMS_SUBSTEP_SPLIT wide30=%.6f narrow60=%.6f delta=%.6f\n",
+                 double(landed[0]), double(landed[1]), double(landed[0] - landed[1]));
     // With the split the two runs land on the same point (the measured drop is
     // exactly 0). Without it the 1/30 run lands 0.043 lower, so this bound has
     // teeth rather than merely being satisfied.
@@ -1118,6 +1163,7 @@ int wmain(int argc, wchar_t** argv) {
           "solver advertises step timing and engine settings on a 1.4 host");
     CheckEngineSettings(settingsHost, settingsHost.solver);
     CheckSolverSetting(settingsHost, settingsHost.solver);
+    CheckSolverAgreement(settingsHost, settingsHost.solver);
     Check(plugin.stop(settingsInstance) == MMS_OK && !settingsHost.active && !settingsHost.solver.create,
           "unregister the settings solver when stopping");
     plugin.destroy(settingsInstance);
