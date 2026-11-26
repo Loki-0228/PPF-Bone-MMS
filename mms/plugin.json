@@ -13,6 +13,6 @@
     { "id": "mms.physics.backend", "major": 1, "minMinor": 0 }
   ],
   "dependencies": [],
-  "nativeDependencies": [],
+  "nativeDependencies": ["ppf_mms_bridge.dll"],
   "reloadPolicy": "restart"
 }

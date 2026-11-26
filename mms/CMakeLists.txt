@@ -9,11 +9,17 @@ set(MMS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../MMS-ABI-integration/sdk/mms" 
     "MMS SDK root containing include/mms/physics_backend.h")
 set(PPF_BULLET_SOURCE_DIR "${MMS_SDK_DIR}/../../third_party/bullet3" CACHE PATH
     "Bullet source tree for collision geometry")
+set(PPF_MMS_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.tmp-ppf-solver-spike/build-mms-ipc/bridge/release" CACHE PATH
+    "Directory containing ppf_mms_bridge.dll and ppf_mms_bridge.dll.lib")
 if(NOT EXISTS "${MMS_SDK_DIR}/include/mms/physics_backend.h")
     message(FATAL_ERROR "Set MMS_SDK_DIR to an MMS SDK with mms.physics.backend 1.0.")
 endif()
 if(NOT EXISTS "${PPF_BULLET_SOURCE_DIR}/src/BulletCollision/CMakeLists.txt")
     message(FATAL_ERROR "Set PPF_BULLET_SOURCE_DIR to a Bullet 3 source checkout.")
+endif()
+if(NOT EXISTS "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll" OR
+   NOT EXISTS "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll.lib")
+    message(FATAL_ERROR "Set PPF_MMS_BRIDGE_DIR to a directory with ppf_mms_bridge.dll and ppf_mms_bridge.dll.lib.")
 endif()
 
 set(BULLET_PHYSICS_SOURCE_DIR "${PPF_BULLET_SOURCE_DIR}")
@@ -29,11 +35,11 @@ add_subdirectory("${PPF_BULLET_SOURCE_DIR}/src/BulletCollision" bullet-collision
 
 add_library(MmsPPFBone MODULE plugin.cpp ppf_kernels.cpp rigid_world.cpp collision_proxy.cpp exports.def)
 target_compile_features(MmsPPFBone PRIVATE cxx_std_20)
-target_include_directories(MmsPPFBone PRIVATE "${MMS_SDK_DIR}/include")
+target_include_directories(MmsPPFBone PRIVATE "${MMS_SDK_DIR}/include" "../crates/ppf-mms-bridge/include")
 target_include_directories(MmsPPFBone SYSTEM PRIVATE
     "${PPF_BULLET_SOURCE_DIR}/src" "../crates/ppf-cts-solver/src/kernels")
 target_compile_definitions(MmsPPFBone PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(MmsPPFBone PRIVATE BulletCollision LinearMath)
+target_link_libraries(MmsPPFBone PRIVATE BulletCollision LinearMath "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll.lib")
 set(package "${CMAKE_BINARY_DIR}/$<CONFIG>/PPFBone")
 set_target_properties(MmsPPFBone PROPERTIES PREFIX ""
     RUNTIME_OUTPUT_DIRECTORY "${package}" LIBRARY_OUTPUT_DIRECTORY "${package}")
@@ -44,6 +50,7 @@ configure_file("${PPF_BULLET_SOURCE_DIR}/LICENSE.txt" licenses/Bullet3-LICENSE.t
 configure_file("../LICENSE" licenses/PPF-Bone-LICENSE.txt COPYONLY)
 configure_file("../NOTICE_BONE_FORK.md" licenses/NOTICE_BONE_FORK.md COPYONLY)
 add_custom_command(TARGET MmsPPFBone POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll" "${package}/ppf_mms_bridge.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_BINARY_DIR}/licenses" "${package}/licenses")
 
 include(CTest)
