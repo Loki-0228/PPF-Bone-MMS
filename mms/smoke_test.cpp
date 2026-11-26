@@ -891,6 +891,21 @@ void CheckBridgeAdapter(const MmsPhysicsSolverV1& api) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
 }
 
+
+void CheckBridgeJoint(const MmsPhysicsSolverV1& api) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    auto joint = FreeJoint();
+    joint.bodyA = 0; joint.bodyB = 1;
+    const std::span<const MmsPhysicsJointV1> joints(&joint, 1);
+    Scene<2> world(api, bodies, states, joints);
+    world.StepSeconds(10, 1.f / 60.f, "step the plugin bridge joint scene");
+    Check(std::isfinite(world.state[0].world[13]) && std::isfinite(world.state[1].world[13]),
+          "bridge adapter joint scene readback is finite");
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+}
+
 } // namespace
 
 
@@ -986,6 +1001,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
     CheckDiagnostics(meshHost.solver, lastHullVertexCount);
     CheckBridgeAdapter(meshHost.solver);
+    CheckBridgeJoint(meshHost.solver);
     Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);

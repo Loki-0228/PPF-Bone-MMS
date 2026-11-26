@@ -44,12 +44,12 @@ struct BridgeWorld::Impl {
     std::vector<std::array<uint32_t,36>> indices;
     std::vector<PpfMmsBodyDescV2> bodies;
     std::vector<PpfMmsCollisionPairV1> pairs;
+    std::vector<PpfMmsJointSpring6DofV1> joints;
 };
 
 BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,std::string& error){
     if(scene.bodyCount==0||scene.bodyCount>4096){error="body count";return nullptr;}
     if(!scene.bodies||!scene.initialStates){error="missing bodies/states";return nullptr;}
-    if(scene.jointCount){error="joints are not in the box milestone";return nullptr;}
     if(mesh&&mesh->hullCount){error="hulls are not in the box milestone";return nullptr;}
     auto* w=new(std::nothrow) BridgeWorld; if(!w)return nullptr;
     w->impl_=new(std::nothrow) Impl; if(!w->impl_){delete w;return nullptr;}
@@ -70,10 +70,37 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         desc.vertices=d.vertices[i].data();desc.triangles=d.indices[i].data();desc.tetrahedra=nullptr;
         desc.density=body.mass/volume;desc.volume=volume;
     }
+    d.joints.resize(scene.jointCount);
+    for(uint32_t j=0;j<scene.jointCount;++j){
+        const auto& src=scene.joints[j];
+        if(src.bodyA>=scene.bodyCount||src.bodyB>=scene.bodyCount||src.bodyA==src.bodyB){error="joint body";delete w;return nullptr;}
+        auto& dst=d.joints[j];std::memset(&dst,0,sizeof(dst));
+        dst.header_size=sizeof(dst);dst.version=1;dst.body_a=src.bodyA;dst.body_b=src.bodyB;
+        const auto kindOf=[&](uint32_t b){const auto m=scene.bodies[b].motion;return m==MMS_PHYSICS_MOTION_STATIC?1u:(m==MMS_PHYSICS_MOTION_KINEMATIC?2u:0u);};
+        dst.body_a_kind=kindOf(src.bodyA);dst.body_b_kind=kindOf(src.bodyB);
+        dst.flags=1u|4u;
+        if(!src.disableLinkedCollision)dst.flags|=2u;
+        else d.pairs.push_back({src.bodyA,src.bodyB,0});
+        dst.coordinate_model=1;
+        std::memcpy(dst.frame_a,src.frameA,sizeof(dst.frame_a));std::memcpy(dst.frame_b,src.frameB,sizeof(dst.frame_b));
+        for(int a=0;a<3;++a){
+            const float lo=src.linearLower[a],hi=src.linearUpper[a];
+            auto& ax=dst.linear[a];ax.lower=lo;ax.upper=hi;
+            ax.mode=lo>hi?0u:(lo==hi?2u:1u);
+            ax.spring_enabled=src.springEnabled[a]?1u:0u;
+            ax.stiffness=src.stiffness[a];ax.damping=src.damping[a];ax.equilibrium=src.equilibrium[a];
+            const float alo=src.angularLower[a],ahi=src.angularUpper[a];
+            auto& aa=dst.angular[a];aa.lower=alo;aa.upper=ahi;
+            aa.mode=alo>ahi?0u:(alo==ahi?2u:1u);
+            aa.spring_enabled=src.springEnabled[3+a]?1u:0u;
+            aa.stiffness=src.stiffness[3+a];aa.damping=src.damping[3+a];aa.equilibrium=src.equilibrium[3+a];
+        }
+        dst.limit_weight_linear=200000.f;dst.limit_weight_angular=2000.f;
+    }
     PpfMmsSceneDescV2 desc{};desc.header_size=sizeof(desc);desc.version=2;desc.body_count=d.body_count;desc.body_count=d.body_count;
-    desc.bodies=d.bodies.data();desc.joint_count=0;desc.joints=nullptr;desc.gravity[0]=0.f;desc.gravity[1]=-9.81f;desc.gravity[2]=0.f;
+    desc.bodies=d.bodies.data();desc.joint_count=scene.jointCount;desc.joints=d.joints.empty()?nullptr:d.joints.data();desc.gravity[0]=0.f;desc.gravity[1]=-9.81f;desc.gravity[2]=0.f;
     desc.world_scaling=1.f;desc.frame_dt=1.f/60.f;desc.fps=60.0;
-    const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.data(),0,&d.bridge);
+    const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.empty()?nullptr:d.pairs.data(),static_cast<uint32_t>(d.pairs.size()),&d.bridge);
     if(status!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"create failed";delete w;return nullptr;}
     return w;
 }
@@ -88,6 +115,10 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
         if(Finite3(step.input[i].linearVelocity)&&Finite3(step.input[i].angularVelocity)){
             p.flags=PPF_MMS_INPUT_VELOCITY;
             std::memcpy(p.linear_velocity,step.input[i].linearVelocity,sizeof(p.linear_velocity));
+            if(Finite3(step.input[i].force)&&(step.input[i].force[0]!=0.f||step.input[i].force[1]!=0.f||step.input[i].force[2]!=0.f)){
+                p.flags|=PPF_MMS_INPUT_FORCE;
+                std::memcpy(p.force,step.input[i].force,sizeof(p.force));
+            }
         }
     }
     PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();si.dt=step.seconds>0?step.seconds:1.f/60.f;
