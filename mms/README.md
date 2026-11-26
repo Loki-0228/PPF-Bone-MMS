@@ -180,7 +180,11 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 真实宿主上连续五次 `rigid140`（46 刚体、27 关节）运行均无 CG 失败、无宿主拒绝、无回退。
 
-**但该路径仍不能替代本地循环**：CPU 后端单步耗时 5 至 20 秒（每步约 21 万次 kernel dispatch），远慢于实时播放的 16 ms 预算。默认仍走本地求解器；场景不支持、桥缺失或桥返回失败时打印 `MMS_PPF_BRIDGE fallback: <原因>` 到 stderr 并回退。
+**但该路径仍不能替代本地循环**：CPU 后端单步耗时 1 至 3 秒，远慢于实时播放的 16 ms 预算。原因是每步约 21 万次 kernel dispatch——46 个刚体、27 个关节，每次 advance 约 9 个 Newton 步、每次约 160 次 PCG 迭代，每轮迭代都要重新派发整套 kernel。CPU 后端逐次调用函数指针，这个数量级下就是秒级。
+
+默认仍走本地求解器；场景不支持、桥缺失或桥返回失败时打印 `MMS_PPF_BRIDGE fallback: <原因>` 到 stderr 并回退。要达到实时，需要换 CUDA 后端或压低 dispatch 数量，二者都还没做。
+
+CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER/EXIT`）现在只在设置 `PPF_CPU_TRACE=1` 时输出：这些行每次派发要写 4 至 5 行 stderr，而一步有 21 万次派发，打开时会把单步从 1 至 3 秒拖到 5 至 20 秒。
 
 ## 诊断（默认关闭）
 
