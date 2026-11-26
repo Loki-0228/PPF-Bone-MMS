@@ -208,6 +208,35 @@ impl Drop for ReleaseGuard {
     }
 }
 
+/// Build the filtered start-link CSR for bridge disabled pairs. This must be
+/// called before Backend::bridge_initialize: initialize snapshots the
+/// collision topology and does not reread dataset.start_link later.
+fn bridge_disabled_collision_table(
+    dataset: &crate::data::DataSet,
+    ranges: &[(usize, usize)],
+    disabled_pairs: &[(u32, u32)],
+) -> Result<crate::cvecvec::CVecVec<u32>, String> {
+    let owners: Vec<crate::connected_collision_native::OwnerInput> = ranges.iter().enumerate().map(|(index, &(start, count))| {
+        crate::connected_collision_native::OwnerInput {
+            uuid: bridge_body_uuid(index as u32),
+            object: index as u32,
+            members: (start..start + count).map(|v| v as u32).collect(),
+        }
+    }).collect();
+    let mut pairs: Vec<(usize, usize)> = disabled_pairs.iter().map(|&(a, b)| {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        (lo as usize, hi as usize)
+    }).collect();
+    if pairs.iter().any(|&(a, b)| a >= owners.len() || b >= owners.len() || a == b) {
+        return Err("bridge disabled pair names an unknown or identical body".to_string());
+    }
+    pairs.sort_unstable();pairs.dedup();
+    let prepared = crate::connected_collision_native::Prepared::from_in_memory(
+        "", "", owners, pairs, Vec::new(), dataset.vertex.curr.size as usize, 0,
+    ).map_err(|message| format!("bridge connected-collision prepare: {message}"))?;
+    prepared.build_default().map_err(|message| format!("bridge connected-collision build: {message}"))
+}
+
 impl BridgeSession {
     /// Claim the native backend and build the in-memory scene.
     pub fn create(spec: &BridgeScene) -> Result<Self, String> {
@@ -231,6 +260,13 @@ impl BridgeSession {
         let mut scene = crate::scene::Scene::from_bridge(spec)?;
         let backend_mesh = scene.make_mesh();
         let mut dataset = Box::new(crate::cli::fresh_authority_dataset(&mut scene));
+        if !spec.disabled_pairs.is_empty() {
+            // The native initialize() snapshots the collision topology. The
+            // bridge must install the filtered start-link CSR here, before
+            // that call; setting dataset.start_link afterwards leaves the
+            // initialized contact mesh on the unfiltered links.
+            dataset.start_link = bridge_disabled_collision_table(&dataset, &ranges, &spec.disabled_pairs)?;
+        }
         let args = scene.args();
         let param = Box::new(crate::builder::make_param(&args));
         if !crate::backend::Backend::bridge_initialize(&dataset, &param) {
@@ -244,28 +280,6 @@ impl BridgeSession {
             let owned = crate::soft_joint::from_bridge_mms(rows, "bridge-scene".to_string());
             crate::driver::install_soft_joints_from_rest(&owned, false)
                 .map_err(|fatal| format!("bridge joint install: {}", fatal.detail))?;
-        }
-        if !spec.disabled_pairs.is_empty() {
-            let owners: Vec<crate::connected_collision_native::OwnerInput> = ranges.iter().enumerate().map(|(index, &(start, count))| {
-                crate::connected_collision_native::OwnerInput {
-                    uuid: bridge_body_uuid(index as u32),
-                    object: index as u32,
-                    members: (start..start + count).map(|v| v as u32).collect(),
-                }
-            }).collect();
-            let mut pairs: Vec<(usize, usize)> = spec.disabled_pairs.iter().map(|&(a, b)| {
-                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                (lo as usize, hi as usize)
-            }).collect();
-            if pairs.iter().any(|&(a, b)| a >= owners.len() || b >= owners.len() || a == b) {
-                return Err("bridge disabled pair names an unknown or identical body".to_string());
-            }
-            pairs.sort_unstable();pairs.dedup();
-            let prepared = crate::connected_collision_native::Prepared::from_in_memory(
-                "", "", owners, pairs, Vec::new(), dataset.vertex.curr.size as usize, 0,
-            ).map_err(|message| format!("bridge connected-collision prepare: {message}"))?;
-            let table = prepared.build_default().map_err(|message| format!("bridge connected-collision build: {message}"))?;
-            dataset.start_link = table;
         }
         let backend = crate::backend::Backend::new(backend_mesh);
         guard.disarm();
@@ -600,6 +614,7 @@ mod tests {
         spec.disabled_pairs = vec![(0, 1)];
         spec.gravity = [0.0, 0.0, 0.0];
         let mut session = BridgeSession::create(&spec).expect("create with disabled pair");
+        assert!(session.dataset.start_link.nnz > 0, "filtered start-link CSR must be installed before initialize");
         let root = BridgeRootMotion {
             body_index: 0,
             body_uuid: bridge_body_uuid(0),
