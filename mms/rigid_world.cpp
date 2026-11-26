@@ -766,10 +766,13 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
                 auto* slot = new WorldSlot;
                 slot->bridge = bridge;
                 *out = reinterpret_cast<MmsPhysicsWorld>(slot);
+                std::fprintf(stderr, "MMS_PPF_BRIDGE active: bodies=%u joints=%u\n",
+                             scene->bodyCount, scene->jointCount);
                 return MMS_OK;
             }
             const std::string trace = "MMS_PPF_BRIDGE fallback: " + why + "\n";
             OutputDebugStringA(trace.c_str());
+            std::fprintf(stderr, "%s", trace.c_str());
         }
         auto* slot = new WorldSlot;
         slot->local = new World(*scene, static_cast<const EngineSettings*>(user), hulls);

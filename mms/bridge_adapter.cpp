@@ -31,6 +31,28 @@ void BoxVertices(float hx,float hy,float hz,const float* world,std::array<float,
     }
 }
 
+void QuaternionFromMatrix(const float* m,double* out){
+    const double m00=m[0],m01=m[4],m02=m[8],m10=m[1],m11=m[5],m12=m[9],m20=m[2],m21=m[6],m22=m[10];
+    const double trace=m00+m11+m22;
+    double x,y,z,w;
+    if(trace>0.0){
+        const double s=std::sqrt(trace+1.0)*2.0;
+        w=0.25*s;x=(m21-m12)/s;y=(m02-m20)/s;z=(m10-m01)/s;
+    }else if(m00>m11&&m00>m22){
+        const double s=std::sqrt(1.0+m00-m11-m22)*2.0;
+        w=(m21-m12)/s;x=0.25*s;y=(m01+m10)/s;z=(m02+m20)/s;
+    }else if(m11>m22){
+        const double s=std::sqrt(1.0+m11-m00-m22)*2.0;
+        w=(m02-m20)/s;x=(m01+m10)/s;y=0.25*s;z=(m12+m21)/s;
+    }else{
+        const double s=std::sqrt(1.0+m22-m00-m11)*2.0;
+        w=(m10-m01)/s;x=(m02+m20)/s;y=(m12+m21)/s;z=0.25*s;
+    }
+    const double length=std::sqrt(x*x+y*y+z*z+w*w);
+    if(!(length>1e-12)||!std::isfinite(length)){out[0]=0.0;out[1]=0.0;out[2]=0.0;out[3]=1.0;return;}
+    out[0]=x/length;out[1]=y/length;out[2]=z/length;out[3]=w/length;
+}
+
 void MatrixFromPose(const float* p,const float* q,float* out){
     const float x=q[0],y=q[1],z=q[2],w=q[3];
     out[0]=1-2*(y*y+z*z);out[1]=2*(x*y+z*w);out[2]=2*(x*z-y*w);out[3]=0;
@@ -48,6 +70,9 @@ struct BridgeWorld::Impl {
     std::vector<PpfMmsBodyDescV2> bodies;
     std::vector<PpfMmsCollisionPairV1> pairs;
     std::vector<PpfMmsJointSpring6DofV1> joints;
+    std::vector<uint32_t> kinematic_bodies;
+    std::vector<PpfMmsRootKeyV1> root_keys;
+    std::vector<PpfMmsRootBodyV1> root_bodies;
 };
 
 BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,std::string& error){
@@ -105,6 +130,7 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         auto& desc=d.bodies[i];std::memset(&desc,0,sizeof(desc));
         desc.header_size=sizeof(desc);desc.version=1;desc.body_id=i;
         desc.kind=body.motion==MMS_PHYSICS_MOTION_DYNAMIC?0u:(body.motion==MMS_PHYSICS_MOTION_STATIC?1u:2u);
+        if(body.motion==MMS_PHYSICS_MOTION_KINEMATIC)d.kinematic_bodies.push_back(i);
         desc.vertex_count=vertexCount;desc.triangle_count=triangleCount;desc.tetrahedron_count=0;
         desc.vertices=d.vertices[i].data();desc.triangles=d.indices[i].data();desc.tetrahedra=nullptr;
         desc.density=body.mass/volume;desc.volume=volume;
@@ -141,6 +167,25 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
     desc.world_scaling=1.f;desc.frame_dt=1.f/60.f;desc.fps=60.0;
     const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.empty()?nullptr:d.pairs.data(),static_cast<uint32_t>(d.pairs.size()),&d.bridge);
     if(status!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"create failed";delete w;return nullptr;}
+    if(!d.kinematic_bodies.empty()){
+        d.root_keys.resize(d.kinematic_bodies.size());
+        d.root_bodies.resize(d.kinematic_bodies.size());
+        for(std::size_t k=0;k<d.kinematic_bodies.size();++k){
+            const uint32_t bodyIndex=d.kinematic_bodies[k];
+            const auto& st=scene.initialStates[bodyIndex];
+            auto& key=d.root_keys[k];std::memset(&key,0,sizeof(key));
+            key.time_s=0.0;
+            key.center_world_m[0]=st.world[12];key.center_world_m[1]=st.world[13];key.center_world_m[2]=st.world[14];
+            QuaternionFromMatrix(st.world,key.rotation_world_wxyz);
+            auto& rb=d.root_bodies[k];std::memset(&rb,0,sizeof(rb));
+            rb.header_size=sizeof(rb);rb.version=1;rb.body_id=bodyIndex;rb.mode=1;
+            rb.key_count=1;rb.keys=&d.root_keys[k];rb.control_count=0;rb.controls=nullptr;
+        }
+        PpfMmsRootMotionSetV1 set{};set.header_size=sizeof(set);set.version=1;set.body_controls=0;
+        set.body_count=static_cast<uint32_t>(d.root_bodies.size());set.bodies=d.root_bodies.data();
+        const int32_t rootStatus=ppf_mms_set_root_motion_v1(d.bridge,&set);
+        if(rootStatus!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"root install failed";delete w;return nullptr;}
+    }
     return w;
 }
 
@@ -159,6 +204,21 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
                 std::memcpy(p.force,step.input[i].force,sizeof(p.force));
             }
         }
+    }
+    std::vector<PpfMmsRootPoseUpdateV1> updates;
+    updates.reserve(impl_->kinematic_bodies.size());
+    for(uint32_t bodyIndex:impl_->kinematic_bodies){
+        const auto& world=step.input[bodyIndex].world;
+        if(!Finite16(world))return MMS_E_ARGUMENT;
+        PpfMmsRootPoseUpdateV1 update{};std::memset(&update,0,sizeof(update));
+        update.header_size=sizeof(update);update.version=1;update.body_id=bodyIndex;
+        update.center_world_m[0]=world[12];update.center_world_m[1]=world[13];update.center_world_m[2]=world[14];
+        QuaternionFromMatrix(world,update.rotation_world_wxyz);
+        updates.push_back(update);
+    }
+    if(!updates.empty()){
+        const int32_t rootStatus=ppf_mms_update_root_motion_v1(impl_->bridge,updates.data(),static_cast<uint32_t>(updates.size()));
+        if(rootStatus!=PPF_MMS_STATUS_OK)return MMS_E_FAILED;
     }
     PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();si.dt=step.seconds>0?step.seconds:1.f/60.f;
     PpfMmsStepOutput so{};so.body_count=impl_->body_count;so.outputs=out.data();

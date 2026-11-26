@@ -924,6 +924,23 @@ void CheckBridgeHull(const MmsPhysicsSolverV1& api) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
 }
 
+void CheckBridgeKinematicRoot(const MmsPhysicsSolverV1& api) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_KINEMATIC),
+                             Body(2, MMS_PHYSICS_SHAPE_BOX)};
+    auto states = std::array{Pose(1, 0.f, 1.f), Pose(2, 0.f, 3.f)};
+    Scene<2> world(api, bodies, states);
+    world.StepSeconds(4, 1.f / 60.f, "step the kinematic root before moving it");
+    world.state[0].world[12] = .5f;
+    world.state[0].world[13] = 1.5f;
+    world.StepSeconds(4, 1.f / 60.f, "step the kinematic root after moving it");
+    Check(std::isfinite(world.state[0].world[12]) && std::isfinite(world.state[0].world[13]) &&
+              std::abs(world.state[0].world[12] - .5f) < .05f &&
+              std::abs(world.state[0].world[13] - 1.5f) < .05f,
+          "bridge adapter follows the per-step kinematic root pose");
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+}
+
 } // namespace
 
 
@@ -1021,6 +1038,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckBridgeAdapter(meshHost.solver);
     CheckBridgeJoint(meshHost.solver);
     CheckBridgeHull(meshHost.solver);
+    CheckBridgeKinematicRoot(meshHost.solver);
     Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);
