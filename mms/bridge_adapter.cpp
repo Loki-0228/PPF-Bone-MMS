@@ -2,6 +2,9 @@
 #include "ppf_mms_bridge.h"
 
 #include <array>
+#include <btBulletCollisionCommon.h>
+#include <BulletCollision/CollisionShapes/btShapeHull.h>
+#include <BulletCollision/CollisionShapes/btConvexHullShape.h>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -40,8 +43,8 @@ void MatrixFromPose(const float* p,const float* q,float* out){
 struct BridgeWorld::Impl {
     PpfMmsBridge* bridge=nullptr;
     uint32_t body_count=0;
-    std::vector<std::array<float,24>> vertices;
-    std::vector<std::array<uint32_t,36>> indices;
+    std::vector<std::vector<float>> vertices;
+    std::vector<std::vector<uint32_t>> indices;
     std::vector<PpfMmsBodyDescV2> bodies;
     std::vector<PpfMmsCollisionPairV1> pairs;
     std::vector<PpfMmsJointSpring6DofV1> joints;
@@ -50,23 +53,59 @@ struct BridgeWorld::Impl {
 BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,std::string& error){
     if(scene.bodyCount==0||scene.bodyCount>4096){error="body count";return nullptr;}
     if(!scene.bodies||!scene.initialStates){error="missing bodies/states";return nullptr;}
-    if(mesh&&mesh->hullCount){error="hulls are not in the box milestone";return nullptr;}
     auto* w=new(std::nothrow) BridgeWorld; if(!w)return nullptr;
     w->impl_=new(std::nothrow) Impl; if(!w->impl_){delete w;return nullptr;}
     auto& d=*w->impl_; d.body_count=scene.bodyCount;
     d.vertices.resize(scene.bodyCount);d.indices.resize(scene.bodyCount);d.bodies.resize(scene.bodyCount);
     for(uint32_t i=0;i<scene.bodyCount;++i){
         const auto& body=scene.bodies[i];const auto& st=scene.initialStates[i];
-        if(body.shape!=MMS_PHYSICS_SHAPE_BOX||body.motion>MMS_PHYSICS_MOTION_KINEMATIC){error="only box bodies";delete w;return nullptr;}
-        if(!Finite3(body.size)||body.size[0]<=0||body.size[1]<=0||body.size[2]<=0){error="box size";delete w;return nullptr;}
+        if(body.motion>MMS_PHYSICS_MOTION_KINEMATIC){error="body motion";delete w;return nullptr;}
         if(!Finite16(st.world)||!std::isfinite(body.mass)||!(body.mass>0)){error="state/mass";delete w;return nullptr;}
-        BoxVertices(body.size[0],body.size[1],body.size[2],st.world,d.vertices[i]);
-        for(uint32_t t=0;t<12;++t)for(uint32_t k=0;k<3;++k)d.indices[i][3*t+k]=kTriangles[t][k];
-        const float volume=8.f*body.size[0]*body.size[1]*body.size[2];
+        std::vector<float> world_points;
+        std::vector<uint32_t> tris;
+        const MmsPhysicsBodyHullV1* hull=nullptr;
+        if(mesh){for(uint32_t h=0;h<mesh->hullCount;++h)if(mesh->hulls[h].bodyIndex==i){hull=&mesh->hulls[h];break;}}
+        if(hull&&hull->pointCount>=4){
+            btConvexHullShape shape(reinterpret_cast<const btScalar*>(hull->points),static_cast<int>(hull->pointCount),3*sizeof(float));
+            btShapeHull hullMesh(&shape);
+            if(!hullMesh.buildHull(0.f)||hullMesh.numVertices()<4||hullMesh.numIndices()<12){error="hull build";delete w;return nullptr;}
+            const btVector3* hv=hullMesh.getVertexPointer();
+            const unsigned* hi=hullMesh.getIndexPointer();
+            world_points.resize(3*hullMesh.numVertices());
+            for(int v=0;v<hullMesh.numVertices();++v){
+                const btVector3& q=hv[v];
+                world_points[3*v+0]=st.world[0]*q.x()+st.world[4]*q.y()+st.world[8]*q.z()+st.world[12];
+                world_points[3*v+1]=st.world[1]*q.x()+st.world[5]*q.y()+st.world[9]*q.z()+st.world[13];
+                world_points[3*v+2]=st.world[2]*q.x()+st.world[6]*q.y()+st.world[10]*q.z()+st.world[14];
+            }
+            tris.assign(hi,hi+hullMesh.numIndices());
+        }else{
+            if(body.shape!=MMS_PHYSICS_SHAPE_BOX){error="only box bodies without hull";delete w;return nullptr;}
+            if(!Finite3(body.size)||body.size[0]<=0||body.size[1]<=0||body.size[2]<=0){error="box size";delete w;return nullptr;}
+            std::array<float,24> box;BoxVertices(body.size[0],body.size[1],body.size[2],st.world,box);
+            world_points.assign(box.begin(),box.end());
+            tris.resize(36);for(uint32_t t=0;t<12;++t)for(uint32_t k=0;k<3;++k)tris[3*t+k]=kTriangles[t][k];
+        }
+        d.vertices[i]=std::move(world_points);d.indices[i]=std::move(tris);
+        const uint32_t vertexCount=static_cast<uint32_t>(d.vertices[i].size()/3);
+        const uint32_t triangleCount=static_cast<uint32_t>(d.indices[i].size()/3);
+        if(vertexCount<4||triangleCount<4){error="hull too small";delete w;return nullptr;}
+        for(uint32_t index:d.indices[i])if(index>=vertexCount){error="hull index out of range";delete w;return nullptr;}
+        float volume=hull?1.f:8.f*body.size[0]*body.size[1]*body.size[2];
+        if(hull){
+            float signedVolume=0.f;
+            for(uint32_t t=0;t<triangleCount;++t){
+                const uint32_t a=d.indices[i][3*t],b=d.indices[i][3*t+1],c=d.indices[i][3*t+2];
+                const float* pa=&d.vertices[i][3*a];const float* pb=&d.vertices[i][3*b];const float* pc=&d.vertices[i][3*c];
+                signedVolume+=pa[0]*(pb[1]*pc[2]-pb[2]*pc[1])-pa[1]*(pb[0]*pc[2]-pb[2]*pc[0])+pa[2]*(pb[0]*pc[1]-pb[1]*pc[0]);
+            }
+            volume=std::fabs(signedVolume)/6.f;
+            if(!(volume>1e-12f)){error="hull volume";delete w;return nullptr;}
+        }
         auto& desc=d.bodies[i];std::memset(&desc,0,sizeof(desc));
         desc.header_size=sizeof(desc);desc.version=1;desc.body_id=i;
         desc.kind=body.motion==MMS_PHYSICS_MOTION_DYNAMIC?0u:(body.motion==MMS_PHYSICS_MOTION_STATIC?1u:2u);
-        desc.vertex_count=8;desc.triangle_count=12;desc.tetrahedron_count=0;
+        desc.vertex_count=vertexCount;desc.triangle_count=triangleCount;desc.tetrahedron_count=0;
         desc.vertices=d.vertices[i].data();desc.triangles=d.indices[i].data();desc.tetrahedra=nullptr;
         desc.density=body.mass/volume;desc.volume=volume;
     }
