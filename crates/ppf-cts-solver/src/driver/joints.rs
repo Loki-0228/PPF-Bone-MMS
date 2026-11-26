@@ -239,7 +239,7 @@ impl Joints {
         // is harmless because the per-pose check overwrites the whole lane
         // before anything reads it, but the lane is never read before that.
         self.fault.size(device,control.len(),AllocLabel("joints.fault"))?;
-        self.reference.size(device,bodies,AllocLabel("joints.step_start"))?;
+        self.allocate_reference(device,bodies)?;
         // Ingest already proved the declared feature union. Repack exactly the
         // same validated full joint order; no disabled/absent row is filtered.
         let inputs: Vec<_> = owned.joints.iter().map(|joint| { let w=&joint.wire; ext::JointExtensionInput {
@@ -832,6 +832,11 @@ impl Joints {
         self.accepted_twist=Some(accepted);self.trial_twist=None;
     }
     pub fn reference_handle(&self)->Handle {self.reference.handle()}
+    /// Size the substep-start rigid-state buffer. Both the authoritative joint
+    /// install and the bridge soft-only install need it before the first fit.
+    pub(crate) fn allocate_reference<D:Device>(&mut self, device:&mut D, bodies:usize) -> Result<(),Fault> {
+        self.reference.size(device,bodies,AllocLabel("joints.step_start"))
+    }
     pub fn twist_context(&self)->(Handle,u32) {(self.twist_context.handle(),self.twist_context.len() as u32)}
     pub fn has_extensions(&self)->bool { self.limits.len()>0 || self.soft.has_extensions() }
     pub fn reset_candidate_retry(&mut self)->Result<(),Fault> {
@@ -1344,6 +1349,11 @@ unsafe fn gate_view_at<D:Device>(device:&mut D,joints:&mut Joints,view:View,stag
 /// refused before any of its work happens.
 pub unsafe fn begin_step<D:Device>(device:&mut D,data:&crate::data::DataSet,state:&mut super::state::SolverState,dt:f32)->super::scene::FatalResult<()> {
     if !state.joints.active() { return Ok(()); }
+    let reference=state.joints.reference_handle();
+    if reference.is_none() || reference.size < state.rigid.n_bodies as u32 {
+        return Err(super::scene::Fatal::invariant(format!(
+            "BRIDGE_JOINT_REFERENCE_UNBOUND: reference handle {:?} cannot hold {} PDRD bodies", reference, state.rigid.n_bodies)));
+    }
     eprintln!("FIT_BEGIN dt={} bodies={} nrow={} verts={} rest={}", dt, state.rigid.n_bodies, state.rigid.nrow, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
     if !dt.is_finite() || dt<=0.0 {
         return Err(super::scene::Fatal::invariant(format!(

@@ -844,6 +844,9 @@ impl HostDevice {
         let bound;
         let args = if decl.generated {
             let (bases, live) = self.arena_bases();
+            if live + decl.host_refs.len() > MAX_ARENA_SLOTS || decl.host_refs.len() > MAX_BOUND_BUFFERS {
+                panic!("CPU_BIND_OVERFLOW kernel={} live={} host_refs={} args_bytes={} max_arenas={} max_bound={}", decl.name, live, decl.host_refs.len(), decl.args_bytes, MAX_ARENA_SLOTS, MAX_BOUND_BUFFERS);
+            }
             bound = bind_generated(decl, args, &bases[..live]);
             (&bound as *const BoundArgs).cast::<u8>()
         } else {
@@ -891,6 +894,7 @@ impl HostDevice {
                 // is read and never written; and each chunk owns its own
                 // diagnostic record. The address crosses as an integer because a
                 // raw pointer is not `Sync`.
+                eprintln!("CPU_LAUNCH_BODY_ENTER name={} begin={} end={}", decl.name, begin, end);
                 unsafe { launch(address as *const u8, begin, end, group_width, slot) };
             });
         merge(&raws, decl.diag)

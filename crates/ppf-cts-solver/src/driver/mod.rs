@@ -2516,6 +2516,9 @@ pub(crate) fn install_soft_joints_from_rest(owned:&crate::soft_joint::OwnedSoftS
     }
     with_device(|device| {
         state.joints.soft.install(device,records,&state.rigid,&owned.controlled_vertices)?;
+        let bodies=state.rigid.n_bodies;
+        state.joints.allocate_reference(device,bodies)?;
+        eprintln!("SOFT_INSTALL_REFERENCE bodies={}", bodies);
         state.joints.soft.set_rigid_cross_source(soft_joints::pure_rigid_cross_rows(owned));
         if let Some(program)=&owned.control_events {
             if !resuming {state.positions.download(device)?;}
