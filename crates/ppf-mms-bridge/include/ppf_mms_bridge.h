@@ -35,6 +35,13 @@ typedef struct {
     float force[3];
 } PpfMmsBodyInput;
 
+/* FORCE semantics (PPF_MMS_INPUT_FORCE), exact limitation:
+ * this is a one-step linear velocity impulse, not a native force/torque. It is
+ * equivalent to velocity := last_accepted_velocity + force/(density*volume)*dt.
+ * No torque, no accumulator, no per-vertex force, no external-force reaction.
+ * If VELOCITY and FORCE are both set, FORCE overwrites the velocity. Use the
+ * native force field or an explicit torque channel for continuous loading. */
+
 typedef struct {
     uint32_t body_count;
     const PpfMmsBodyInput* inputs;
@@ -156,6 +163,26 @@ typedef struct PpfMmsRootMotionSetV1 {
 } PpfMmsRootMotionSetV1;
 
 int32_t ppf_mms_set_root_motion_v1(PpfMmsBridge* bridge, const PpfMmsRootMotionSetV1* roots);
+
+typedef struct PpfMmsRootPoseUpdateV1 {
+    uint32_t header_size;
+    uint32_t version;       /* 1 */
+    uint32_t body_id;
+    uint32_t reserved;      /* 0 */
+    double center_world_m[3];
+    double rotation_world_wxyz[4];
+} PpfMmsRootPoseUpdateV1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(PpfMmsRootPoseUpdateV1) == 72, "PpfMmsRootPoseUpdateV1 size");
+static_assert(offsetof(PpfMmsRootPoseUpdateV1, center_world_m) == 16, "PpfMmsRootPoseUpdateV1.center");
+static_assert(offsetof(PpfMmsRootPoseUpdateV1, rotation_world_wxyz) == 40, "PpfMmsRootPoseUpdateV1.rotation");
+#else
+_Static_assert(sizeof(PpfMmsRootPoseUpdateV1) == 72, "PpfMmsRootPoseUpdateV1 size");
+#endif
+
+int32_t ppf_mms_update_root_motion_v1(
+    PpfMmsBridge* bridge, const PpfMmsRootPoseUpdateV1* updates, uint32_t count);
 
 /* Explicit owner-pair collision exclusions. Call before the first step; the
  * joint record must clear FLAG_COLLIDE_CONNECTED for exactly these pairs. */

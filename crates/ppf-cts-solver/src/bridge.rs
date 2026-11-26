@@ -185,6 +185,7 @@ pub struct BridgeSession {
     masses: Vec<f32>,
     last_centroids: Vec<[f32; 3]>,
     last_velocities: Vec<[f32; 3]>,
+    root_bodies: Vec<u32>,
 }
 
 struct ReleaseGuard {
@@ -296,6 +297,7 @@ impl BridgeSession {
             masses,
             last_centroids: vec![[0.0; 3]; spec.bodies.len()],
             last_velocities: vec![[0.0; 3]; spec.bodies.len()],
+            root_bodies: Vec::new(),
         })
     }
 
@@ -353,7 +355,32 @@ impl BridgeSession {
             &validated,
             &known_parent,
             false,
-        ).map_err(|fatal| format!("bridge root install: {}", fatal.detail))
+        ).map_err(|fatal| format!("bridge root install: {}", fatal.detail))?;
+        self.root_bodies = validated.iter().map(|root| root.runtime_body_index).collect();
+        Ok(())
+    }
+
+    /// Per-step kinematic follow. Writes the prescribed vertices into the
+    /// solver positions and replaces the root path before the next step; the
+    /// next begin_step fit/reference freeze sees the same pose. The body must
+    /// be one of the roots installed by `install_roots`.
+    pub fn update_root_pose(
+        &mut self,
+        body: u32,
+        center_world_m: [f64; 3],
+        rotation_world_wxyz: [f64; 4],
+    ) -> Result<(), String> {
+        if !self.root_bodies.contains(&body) {
+            return Err(format!("bridge root update: body {body} is not an installed root"));
+        }
+        let norm=rotation_world_wxyz.iter().map(|v|v*v).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm<=0.0 {
+            return Err("bridge root update: degenerate quaternion".to_string());
+        }
+        let q=rotation_world_wxyz.map(|v|v/norm);
+        self.scene.bridge_set_body_pose(body as usize, center_world_m, q);
+        crate::driver::update_in_memory_root_pose(body, center_world_m, q)
+            .map_err(|fatal| format!("bridge root update: {}", fatal.detail))
     }
 
     fn body_centroid_at(&self, body: usize) -> Result<[f32; 3], String> {
@@ -411,9 +438,16 @@ impl BridgeSession {
         Ok(())
     }
 
-    /// Apply an external force as a velocity impulse for one step. This is the
-    /// bridge's explicit force channel until the native per-body force kernel
-    /// is wired; it composes with the tracked body velocity.
+    /// Apply an external force as a one-step velocity impulse. This is the
+    /// explicit C ABI FORCE channel and is **not** a native force/torque:
+    /// it is exactly equivalent to overriding the body's velocity to
+    /// `last_accepted_velocity + force / (density * volume) * dt`, using the
+    /// host-tracked previous velocity. There is no torque, no force
+    /// accumulator, no per-vertex force and no external-force work/reaction;
+    /// gravity/contact velocity produced by the solver is replaced, and if
+    /// both FORCE and VELOCITY are present the FORCE path runs second and
+    /// wins. Callers needing a continuous native force or angular impulse
+    /// must use the native force field/torque path instead.
     pub fn apply_body_force(&self, body: usize, force: [f32; 3], dt: f32) -> Result<(), String> {
         if !force.iter().all(|v| v.is_finite()) || !(dt.is_finite() && dt > 0.0) {
             return Err("body force or dt is invalid".to_string());
@@ -602,6 +636,31 @@ mod tests {
         };
         session.install_roots(&[root]).expect("bridge root install");
         session.step(1.0 / 60.0).expect("root-prescribed first step");
+        assert!(session.vertices().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn bridge_updates_a_kinematic_root_pose_per_step() {
+        let mut spec = BridgeScene::two_box_scene();
+        spec.joints.push(free_joint(0, 1));
+        spec.gravity = [0.0, 0.0, 0.0];
+        let mut session = BridgeSession::create(&spec).expect("session create");
+        let root = BridgeRootMotion {
+            body_index: 0,
+            body_uuid: bridge_body_uuid(0),
+            mode: crate::joint_root_motion_wire::RootMotionMode::Kinematic,
+            keys: vec![
+                crate::joint_root_motion_wire::NormalizedKey { time_s: 0.0, pose: crate::joint_root_motion_wire::RootPose { center_world_m: [0.5, 0.5, 0.5], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } },
+                crate::joint_root_motion_wire::NormalizedKey { time_s: 1.0, pose: crate::joint_root_motion_wire::RootPose { center_world_m: [0.5, 0.5, 0.5], rotation_world_wxyz: [1.0, 0.0, 0.0, 0.0] } },
+            ],
+            control_events: Vec::new(),
+        };
+        session.install_roots(&[root]).expect("root install");
+        session.step(1.0 / 60.0).expect("first step");
+        session.update_root_pose(0, [0.6, 0.5, 0.5], [1.0, 0.0, 0.0, 0.0]).expect("root update");
+        session.step(1.0 / 60.0).expect("follow step");
+        let center = session.body_centroid_at(0).expect("body0 center");
+        assert!((center[0] - 0.6).abs() < 0.02, "root did not follow centroid: {center:?}");
         assert!(session.vertices().iter().all(|v| v.is_finite()));
     }
 

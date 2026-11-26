@@ -207,10 +207,14 @@ fn step_native(
             return PPF_MMS_STATUS_INVALID_ARGUMENT;
         }
         if command.flags & PPF_MMS_INPUT_POSITION != 0 {
-            set_error(
-                "ppf_mms_step: PDRD kinematic pose commands need the root-prescribed channel; a hard penalty pin only tolerates one ghat and cannot move a body to an arbitrary pose yet",
-            );
-            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            if let Err(message) = native.session.update_root_pose(
+                body as u32,
+                command.position.map(f64::from),
+                [1.0, 0.0, 0.0, 0.0],
+            ) {
+                set_error(format!("ppf_mms_step: {message}"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
         }
         if command.flags & PPF_MMS_INPUT_VELOCITY != 0 {
             if let Err(message) = native
@@ -807,6 +811,70 @@ const _: () = assert!(core::mem::offset_of!(PpfMmsCollisionPairV1, body_b) == 4)
 /// must still be authored with `FLAG_COLLIDE_CONNECTED` cleared for each pair;
 /// `ppf_cts_joints::abi::resolve` accepts that only when the exact pair is
 /// present here.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PpfMmsRootPoseUpdateV1 {
+    pub header_size: u32,
+    pub version: u32,
+    pub body_id: u32,
+    pub reserved: u32,
+    pub center_world_m: [f64; 3],
+    pub rotation_world_wxyz: [f64; 4],
+}
+const _: () = assert!(core::mem::size_of::<PpfMmsRootPoseUpdateV1>() == 72);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootPoseUpdateV1, center_world_m) == 16);
+const _: () = assert!(core::mem::offset_of!(PpfMmsRootPoseUpdateV1, rotation_world_wxyz) == 40);
+
+/// Per-step kinematic root follow. The body must already be installed by
+/// ppf_mms_set_root_motion_v1. The update writes the prescribed vertices into
+/// solver positions and replaces the root path before the next step; the next
+/// freeze sees the same pose in both positions and the substep reference.
+#[no_mangle]
+pub unsafe extern "C" fn ppf_mms_update_root_motion_v1(
+    bridge: *mut PpfMmsBridge,
+    updates: *const PpfMmsRootPoseUpdateV1,
+    count: u32,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if bridge.is_null() || updates.is_null() || count == 0 || count > 128 {
+            set_error("ppf_mms_update_root_motion_v1: null bridge/updates or count outside 1..=128");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        }
+        let bridge = &mut *bridge;
+        let Some(native) = bridge.native.as_mut() else {
+            set_error("ppf_mms_update_root_motion_v1: native bridge is not initialized");
+            return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        };
+        for i in 0..count as usize {
+            let update = *updates.add(i);
+            if update.header_size as usize != core::mem::size_of::<PpfMmsRootPoseUpdateV1>()
+                || update.version != 1 || update.reserved != 0
+                || update.body_id as usize >= native.bodies.len()
+                || update.center_world_m.iter().chain(update.rotation_world_wxyz.iter()).any(|v| !v.is_finite())
+            {
+                set_error(format!("ppf_mms_update_root_motion_v1: update {i} header/body/pose invalid"));
+                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            }
+            if let Err(message) = native.session.update_root_pose(
+                update.body_id,
+                update.center_world_m,
+                update.rotation_world_wxyz,
+            ) {
+                set_error(format!("ppf_mms_update_root_motion_v1: {message}"));
+                return PPF_MMS_STATUS_STEP_ERROR;
+            }
+        }
+        clear_error();
+        PPF_MMS_STATUS_OK
+    })) {
+        Ok(status) => status,
+        Err(_) => {
+            set_error("ppf_mms_update_root_motion_v1: panic contained at the DLL boundary");
+            PPF_MMS_STATUS_PANIC
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ppf_mms_set_disabled_collision_pairs_v1(
     bridge: *mut PpfMmsBridge,

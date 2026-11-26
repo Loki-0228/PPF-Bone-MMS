@@ -2559,6 +2559,61 @@ pub(crate) fn install_in_memory_roots(
     })
 }
 
+/// Per-step kinematic root follow. Validates the installed root, reconstructs
+/// the body's solver vertices from its body-local rest coordinates and the new
+/// pose, writes them to `positions`, then replaces the root path with the new
+/// constant pose. The next `begin_step` fit/reference and `soft.begin_step`
+/// freeze see the updated positions before any Newton iteration.
+pub(crate) fn update_in_memory_root_pose(
+    body:u32,
+    center_world_m:[f64;3],
+    rotation_world_wxyz:[f64;4],
+) -> FatalResult<()> {
+    if center_world_m.iter().chain(rotation_world_wxyz.iter()).any(|v|!v.is_finite()) {
+        return Err(Fatal::invariant("ROOT_MOTION_UPDATE: nonfinite pose"));
+    }
+    let norm=rotation_world_wxyz.iter().map(|v|v*v).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm<=0.0 {
+        return Err(Fatal::invariant("ROOT_MOTION_UPDATE: degenerate quaternion"));
+    }
+    let q=rotation_world_wxyz.map(|v|v/norm);
+    let mut guard=SOLVER.lock().map_err(|_|Fatal::invariant("root update: poisoned solver"))?;
+    let state=guard.as_mut().ok_or_else(||Fatal::invariant("root update before initialization"))?;
+    let scene=require_scene("update_in_memory_root_pose");
+    let data=unsafe{scene.data()};
+    with_device(|device| {
+        let props=data.prop.pdrd_body.as_slice();
+        let p=props.get(body as usize).ok_or_else(||Fatal::invariant("ROOT_MOTION_UPDATE: body row absent"))?;
+        let start=p.vertex_start as usize;let count=p.vertex_count as usize;
+        let list=data.pdrd_vert_list.as_slice();
+        let rest=data.pdrd_rest_centered.as_slice();
+        if start.checked_add(count).is_none()||start+count>list.len()||start+count>rest.len() {
+            return Err(Fatal::invariant("ROOT_MOTION_UPDATE: body span absent"));
+        }
+        let [w,x,y,z]=q;
+        let r=[1.0-2.0*(y*y+z*z),2.0*(x*y-z*w),2.0*(x*z+y*w),
+               2.0*(x*y+z*w),1.0-2.0*(x*x+z*z),2.0*(y*z-x*w),
+               2.0*(x*z-y*w),2.0*(y*z+x*w),1.0-2.0*(x*x+y*y)];
+        state.positions.download(device)?;
+        let mut values=state.positions.host().to_vec();
+        for i in 0..count {
+            let u=rest[start+i];
+            let v=list[start+i] as usize;
+            let point=[center_world_m[0]+r[0] as f64*u[0] as f64+r[1] as f64*u[1] as f64+r[2] as f64*u[2] as f64,
+                       center_world_m[1]+r[3] as f64*u[0] as f64+r[4] as f64*u[1] as f64+r[5] as f64*u[2] as f64,
+                       center_world_m[2]+r[6] as f64*u[0] as f64+r[7] as f64*u[1] as f64+r[8] as f64*u[2] as f64];
+            let p32=[point[0] as f32,point[1] as f32,point[2] as f32];
+            if p32.iter().any(|v|!v.is_finite()) {
+                return Err(Fatal::invariant("ROOT_MOTION_UPDATE: vertex overflow"));
+            }
+            for k in 0..3 { if let Some(slot)=values.get_mut(3*v+k) { *slot=p32[k]; } else { return Err(Fatal::invariant("ROOT_MOTION_UPDATE: position slot absent")); } }
+        }
+        state.positions.seed(device,&values)?;
+        state.roots.update_kinematic_pose(device,body,crate::joint_root_motion_wire::RootPose{center_world_m,rotation_world_wxyz:q})?;
+        Ok(())
+    })
+}
+
 /// Plan exact FEM endpoint before the host constructs scheduled constraints.
 /// Ordinary scenes retain their original endpoint and arrays byte-for-byte.
 pub(crate) fn prepare_fem_control_constraint(constraint:&mut Constraint,time:f64,dt:f32,playback:f32)->FatalResult<Option<f64>> {

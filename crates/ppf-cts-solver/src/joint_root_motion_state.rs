@@ -709,6 +709,43 @@ impl RootState {
         if !self.active[index] {return Err(fail(CODE_UNSUPPORTED_DOMAIN,"body already released"));}
         self.epochs[index]=None; self.active[index]=false; self.modes[index]=RootControlMode::Dynamic; Ok(())
     }
+    /// Replace one active kinematic root's authored path with a constant pose
+    /// at the current step. This is the per-step external-follow channel: the
+    /// caller has already reconstructed positions; the next `begin` samples
+    /// this pose and the existing reference fit freezes it at substep start.
+    /// Only an active kinematic root may be updated; a released/dynamic root or
+    /// a pending attempt is refused.
+    pub fn set_kinematic_pose(&mut self, body: u32, pose: RootPose) -> RootResult<()> {
+        if self.pending.is_some() {
+            return Err(fail(CODE_TIME, "kinematic pose update during attempt forbidden"));
+        }
+        let index = self.roots.iter().position(|r| r.runtime_body_index == body)
+            .ok_or_else(|| fail(CODE_BODY_BINDING, "unknown kinematic update body"))?;
+        if !self.active[index] || self.modes[index] != RootControlMode::Kinematic {
+            return Err(fail(CODE_UNSUPPORTED_DOMAIN, "kinematic pose update requires an active kinematic root"));
+        }
+        let [w, x, y, z] = pose.rotation_world_wxyz;
+        let norm = (w * w + x * x + y * y + z * z).sqrt();
+        if !norm.is_finite() || norm <= 0.0
+            || pose.center_world_m.iter().chain(pose.rotation_world_wxyz.iter()).any(|v| !v.is_finite())
+        {
+            return Err(fail(CODE_INITIAL_POSE, "kinematic pose update is not finite"));
+        }
+        let mut q = [w / norm, x / norm, y / norm, z / norm];
+        if q[0] < 0.0 { for v in &mut q { *v = -*v; } }
+        let pose = RootPose { center_world_m: pose.center_world_m, rotation_world_wxyz: q };
+        self.roots[index].keys = vec![NormalizedKey { time_s: 0.0, pose }];
+        self.roots[index].mode = RootMotionMode::Kinematic;
+        self.roots[index].reference_transform = None;
+        self.roots[index].control_events.clear();
+        self.control_cursor[index] = 0;
+        self.held[index] = pose;
+        self.modes[index] = RootControlMode::Kinematic;
+        self.active[index] = true;
+        self.epochs[index] = None;
+        Ok(())
+    }
+
     /// Re-taking a released body requires readback matching the trajectory's
     /// current pose. A teleport needs its own collision sweep and is refused.
     pub fn takeover(&mut self, body: u32, actual: RootPose, tolerance_m: f64,

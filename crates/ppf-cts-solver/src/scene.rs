@@ -958,6 +958,26 @@ impl Scene {
         self.pin.retain(|pin| pin.pin_group_id != group);
     }
 
+    /// Set one bridge body's authored vertices from a world pose and its
+    /// body-local centered rest coordinates. Used by the per-step root update
+    /// so the authoritative Scene input (not only the solver state) follows.
+    pub(crate) fn bridge_set_body_pose(&mut self, body: usize, center: [f64; 3], rotation: [f64; 4]) {
+        let row=&self.pdrd_body_rows[23*body..23*body+23];
+        let start=row[0] as usize;let count=row[1] as usize;
+        let [w,x,y,z]=rotation;
+        let r=[1.0-2.0*(y*y+z*z),2.0*(x*y-z*w),2.0*(x*z+y*w),
+               2.0*(x*y+z*w),1.0-2.0*(x*x+z*z),2.0*(y*z-x*w),
+               2.0*(x*z-y*w),2.0*(y*z+x*w),1.0-2.0*(x*x+y*y)];
+        for i in 0..count {
+            let j=3*(start+i);
+            let u=[self.pdrd_rest_centered[j] as f64,self.pdrd_rest_centered[j+1] as f64,self.pdrd_rest_centered[j+2] as f64];
+            let v=self.pdrd_vert_list[start+i] as usize;
+            self.vert[(0,v)]=(center[0]+r[0] as f64*u[0]+r[1] as f64*u[1]+r[2] as f64*u[2]) as f32;
+            self.vert[(1,v)]=(center[1]+r[3] as f64*u[0]+r[4] as f64*u[1]+r[5] as f64*u[2]) as f32;
+            self.vert[(2,v)]=(center[2]+r[6] as f64*u[0]+r[7] as f64*u[1]+r[8] as f64*u[2]) as f32;
+        }
+    }
+
     /// Translate one bridge body's authored vertices in place.
     pub(crate) fn bridge_offset_vertices(&mut self, start: usize, count: usize, delta: [f32; 3]) {
         for local in 0..count {

@@ -101,6 +101,19 @@ impl Roots {
         let (generation,sequence)=tx.hard_epoch();
         Ok(Some(HardContext{body:active[0].body,generation,sequence}))
     }
+    /// Per-step kinematic follow: replace the authored path with a constant
+    /// pose. Positions are written by the driver wrapper before this call; the
+    /// next `begin` samples the new pose and the substep reference fit freezes
+    /// it. No pending attempt and no released/dynamic root is accepted.
+    pub fn update_kinematic_pose<D:Device>(&mut self,device:&mut D,body:u32,pose:RootPose)->Result<(),Fault> {
+        let tx=self.transaction.as_mut().ok_or_else(||fault("ROOT_MOTION_BODY_BINDING: no installed roots"))?;
+        tx.set_kinematic_pose(body,pose).map_err(fault)?;
+        self.domain_tracker.published=false;
+        self.records.clear();
+        self.retry_step(None);
+        let _=device;
+        Ok(())
+    }
     pub fn active(&self)->bool {self.transaction.as_ref().is_some_and(|s|!s.active_indices().is_empty())}
     pub fn plan_step(&self,time_s:f64,requested:f32)->Result<NativeStep,Fault> {
         let requested=self.retry_dt.unwrap_or(requested);
