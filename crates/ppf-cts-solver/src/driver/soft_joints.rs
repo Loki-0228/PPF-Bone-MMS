@@ -11,6 +11,7 @@ use super::rigid_map::{RigidMap, RIGID_UNSET};
 unsafe impl ppf_cts_compute::Pod for FemJointGpu {}
 unsafe impl ppf_cts_compute::Pod for FemFrameGpu {}
 
+fn fmath_clamp(x:f32,lo:f32,hi:f32)->f32{x.max(lo).min(hi)}
 fn refusal(detail:impl std::fmt::Display)->Fault {
     Fault::Platform { call:"FEM material-frame joint",detail:detail.to_string() }
 }
@@ -601,6 +602,31 @@ impl SoftJoints {
         }
         self.frozen_ready=true;
         #[cfg(test)] {self.private_last_freeze_dt=Some(dt);}
+        if std::env::var_os("PPF_MMS_JOINT_TRACE").is_some() {
+            for row in 0..self.records.len() {
+                let mut record=[unsafe{std::mem::zeroed::<FemJointGpu>()};1];
+                let mut frames=[unsafe{std::mem::zeroed::<FemFrameGpu>()};4];
+                if self.records.read(device,row,&mut record).is_err() { continue; }
+                if self.cache.read(device,4*row,&mut frames).is_err() { continue; }
+                let rec=&record[0];
+                let axis_a=[frames[0].rotation[0],frames[0].rotation[1],frames[0].rotation[2]];
+                let axis_ref=[frames[2].rotation[0],frames[2].rotation[1],frames[2].rotation[2]];
+                let delta=[frames[1].anchor[0]-frames[0].anchor[0],frames[1].anchor[1]-frames[0].anchor[1],frames[1].anchor[2]-frames[0].anchor[2]];
+                let delta_ref=[frames[3].anchor[0]-frames[2].anchor[0],frames[3].anchor[1]-frames[2].anchor[1],frames[3].anchor[2]-frames[2].anchor[2]];
+                let q=axis_a[0]*delta[0]+axis_a[1]*delta[1]+axis_a[2]*delta[2];
+                let q_ref=axis_ref[0]*delta_ref[0]+axis_ref[1]*delta_ref[1]+axis_ref[2]*delta_ref[2];
+                let eq=rec.mms.equilibrium[0];
+                let spring_error=q-eq;
+                let dphi=q-q_ref;
+                let limit_error=if rec.mms.modes[0]==2 {q-rec.mms.lower[0]} else if rec.mms.modes[0]==1 && (q<rec.mms.lower[0]||q>rec.mms.upper[0]) {q-fmath_clamp(q,rec.mms.lower[0],rec.mms.upper[0])} else {0.0};
+                let effort=rec.mms.springs[0]*spring_error+rec.mms.damping[0]/dt*dphi+if limit_error!=0.0 {rec.mms.limit_weight[0]*limit_error} else {0.0};
+                eprintln!("MMS_JOINT_TRACE row={} a={} b={} frame_a_wxyz={:?} axisA=({},{},{}) q={} q_ref={} eq={} spring_error={} dphi={} limit_error={} effort={} statuses={:?}",
+                    row, rec.a.id, rec.b.id, rec.mms.frame_a,
+                    axis_a[0],axis_a[1],axis_a[2],q,q_ref,eq,spring_error,dphi,limit_error,effort,
+                    frames.each_ref().map(|f|f.status));
+            }
+        }
+
         let view=self.view(map,dt,None).expect("installed FEM records");
         eprintln!("ADD_BASE_BEGIN");
         view.add_base(device,3,dummy,dummy)?;
