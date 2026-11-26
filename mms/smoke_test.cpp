@@ -931,6 +931,24 @@ void CheckBridgeSubsteps(const MmsPhysicsSolverV1& api) {
           "bridge consumes the authored step at the reference rate");
 }
 
+// Two bodies that start interpenetrating have no separation direction for the
+// barrier to act along, so the solver refuses the step. MMD authors such pairs
+// routinely, so the adapter lifts them out of contact at create. Without that,
+// this scene is refused on its first advance.
+void CheckBridgeOverlap(const MmsPhysicsSolverV1& api) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX)};
+    // Overlapping by half a body: the centres are one unit apart, the boxes are
+    // one unit wide, so the hulls share a slab of 0.5 world units.
+    auto states = std::array{Pose(1), Pose(2)};
+    states[1].world[12] = .5f;
+    Scene<2> world(api, bodies, states);
+    world.StepSeconds(4, 1.f / 60.f, "step a scene whose two bodies start overlapping");
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    Check(std::isfinite(world.state[0].world[13]) && std::isfinite(world.state[1].world[13]),
+          "bridge steps a scene whose bodies start overlapped");
+}
+
 void CheckBridgeJoint(const MmsPhysicsSolverV1& api) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX)};
@@ -1076,6 +1094,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckDiagnostics(meshHost.solver, lastHullVertexCount);
     CheckBridgeAdapter(meshHost.solver);
     CheckBridgeSubsteps(meshHost.solver);
+    CheckBridgeOverlap(meshHost.solver);
     CheckBridgeJoint(meshHost.solver);
     CheckBridgeHull(meshHost.solver);
     CheckBridgeKinematicRoot(meshHost.solver);
