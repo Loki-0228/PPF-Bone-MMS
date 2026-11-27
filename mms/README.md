@@ -7,12 +7,13 @@
 需要 Visual Studio 2022 的 x64 C++ 工具链、Windows SDK、CMake 3.24 或以上、Ninja，以及带 `include/mms/physics_backend.h` 的 MMS SDK 和 Bullet 3 源码。在仓库根目录的 **x64 Native Tools Command Prompt** 运行以下命令。
 
 ```powershell
+cargo build --release -p ppf-mms-bridge
 cmake -S mms -B build -G "Ninja Multi-Config" -DCMAKE_TRY_COMPILE_CONFIGURATION=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-默认从同级的 `MMS-ABI-integration` 读取 `sdk/mms` 和 `third_party/bullet3`。源码位于其他位置时，在配置命令中传入 `-DMMS_SDK_DIR=<SDK目录>` 和 `-DPPF_BULLET_SOURCE_DIR=<Bullet源码目录>`。构建使用 C++20 和静态运行库，插件运行时只依赖 Windows 系统库。
+默认从同级的 `MMS-ABI-integration` 读取 `sdk/mms` 和 `third_party/bullet3`，从本仓库的 `target/release` 读取 Rust 桥接 DLL 及其导入库。可通过 `MMS_SDK_DIR`、`PPF_BULLET_SOURCE_DIR` 和 `PPF_MMS_BRIDGE_DIR` 指定其他位置。CTest 会从传入的插件目录加载其配套桥接 DLL。
 
 将 `build/Release/PPFBone` 文件夹复制到宿主的 `PLUGINS` 目录，然后启动或重启支持该服务的 MMS 完整版。插件清单已嵌入 DLL。带新版菜单的 MMS 可在「物理运算 → 物理运算设置」的「物理引擎」下拉框中切换到 `PPF-Bone` 或内置引擎。重新启动 MMS 会按插件的启动逻辑再次选中 `PPF-Bone`。需要在下次启动禁用插件时，将 `io.github.keqingsdog.ppf-bone` 加入 `PLUGINS/config.json` 的 `disabledPlugins`。
 
@@ -103,12 +104,13 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 ### 设置项
 
-`schemaVersion = 1`，包含两项：
+`schemaVersion = 1`，包含三项设置。
 
 | id | 类型 | 默认 | 取值 |
 | --- | --- | --- | --- |
 | `computeDevice` | enum | `cpu` | `cpu` 可用；`cuda` 标记为 `available: false`，本构建没有 CUDA 求解后端。 |
 | `maxSubsteps` | int | 8 | 1..8，单次 step 内部允许的最大子步数。 |
+| `solver` | enum | `local` | `local` 使用内置 Bullet，`upstream` 在创建世界时选用上游 PPF。 |
 
 `maxSubsteps` 替换求解器内部的固定上限，同时作用于 travel 稳定性需求、参考率归一需求和实时预算的 `nPace` 上限；超过该值的子步数一律截断到设置值，最低仍为 1。宿主确认设置后立即对现有世界生效，不需要重建场景。
 
@@ -150,7 +152,7 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 ## 上游求解器桥接（实验，默认关闭）
 
-除内置的 PDRD 刚体循环外，插件还可以把整个场景交给上游 PPF 求解器（`ppf_mms_bridge.dll`，由 `crates/ppf-mms-bridge` 以 C ABI 导出）。该路径默认关闭，只有设置环境变量 `MMS_PPF_BRIDGE=1` 时才尝试；不设置时行为与本版本之前完全相同，仍走本地 Bullet/PDRD 循环。
+插件默认使用内置 Bullet/PDRD。选择引擎设置中的「上游 PPF」或设置环境变量 `MMS_PPF_BRIDGE=1`，即可通过 `ppf_mms_bridge.dll` 把整个场景交给上游 PPF 求解器。
 
 `plugin.json` 通过 `nativeDependencies` 声明 `ppf_mms_bridge.dll`，构建时把它链接为导入库并复制到 `build/Release/PPFBone`。插件与桥之间只传 C ABI 的 POD 记录，不跨模块传 STL 容器、C++ 对象或异常。
 
@@ -184,7 +186,7 @@ MMS 每输出秒派发 `PhysicsRate` 个物理步。播放帧率从 30 fps 变�
 
 桥接路径按服务 1.3 的约定把宿主的作者步长除以 `referenceRateHz`：一步 1/30 作者秒在 60 Hz 参考率下拆成两个 1/60 子步，和本地求解器一致。拆分后根通道的质心位姿在两个子步之间插值，不会整步提前跳到位。实时路径再用实测单步耗时按 `frameBudgetSeconds` 收子步，完整计算路径（`frameBudgetSeconds = 0`）保持全部子步。
 
-smoke 用落地高度做判据：8 × 1/30 与 16 × 1/60 落点差在有拆分时正好为 0，去掉拆分后是 0.0433，因此这条断言是真的会失败，不是恒真。
+smoke 比较 8 × 1/30 与 16 × 1/60 的落地高度。当前 CPU 测得差值为 0.000018，早期禁用拆分的对照曾测得 0.0433。
 
 ### 初始重叠的 pair
 
@@ -202,9 +204,9 @@ adapter 在创建时用 GJK + EPA 穿透求解器在世界坐标凸包上测一�
 
 按 Bullet 的 pair filter（只有一侧有逆质量才生成接触）整类排除非动态 pair 也能消掉拒绝，但实测会让 rigid140 12 次里 3 次 CG 失败，所以判据是「是否真的重叠」，不是「是否都非动态」。
 
-**但该路径仍不能替代本地循环**：CPU 后端单步耗时 1 至 3 秒，远慢于实时播放的 16 ms 预算。原因是每步约 21 万次 kernel dispatch——46 个刚体、27 个关节，每次 advance 约 9 个 Newton 步、每次约 160 次 PCG 迭代，每轮迭代都要重新派发整套 kernel。CPU 后端逐次调用函数指针，这个数量级下就是秒级。
+早期诊断记录过单步 1 至 3 秒。该次采样中每次 advance 约 9 个 Newton 步，每步约 160 次 PCG 迭代，总计约 21 万次内核派发。本轮 rigid140 播放的采样条件和分项计时见下文「真实 MMS 播放耗时」。
 
-默认仍走本地求解器；场景不支持、桥缺失或桥返回失败时打印 `MMS_PPF_BRIDGE fallback: <原因>` 到 stderr 并回退。要达到实时，需要换 CUDA 后端或压低 dispatch 数量，二者都还没做。
+场景不支持或创建桥接世界失败时，插件向 stderr 输出 `MMS_PPF_BRIDGE fallback: <原因>` 并回退本地求解器。
 
 ### 怎么选中上游求解器
 
@@ -222,11 +224,11 @@ adapter 在创建时用 GJK + EPA 穿透求解器在世界坐标凸包上测一�
 
 四元数是 **`(w, x, y, z)`**，和桥接的 `rotation_world_wxyz` 一致。按 `(x, y, z, w)` 读会把单位四元数读成绕 x 轴半圈。
 
-桥接报告的**旋转是相对创建帧的**，不是绝对的：`Scene::from_bridge` 把静止形状存成世界坐标，拿它和当前顶点做刚体拟合，得到的是「从创建时刻起转了多少」，t=0 时为单位四元数。绝对位姿要由 adapter 用创建时的变换左乘上去。桥接原先直接输出常量单位四元数，动态刚体因此永远轴对齐；现在 `BridgeSession::body_rotation` 用 Horn 四元数法（幂迭代取最大特征向量，无需 SVD）算这个增量。
+桥接报告从创建帧到当前帧的**世界空间旋转增量**。两组拟合顶点都在世界坐标系，adapter 按 `R_current = R_delta × R_created` 恢复宿主朝向。`BridgeSession::body_rotation` 对 Horn 的四阶对称矩阵做特征分解，取最大代数特征值对应的单位四元数。旧版固定 32 次幂迭代会在细长盒近乎等模的正、负特征值之间振荡，使自由落体中的朝向读数失真。
 
-桥接输出的 `linearVelocity` 恒为 0。宿主会把这个 0 回灌成下一步的输入速度，而速度是**覆盖式**的，于是每步都从静止重新开始：落体表现为恒定 0.163 m/s 漂移，正好是每步一帧重力。adapter 现在从报告的位置差分出速度，并且只在宿主真的改过这个值时才转发覆盖。
+adapter 先重建动态刚体的宿主原点，再将本步位移除以宿主步长得到线速度。首步取创建时的位置作为起点。这样宿主传入原地缓冲或独立输出缓冲时得到相同速度。普通速度回显由上游继续积分，宿主改写速度时才转发覆盖。
 
-判据用「两个后端对同一场景给出相同的静止高度」：盒子从 4 落到 0.25 高地板，本地 0.498、上游 0.508。这个断言抓到了上面全部三个缺陷。
+常规 smoke 分别检查盒子落地后的高度、创建时的朝向、非共轴旋转的组合顺序，以及两种宿主输出缓冲下的速度。
 
 ### 上游求解器已验证到什么程度
 
@@ -234,7 +236,7 @@ adapter 在创建时用 GJK + EPA 穿透求解器在世界坐标凸包上测一�
 
 | 能力 | 判据 | 结果 |
 | --- | --- | --- |
-| 宿主点云进入上游求解器 | 512 点球面云压扁到 1/5 高，`MMS_BRIDGE_HULL` | 桥接 0.1392、本地 0.1189，解析预期 0.125；若忽略点云退回球图元会是 0.525 |
+| 宿主点云进入上游求解器 | 512 点球面云压扁到 1/5 高，`MMS_BRIDGE_HULL` | 桥接 0.1395，本地 0.1189，解析预期 0.125 |
 | 位姿正确（位置/旋转） | 盒子作者 20° 倾斜自由落体，`MMS_BRIDGE_ROTATION` | `world[0]` 0.9397 = cos20° |
 | 速度不被钉死 | 盒子落地静止高度，`MMS_SOLVER_SETTLE` | 本地 0.498、上游 0.508 |
 | 作者步按参考率消费 | 8×1/30 与 16×1/60 两种播放，`MMS_SUBSTEP_SPLIT` | 差 1.8e-5 |
@@ -243,73 +245,36 @@ adapter 在创建时用 GJK + EPA 穿透求解器在世界坐标凸包上测一�
 | 运动学根通道 | `CheckBridgeKinematicRoot` | 每步根位姿被跟随 |
 | 初始重叠的刚体 | `CheckBridgeOverlap` | 移出接触后正常前进 |
 
-**明确不成立的一条**：细长刚体绕棱接近平衡地翻倒时，求解器会中止或挂起（见下）。这是目前唯一已知会让进程消失的场景类别。
-### 一个已修复的缺陷：极分解增量角无界
+### 倾倒回归与历史故障
 
-**现象**（修复前）：0.2 × 1.5 × 0.2 的盒子倾斜 15° 落到 8 × 0.5 × 8 地板上，走桥接时进程在前 60 至 90 步之间「死掉」——退出码 3，最后输出 `PDRD_FIT_RUN_ENTER`（`step.rs:2402` 的调用点），没有断言输出也没有 panic 文本。本地求解器同场景 150 步正常翻倒。
+常规 smoke 将一个 0.2 × 1.5 × 0.2 的盒子绕 Z 轴倾斜 15°，从高度 1.8 落到地板上。它先在新注册的求解器上运行 150 个 1/60 秒步，经过其余世界的创建与销毁后再运行同一场景。`MMS_TOPPLE_REPLAY` 输出两个末态高度及逐步比较 16 个矩阵元素得到的最大差值。测试同时检查初始倾角、接触后朝向变化及位姿有限性。
 
-所以缺陷在求解器的刚体拟合里，不在宿主、也不在 adapter 的回读路径：回读在 `step()` 返回之后才跑，日志已经死在它内部。
+旧版本在同一构建上冷启动六次，第 150 步出现三个不同高度。另一次对照中，独立运行得到 3.9091，整套之后两次分别得到 0.2771 和 2.3627。派生网格原先按随机哈希表的遍历次序分配边和铰链编号，桥接还为主机侧与设备数据集分别建了一次网格。现在按顶点对稳定编号，并用同一份网格构造两侧数据。
 
-两条路径对这个场景的运动本身也不一致：第 30 步时盒子在本地还基本直立（upright 0.9611），走桥接已经翻了 60°（0.4877）。记录在案，未解释。
+固定拓扑后，保留旧 PDRD 拟合的中间版在三轮整套测试中均得到 `max_pose_delta=0`，但末态高度仍为 1.501077。CPU 内核数学回归将同一细长盒的静止形状旋转一个已知角度，发现旧极分解在 46° 样例上产生了 46° 误差，会把已经转动的刚体重新投影到错误朝向。现在先以静止形状的 Gram 矩阵还原形变梯度，刚性运动直接正交化，出现剪切时用既有 3×3 SVD 拟合与当前顶点最接近的正旋转。常规 smoke 同时要求 15° 盒子最终侧躺，质心高度接近短半轴 0.1。
 
-该场景不能放进 `mms_ppf_smoke` 的常规用例（会杀掉进程），改由 `MMS_SMOKE_TOPPLE=local|bridge` 单独跑：
+早期诊断中，Windows 曾在步骤 60～90 间退出（代码 3）或弹出运行库断言窗口。`PPF_CPU_STUCK_WATCH=1` 输出 `CPU_STUCK kernel=pdrd_fit_finish_row_entry`，窗口内的断言为 `float_math.hpp:157: fabsf(x) <= float(BOUNDED_LIMIT)`。极分解迭代限制异常角增量，Newton 更新的 SO(3) 指数映射按周期归约参数。
 
-```
-MMS_SMOKE_TOPPLE=local  mms_ppf_smoke.exe MmsPPFBone.dll   # 跑完并打印 MMS_TOPPLE ... survived
-MMS_SMOKE_TOPPLE=bridge mms_ppf_smoke.exe MmsPPFBone.dll   # 停在某一步，不再前进
-```
+要改变倾角或比较本地求解器，可在 PowerShell 中运行下列诊断。`MMS_SMOKE_TOPPLE_PRE` 指定在测量前创建、步进并销毁的世界数。
 
-倾角与盒高可以参数化（`MMS_SMOKE_TOPPLE_TILT` 单位是度、`_HALF` 是半高，默认 15 与 0.75），扫出来是这样：
-
-| 倾角（半高 0.75） | 结果 |
-| --- | --- |
-| 5° | 150 步跑完，r 还立着（y 0.7622、upright 0.6203） |
-| 10° | 第 90 步之后停止（y 0.5974、upright 0.3512） |
-| 15° | 第 60 步之后停止（y 0.6438、upright 0.3884） |
-| 20° | 150 步跑完，完全翻倒（y 0.1078、upright −0.0503） |
-
-三个判据把方向钉住了：①**确定性**——`RAYON_NUM_THREADS=1` 停在同一位置、同样的 y 与 upright，所以不是线程竞争；②**与激烈程度无关**——20° 最激烈却通过；③两次失败都落在 upright≈0.35~0.39，也就是盒子绕棱翻倒、接近平衡的那段持续接触。终止形态中止（退出码 3）和挂起（一个进程跑了 11 分钟只烧 1.09 秒 CPU）都出现过。
-
-卡住的是哪一个内核，现在能直接读出来。设 `PPF_CPU_STUCK_WATCH=1` 后，CPU 后端会记录当前正在派发的内核名，另起一个看门狗线程每两秒采样；某个内核超过 5 秒没返回就打印一行，每个卡住的派发只报一次：
-
-```
-CPU_STUCK kernel=pdrd_fit_finish_row_entry seconds=5
+```powershell
+$env:MMS_SMOKE_TOPPLE = 'bridge'
+$env:MMS_SMOKE_TOPPLE_TILT = '15'
+$env:MMS_SMOKE_TOPPLE_PRE = '4'
+.\build\Release\mms_ppf_smoke.exe .\build\Release\PPFBone\MmsPPFBone.dll
 ```
 
-所以缺陷落在 `pdrd_fit_finish_row_entry`——刚体拟合的第三趟，按 body 逐个写 `PdrdRigidState`，本场景只有 2 个元素、走串行路径。
+### 真实 MMS 播放耗时
 
-再往下不是无限循环，也不是普通阻塞：卡住时进程 36 个线程、CPU 在 10 秒内**零增长**（1.125 → 1.125），主窗口标题是 `Microsoft Visual C++ Runtime Library`。**它停在 CRT 的断言对话框上等人点按钮**，所以在编辑器里表现为「卡死」。把对话框的子控件文本读出来，断言原文是：
+从仓库根目录运行 `python mms/replay_rigid140.py --out ../.tmp-ppf-work/host-replay --steps 20`。脚本在独立 Windows 桌面打开测试场景副本，按下播放后采集前 20 次完成的上游 advance。输出目录的 `profile.json` 记录每步耗时，`playback.csv` 记录宿主实际呈现的帧。两种计数各有自己的采样边界。
 
-```
-Assertion failed!
-Program: ...\PPF-Bone\build\Release\PPFBone\ppf_mms_bridge.dll
-File: D:\MMD-Next\PPF-Bone\crates\ppf-cts-solver\src\kernels/float_math.hpp
-Line: 157
-Expression: fabsf(x) <= float(BOUNDED_LIMIT) && "fmath::sin_bounded called with an unbounded argument"
-```
+冻结旧桥 DLL 的一轮完整回放复现了历史约 184 ms 的量级。平均每次 advance 为 179.55 ms，接触装配 85.60 ms、末端相交检查 24.45 ms、线性求解 26.85 ms。`asm_contact` 已计入 `matrix_assembly`，合计时不能重复相加。
 
-也就是说：`fmath::sin_bounded` 收到了超过 7 的参数。`pdrd_rigid.kernel.cpp` 里这个调用是极分解的增量角 `0.5 * ang`，而 `ang = |on| / (|od| + 1e-9)`——`od` 是旋转与协方差的点积，在**接近半圈**的反极点附近趋近于零，1e-9 的 epsilon 挡不住，`ang` 可以任意大。同一文件第 187 行的注释正好在讨论这个反极奇点。所以缺陷是「极分解增量角没有夹紧」，不是并发、也不是迭代不收敛。
+最终 CPU Release 同一夹具的单轮 20 步平均 109.75 ms，接触装配 45.45 ms、末端相交检查 12.30 ms、线性求解 16.85 ms。宿主呈现 19 帧，140 根骨骼的逐帧位姿均有限，宿主正常退出。两次单轮读数分别记录各自产物的实际运行情况。
 
-**修法**：`pdrd_rigid.kernel.cpp` 里那个迭代在 `ang > 1.0` 时直接 `break`，保留 Gram-Schmidt 种子给出的旋转。判据是「增量跑飞说明除法的分母丢了，不是刚体真的转了那么远」——种子本来就在极分解附近，此时继续更新只会把刚体甩到任意位置。
+真实场景有 140 根骨骼、46 个刚体、27 个关节，送入求解器的凸包共 1,726 个顶点。合成的 48 体盒场景只有 384 个顶点。另一次诊断中，真实场景有四次装配得到零活动接触，各自仍耗费 24～41 ms。
 
-修完四个倾角全部跑完 150 步，且原来通过的两个场景几乎不变：
-
-| 倾角（半高 0.75） | 修复前 | 修复后 |
-| --- | --- | --- |
-| 5° | 通过（y 0.7622、upright 0.6203） | 相同 |
-| 10° | 第 90 步后停住 | 150 步通过（y 0.9888、upright 0.6457） |
-| 15° | 第 60 步后停住 | 150 步通过（y 0.7411、upright 0.6046） |
-| 20° | 通过（y 0.1078、upright −0.0503） | 通过（y 0.1079、upright −0.0471） |
-
-smoke 的既有数字全部不变：`SOLVER_SETTLE` 0.498 / 0.508、`BRIDGE_HULL` 0.1392 / 0.1189、`BRIDGE_ROTATION` 0.9397、`SUBSTEP_SPLIT` 差 1.8e-5。
-
-同一个缺陷还有第二个现场：`pdrd_exp_so3` 里 `sin_bounded(a)` 的参数是一次 Newton 步的长度，剧烈接触时同样无界。那里改成 `sin_periodic(a)`（并取 `sin_periodic(a + π/2)` 作余弦）——指数映射本身就按周期定义，用归约比夹紧更符合语义：极大的增量会自然衰减到单位旋转。
-
-**这个场景没有进常规 smoke**，原因记在这里免得别人再加一遍：同一个 15° 倾倒场景，单独跑（`MMS_SMOKE_TOPPLE=bridge`）末态 y = 0.7411，放进整套里却是 y = 4.2669，而且整套有时会在该场景内部中止（exit code 3，日志停在 `> matrix_assembly...` 之后）。一个自己都不可复现的场景，当不了任何东西的护栏，所以它保留为诊断入口，直到这个分歧查清。
-
-**两条没生效的改道路子**记下来免得重试：插件侧与 `ppf-mms-bridge` crate 里各调一次 `_set_error_mode(_OUT_TO_STDERR)`，对话框照旧——断言发生在编译内核那批 TU 自己的 CRT 实例里，从别的模块设这个模式到不了它。要压制得在那批 TU 里加静态初始化；更根本的做法是把触发断言的值修掉，这次就是后者。
-
-两边用各自的引力通道：本地求解器吃每刚体的 force（mass 2 × -9.81 = -19.62），桥接用自己的重力向量。不给本地这条力，它根本不动，对照就失去意义。
+设置 `$env:PPF_PHASE_STATS='1'` 后复跑同一命令，可在 `solver.log` 末尾查看全进程阶段计数。冻结基线的一次采样共 22 次 advance、47 次装配，其中边–边遍历累计 899 ms，点–面 229 ms、点–边 153 ms、点–点 24 ms。边–边占这四类遍历合计的 68.9%。它在一个内核里完成候选查找、过滤、窄相与装配，现有计时无法继续区分这几项。阶段计数含脚本采样区间以外的步骤，开启计时也会增加开销。
 
 CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER/EXIT`）现在只在设置 `PPF_CPU_TRACE=1` 时输出：这些行每次派发要写 4 至 5 行 stderr，而一步有 21 万次派发，打开时会把单步从 1 至 3 秒拖到 5 至 20 秒。
 
@@ -324,7 +289,7 @@ CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER
   关闭时不做 QPC 调用，也不创建或追加日志文件。
 - `MMS_PPF_HULL_SIMPLIFY=0`：关闭密集点云的 `btShapeHull` 简化，作为 A/B 对照；不设置或为非 0 值时保持默认的简化行为。该开关只改变接触形状的顶点预算，物理参数与其他默认路径不变。
 - `MMS_PPF_BRIDGE=1`：创建世界时优先尝试上游求解器桥接，失败或场景不支持时回退本地循环并打印原因。该变量不是开关某个优化，而是选择另一条求解路径，默认关闭。
-- `MMS_SMOKE_TOPPLE=local|bridge`：只跑倾倒诊断场景并退出，用于复现上面那条中止/挂起。不属于常规 smoke 断言。
+- `MMS_SMOKE_TOPPLE=local|bridge`：按指定后端单独运行倾倒场景，逐 30 步输出高度和朝向。
 - `MMS_SMOKE_TOPPLE_TILT=<度>`、`MMS_SMOKE_TOPPLE_HALF=<半高>`：改倾倒场景的倾角与盒高，默认 15 与 0.75。
 - `MMS_SMOKE_PERF=bridge|local`：跑单步耗时扫描并退出（48/151/301 体的堆叠，加 47 体带 46 关节的链），打印 `MMS_PERF … avg=<f>ms`。只测不判——共享机器上做墙钟断言只会制造假失败。
 - `MMS_PPF_DIAG_POSE=1`：每一步为每个刚体打印 `MMS_POSE body=<i> pos=… cl=… off=… out=…`，以及创建时的 `MMS_CREATE … invT=…`。位姿翻倍那类缺陷就是靠这两行定位的。
@@ -332,6 +297,8 @@ CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER
 - `PPF_CPU_STUCK_WATCH=1`：CPU 后端记录当前派发的内核名，看门狗每两秒采样，超过 5 秒未返回就打印一次 `CPU_STUCK kernel=… seconds=…`。用来把「卡在某处」缩到具体内核。
 
 ## 测试
+
+`mms_ppf_unload_normal` 和 `mms_ppf_unload_watch` 直接加载 Release 桥接 DLL，各在同一 Windows 进程内连续创建、步进、销毁并卸载三次。每轮验证第二个同时创建的世界被拒后首个世界仍可步进，持有的求解线程句柄在销毁返回时均已终止。开启 `PPF_CPU_STUCK_WATCH=1` 时也核对看门狗句柄。测试通过进程堆枚举定位错误字符串所在的私有堆，并在卸载后确认它和模块映射都已释放。执行步进的宿主线程随后退出。可运行 `build/Release/mms_ppf_unload.exe build/Release/PPFBone/ppf_mms_bridge.dll watch 250` 延长回归。
 
 `mms_ppf_smoke` 从构建产物加载真实 DLL，验证注册和卸载、独立世界、宿主位姿同步、网格接触和过滤、摩擦与反弹、线性与角度关节，以及受运动学刚体驱动的 12 刚体链。测试同时启动一个 1.3 宿主，断言注册的 capabilities 含 `MMS_PHYSICS_CAP_STEP_TIMING`，并用同一作者时长构造两种播放帧率：`timelineSpeed = 1` 时每步 1/60 秒、共 60 步，`timelineSpeed = 2` 时每步 1/30 秒、共 30 步。两种输入在有接触反弹的场景中终点位置与速度一致；不读取时序属性的旧记录在同一场景中偏差明显更大，但该对照不作为失败条件。实时预算的决策另用纯函数断言：`frameBudgetSeconds = 0`、负数和 NaN 时 `StepWallBudget` 返回 `+inf`（完整计算、无实时预算），`PacedSubsteps(+inf, …)` 夹紧到 `maxSubsteps`（默认 8）；正数帧预算与 `1 / stepRateHz` 取小；0.85 预算系数、向下取整、1..`maxSubsteps` 夹紧、无样本保留最大子步和 0.8/0.2 成本 EMA 一并覆盖，均不依赖墙钟。为避免调度抖动，归一比较使用 `frameBudgetSeconds = 0` 的完整计算路径，只检验参考率归一；实际帧预算边界由纯函数覆盖。时序路径还断言首个 timed step（无成本样本，带 8 ms 帧预算）与旧记录结果相同、`frameBudgetSeconds = 0` 时 timed 路径与旧记录逐步一致。非法扩展记录（含越界 `frameBudgetSeconds`）回退旧路径另做断言。全部旧记录（`{48, 1, 0}`）断言继续通过。测试最后启动一个 1.4 宿主：断言注册表的头部与 `MMS_PHYSICS_CAP_ENGINE_SETTINGS` 能力位；schema 同时包含 `computeDevice` 与 `maxSubsteps`、CUDA 标记为不可用、子步上限范围 1..8；CPU 与 `maxSubsteps` 被接受并通过确定性场景的位置差验证 travel 上限与参考率归一截断；CUDA 返回 `MMS_E_UNSUPPORTED` 且保持旧值；NULL 与空字符串恢复默认；非法 JSON、错误类型和越界值返回 `MMS_E_ARGUMENT` 且不改动已保存值。最后启动一个 1.5 宿主：断言 `MMS_PHYSICS_CAP_MESH_HULLS` 能力位；扩展场景用高瘦盒点云替换球体代理，通过静止高度验证凸包生效；旧场景、共点云与共面云回退原始球代理；平面刚体即使收到条目仍保持解析平面；同一刚体的重复条目以第一条为准；越界 `bodyIndex` 与非有限坐标返回 `MMS_E_ARGUMENT`。密集点云用例用 512 点的球面点云断言接触形状顶点数不超过 64，并以静止高度验证简化后的球面接触；该断言通过 DLL 的只读诊断导出 `MmsPPFBoneTestLastHullVertexCount` 读取，该导出不属于物理服务 ABI。诊断用例另断言：默认不生成计时文件；设置 `MMS_PPF_TIMING=1` 与 `MMS_PPF_TIMING_PATH` 后写入 30 步的 step 行和含 `steps=30`、`avgStepMs`、`hullBuildMs` 等字段的 summary；设置 `MMS_PPF_HULL_SIMPLIFY=0` 时同一 512 点云保留完整点云（顶点数大于 64）。
 
