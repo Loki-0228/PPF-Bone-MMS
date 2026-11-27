@@ -1129,6 +1129,48 @@ void CheckBridgeKinematicRoot(const MmsPhysicsSolverV1& api) {
 
 
 
+// DIAGNOSTIC, not part of the suite: run the tall-thin-box topple scene through
+// whichever solver MMS_SMOKE_TOPPLE names and report whether it survives. Both
+// paths are exercised because a crash there has to be attributed before it can be
+// worked on, and the scene cannot live in the suite while it kills the process.
+//
+// Set MMS_SMOKE_TOPPLE=local or =bridge. The environment variable is also what
+// selects the solver, so one run cannot mask the other.
+void RunToppleDiagnostic(const MmsPhysicsSolverV1& api) {
+    const char* mode = std::getenv("MMS_SMOKE_TOPPLE");
+    if (!mode) return;
+    const bool bridge = std::strcmp(mode, "bridge") == 0;
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", bridge ? L"1" : nullptr);
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX),
+                             Body(2, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC)};
+    bodies[0].size[0] = .1f;
+    bodies[0].size[1] = .75f;
+    bodies[0].size[2] = .1f;
+    bodies[1].size[0] = 4.f;
+    bodies[1].size[1] = .25f;
+    bodies[1].size[2] = 4.f;
+    auto states = std::array{Pose(1, 0.f, 1.8f), Pose(2)};
+    states[1].world[13] = -.25f;
+    constexpr float tilt = 15.f * 3.14159265358979f / 180.f;
+    const float ct = std::cos(tilt), st = std::sin(tilt);
+    states[0].world[0] = ct;
+    states[0].world[1] = st;
+    states[0].world[4] = -st;
+    states[0].world[5] = ct;
+    // The local solver takes gravity as a per-body force; the bridge has its own.
+    // Without it the local run never moves and the comparison means nothing.
+    if (!bridge) states[0].force[1] = -19.62f;
+    Scene<2> world(api, bodies, states);
+    for (int step = 0; step < 150; ++step) {
+        world.StepSeconds(1, 1.f / 60.f, "topple a tilted tall box");
+        if (step % 30 == 29)
+            std::fprintf(stderr, "MMS_TOPPLE mode=%s step=%d y=%.4f upright=%.4f\n", mode, step + 1,
+                         double(world.state[0].world[13]), double(world.state[0].world[5]));
+    }
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    std::fprintf(stderr, "MMS_TOPPLE mode=%s survived\n", mode);
+}
+
 int wmain(int argc, wchar_t** argv) {
     Check(argc == 2, "usage: mms_ppf_smoke MmsPPFBone.dll");
     const auto module = LoadLibraryW(argv[1]);
@@ -1142,6 +1184,19 @@ int wmain(int argc, wchar_t** argv) {
     Check(entry && entry(2, 0, sizeof(plugin), &plugin) == MMS_E_VERSION &&
           entry(1, 0, sizeof(plugin), &plugin) == MMS_OK, "negotiate MMS plugin ABI");
     CheckStepPacing();
+    if (std::getenv("MMS_SMOKE_TOPPLE")) {
+        Host toppleHost;
+        MmsHostV1 toppleApi{{sizeof(toppleApi), 1, 0}, &toppleHost, Host::Query};
+        void* toppleInstance = nullptr;
+        Check(plugin.create(&toppleApi, nullptr, &toppleInstance) == MMS_OK &&
+              plugin.start(toppleInstance) == MMS_OK,
+              "register for the topple diagnostic");
+        RunToppleDiagnostic(toppleHost.solver);
+        plugin.stop(toppleInstance);
+        plugin.destroy(toppleInstance);
+        std::printf("PASS topple diagnostic completed\n");
+        return 0;
+    }
     Host host;
     MmsHostV1 hostApi{{sizeof(hostApi), 1, 0}, &host, Host::Query};
     void* instance = nullptr;
