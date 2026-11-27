@@ -118,6 +118,68 @@ pub fn merge_records(records: &[DiagRecord]) -> Diag {
 /// roughly 210,000 dispatches per solved step, and every one of them would
 /// otherwise write several lines to stderr. Set `PPF_CPU_TRACE=1` to bring it
 /// back when a hung or misordered launch needs to be localized.
+/// Reports a dispatch that has been running for too long.
+///
+/// A hang inside a kernel leaves the process alive with no CPU use and no
+/// output, and the last line the solver printed names a group of kernels rather
+/// than the one that stopped. A background sample of the current kernel turns
+/// that into a name. Off unless PPF_CPU_STUCK_WATCH is set, and it only prints
+/// once per stuck dispatch, so a healthy run pays a mutex lock and nothing else.
+struct StuckWatch;
+
+static STUCK_CURRENT: std::sync::Mutex<Option<(&'static str, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+static STUCK_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STUCK_THREAD: std::sync::Once = std::sync::Once::new();
+
+fn stuck_watch_enabled() -> bool {
+    std::env::var_os("PPF_CPU_STUCK_WATCH").is_some_and(|value| value != "0")
+}
+
+impl StuckWatch {
+    fn enter(name: &'static str) -> Self {
+        if !stuck_watch_enabled() {
+            return Self;
+        }
+        STUCK_THREAD.call_once(|| {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                // The value is copied out before printing: the lock is never held
+                // across a write to stderr, because a blocked stderr would then
+                // block every dispatch that wants to record its name.
+                let current = {
+                    let Ok(guard) = STUCK_CURRENT.lock() else { continue };
+                    *guard
+                };
+                if let Some((name, since)) = current {
+                    let waited = since.elapsed().as_secs();
+                    if waited >= 5
+                        && !STUCK_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        eprintln!("CPU_STUCK kernel={} seconds={}", name, waited);
+                    }
+                }
+            });
+        });
+        if let Ok(mut guard) = STUCK_CURRENT.lock() {
+            *guard = Some((name, std::time::Instant::now()));
+        }
+        Self
+    }
+}
+
+impl Drop for StuckWatch {
+    fn drop(&mut self) {
+        if !stuck_watch_enabled() {
+            return;
+        }
+        if let Ok(mut guard) = STUCK_CURRENT.lock() {
+            *guard = None;
+        }
+        STUCK_REPORTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PPF_CPU_TRACE").is_some_and(|v| v != "0"))
@@ -870,6 +932,13 @@ impl HostDevice {
 
         // A serial pass, either because the scatter forbids a cut or because the
         // job is smaller than the region that would carry it.
+        // A dispatch that never returns is the hardest failure to see from the
+        // outside: the process stays alive, burns no CPU, and the last line the
+        // solver printed names a whole group of kernels rather than the one that
+        // stopped. With PPF_CPU_STUCK_WATCH=1 a watchdog samples which kernel is
+        // current and reports one that has been running for more than a few
+        // seconds, so a hang names itself.
+        let stuck = StuckWatch::enter(decl.name);
         let serial = (!disjoint_probe && !matches!(decl.scatter, Scatter::Disjoint))
             || sched::should_run_serially(decl.nanos_per_item, total);
         if serial {
@@ -883,6 +952,7 @@ impl HostDevice {
                 eprintln!("CPU_LAUNCH name={} count={} serial=true group_width={}", decl.name, count, group_width);
             }
             launch(args, 0, count, group_width, slot);
+            drop(stuck);
             if trace_enabled() {
                 eprintln!("CPU_LAUNCH_OK name={}", decl.name);
             }
@@ -920,6 +990,7 @@ impl HostDevice {
                 }
                 unsafe { launch(address as *const u8, begin, end, group_width, slot) };
             });
+        drop(stuck);
         merge(&raws, decl.diag)
     }
 

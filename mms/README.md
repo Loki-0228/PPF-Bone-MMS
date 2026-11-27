@@ -270,7 +270,15 @@ MMS_SMOKE_TOPPLE=bridge mms_ppf_smoke.exe MmsPPFBone.dll   # 停在某一步，�
 
 三个判据把方向钉住了：①**确定性**——`RAYON_NUM_THREADS=1` 停在同一位置、同样的 y 与 upright，所以不是线程竞争；②**与激烈程度无关**——20° 最激烈却通过；③两次失败都落在 upright≈0.35~0.39，也就是盒子绕棱翻倒、接近平衡的那段持续接触。终止形态中止（退出码 3）和挂起（一个进程跑了 11 分钟只烧 1.09 秒 CPU）都出现过。
 
-再往下需要调用栈。本机没有可用调试器（`Windows Kits/10/Debuggers/x64` 只有 `dbghelp.dll` 与 `symsrv.dll`），所以这条缺陷目前停在「已定性、未定位」。
+卡住的是哪一个内核，现在能直接读出来。设 `PPF_CPU_STUCK_WATCH=1` 后，CPU 后端会记录当前正在派发的内核名，另起一个看门狗线程每两秒采样；某个内核超过 5 秒没返回就打印一行，每个卡住的派发只报一次：
+
+```
+CPU_STUCK kernel=pdrd_fit_finish_row_entry seconds=5
+```
+
+所以缺陷落在 `pdrd_fit_finish_row_entry`——刚体拟合的第三趟，按 body 逐个写 `PdrdRigidState`，本场景只有 2 个元素、走串行路径。
+
+再往下就不是无限循环了：卡住时进程 36 个线程、CPU 在 10 秒内**零增长**（1.125 → 1.125），说明它是**阻塞**而不是空转。派发路径里除了看门狗自己没有锁，所以阻塞点在原生 `launch` 或 seam 的 arena 侧，需要调用栈。本机没有可用调试器（`Windows Kits/10/Debuggers/x64` 只有 `dbghelp.dll` 与 `symsrv.dll`），这条缺陷停在「已定位到内核、未定位到语句」。
 
 两边用各自的引力通道：本地求解器吃每刚体的 force（mass 2 × -9.81 = -19.62），桥接用自己的重力向量。不给本地这条力，它根本不动，对照就失去意义。
 
@@ -292,6 +300,7 @@ CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER
 - `MMS_SMOKE_PERF=bridge|local`：跑单步耗时扫描并退出（48/151/301 体的堆叠，加 47 体带 46 关节的链），打印 `MMS_PERF … avg=<f>ms`。只测不判——共享机器上做墙钟断言只会制造假失败。
 - `MMS_PPF_DIAG_POSE=1`：每一步为每个刚体打印 `MMS_POSE body=<i> pos=… cl=… off=… out=…`，以及创建时的 `MMS_CREATE … invT=…`。位姿翻倍那类缺陷就是靠这两行定位的。
 - `PPF_BRIDGE_ROT_DIAG=1`：桥接侧打印 `ROT_DIAG body=… start=… count=… rest_len=…` 与拟合出的四元数。
+- `PPF_CPU_STUCK_WATCH=1`：CPU 后端记录当前派发的内核名，看门狗每两秒采样，超过 5 秒未返回就打印一次 `CPU_STUCK kernel=… seconds=…`。用来把「卡在某处」缩到具体内核。
 
 ## 测试
 
