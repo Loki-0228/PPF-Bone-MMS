@@ -9,7 +9,11 @@ set(MMS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../MMS-ABI-integration/sdk/mms" 
     "MMS SDK root containing include/mms/physics_backend.h")
 set(PPF_BULLET_SOURCE_DIR "${MMS_SDK_DIR}/../../third_party/bullet3" CACHE PATH
     "Bullet source tree for collision geometry")
-set(PPF_MMS_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.tmp-ppf-solver-spike/build-mms-ipc/bridge/release" CACHE PATH
+# Where the Rust bridge was built. The default is the repo cargo output
+# directory, so a fresh checkout that ran "cargo build --release -p
+# ppf-mms-bridge" configures without pointing at a developer-machine path.
+# The previous default named a scratch workspace that gets cleaned up.
+set(PPF_MMS_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/release" CACHE PATH
     "Directory containing ppf_mms_bridge.dll and ppf_mms_bridge.dll.lib")
 if(NOT EXISTS "${MMS_SDK_DIR}/include/mms/physics_backend.h")
     message(FATAL_ERROR "Set MMS_SDK_DIR to an MMS SDK with mms.physics.backend 1.0.")

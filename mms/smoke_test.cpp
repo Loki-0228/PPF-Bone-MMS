@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -1171,6 +1172,65 @@ void RunToppleDiagnostic(const MmsPhysicsSolverV1& api) {
     std::fprintf(stderr, "MMS_TOPPLE mode=%s survived\n", mode);
 }
 
+// A repeatable bridge benchmark, behind MMS_SMOKE_PERF=1.
+//
+// The number that mattered for this project -- how long one step of a real MMD
+// scene takes -- used to come from a scene-replay harness living in a .tmp
+// workspace, and that workspace was cleaned up between sessions. A measurement
+// nobody can reproduce is not a measurement, so the shape lives here instead: a
+// 46-body pile on a floor, the same body count as the rigid140 scene the numbers
+// were always quoted against.
+//
+// Perf only. Nothing is asserted about the timing: a shared build machine makes
+// wall-clock assertions flaky, and a flaky assertion in this file would be worse
+// than no number.
+void RunPerfDiagnostic(const MmsPhysicsSolverV1& api) {
+    const char* mode = std::getenv("MMS_SMOKE_PERF");
+    if (!mode) return;
+    const bool bridge = std::strcmp(mode, "bridge") != 0 ? false : true;
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", bridge ? L"1" : nullptr);
+
+    constexpr std::size_t kBoxes = 46;
+    constexpr std::size_t kTotal = kBoxes + 1;
+    std::array<MmsPhysicsBodyV1, kTotal> bodies{};
+    std::array<MmsPhysicsStateV1, kTotal> states{};
+    // A 4 x 4 footprint, stacked three high, each layer a little apart so the
+    // initial geometry is legal without relying on the overlap exclusion.
+    for (std::size_t i = 0; i < kBoxes; ++i) {
+        bodies[i] = Body(static_cast<uint64_t>(i + 1), MMS_PHYSICS_SHAPE_BOX);
+        const std::size_t layer = i / 16;
+        const std::size_t slot = i % 16;
+        const float x = static_cast<float>(slot % 4) * 1.4f - 2.1f;
+        const float z = static_cast<float>(slot / 4) * 1.4f - 2.1f;
+        states[i] = Pose(static_cast<uint64_t>(i + 1), x, 1.2f + static_cast<float>(layer) * 1.4f);
+        states[i].world[14] = z;
+        // The local solver takes gravity as a per-body force; the bridge has its
+        // own vector. Feeding neither would compare two scene that never move.
+        states[i].force[1] = -19.62f;
+    }
+    bodies[kBoxes] = Body(static_cast<uint64_t>(kBoxes + 1), MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC);
+    bodies[kBoxes].size[0] = 6.f;
+    bodies[kBoxes].size[1] = .25f;
+    bodies[kBoxes].size[2] = 6.f;
+    states[kBoxes] = Pose(static_cast<uint64_t>(kBoxes + 1));
+    states[kBoxes].world[13] = -.25f;
+
+    constexpr int kWarmup = 3;
+    constexpr int kMeasured = 20;
+    Scene<kTotal> world(api, bodies, states);
+    for (int step = 0; step < kWarmup; ++step) {
+        world.StepSeconds(1, 1.f / 60.f, "warm up the perf scene");
+    }
+    const auto start = std::chrono::steady_clock::now();
+    for (int step = 0; step < kMeasured; ++step) {
+        world.StepSeconds(1, 1.f / 60.f, "step the perf scene");
+    }
+    const auto elapsed = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    std::fprintf(stderr, "MMS_PERF mode=%s bodies=%zu steps=%d total=%.2fs avg=%.1fms\n", mode,
+                 kTotal, kMeasured, double(elapsed), double(elapsed) * 1000.0 / kMeasured);
+}
+
 int wmain(int argc, wchar_t** argv) {
     Check(argc == 2, "usage: mms_ppf_smoke MmsPPFBone.dll");
     const auto module = LoadLibraryW(argv[1]);
@@ -1184,6 +1244,19 @@ int wmain(int argc, wchar_t** argv) {
     Check(entry && entry(2, 0, sizeof(plugin), &plugin) == MMS_E_VERSION &&
           entry(1, 0, sizeof(plugin), &plugin) == MMS_OK, "negotiate MMS plugin ABI");
     CheckStepPacing();
+    if (std::getenv("MMS_SMOKE_PERF")) {
+        Host perfHost;
+        MmsHostV1 perfApi{{sizeof(perfApi), 1, 0}, &perfHost, Host::Query};
+        void* perfInstance = nullptr;
+        Check(plugin.create(&perfApi, nullptr, &perfInstance) == MMS_OK &&
+              plugin.start(perfInstance) == MMS_OK,
+              "register for the perf diagnostic");
+        RunPerfDiagnostic(perfHost.solver);
+        plugin.stop(perfInstance);
+        plugin.destroy(perfInstance);
+        std::printf("PASS perf diagnostic completed\n");
+        return 0;
+    }
     if (std::getenv("MMS_SMOKE_TOPPLE")) {
         Host toppleHost;
         MmsHostV1 toppleApi{{sizeof(toppleApi), 1, 0}, &toppleHost, Host::Query};
