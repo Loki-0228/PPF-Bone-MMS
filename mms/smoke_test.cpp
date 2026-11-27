@@ -1184,6 +1184,123 @@ void RunToppleDiagnostic(const MmsPhysicsSolverV1& api) {
 // Perf only. Nothing is asserted about the timing: a shared build machine makes
 // wall-clock assertions flaky, and a flaky assertion in this file would be worse
 // than no number.
+// One pile of boxes on a static floor, measured. Templated because Scene is
+// sized at compile time.
+template <std::size_t N>
+void PerfPile(const MmsPhysicsSolverV1& api, std::size_t boxes,
+             std::vector<MmsPhysicsJointV1> joints, const char* label, int warmup,
+             int measured) {
+    std::array<MmsPhysicsBodyV1, N> bodies{};
+    std::array<MmsPhysicsStateV1, N> states{};
+    for (std::size_t i = 0; i < boxes; ++i) {
+        bodies[i] = Body(static_cast<uint64_t>(i + 1), MMS_PHYSICS_SHAPE_BOX);
+        const std::size_t layer = i / 16;
+        const std::size_t slot = i % 16;
+        const float x = static_cast<float>(slot % 4) * 1.4f - 2.1f;
+        const float z = static_cast<float>(slot / 4) * 1.4f - 2.1f;
+        states[i] = Pose(static_cast<uint64_t>(i + 1), x, 1.2f + static_cast<float>(layer) * 1.4f);
+        states[i].world[14] = z;
+        states[i].force[1] = -19.62f;
+    }
+    bodies[boxes] = Body(static_cast<uint64_t>(boxes + 1), MMS_PHYSICS_SHAPE_BOX,
+                         MMS_PHYSICS_MOTION_STATIC);
+    const float span = boxes > 16 ? 10.f : 6.f;
+    bodies[boxes].size[0] = span;
+    bodies[boxes].size[1] = .25f;
+    bodies[boxes].size[2] = span;
+    states[boxes] = Pose(static_cast<uint64_t>(boxes + 1));
+    states[boxes].world[13] = -.25f;
+    Scene<N> world(api, bodies, states, std::span<const MmsPhysicsJointV1>(joints));
+    for (int step = 0; step < warmup; ++step)
+        world.StepSeconds(1, 1.f / 60.f, "warm up the perf scene");
+    const auto start = std::chrono::steady_clock::now();
+    for (int step = 0; step < measured; ++step)
+        world.StepSeconds(1, 1.f / 60.f, "step the perf scene");
+    const auto elapsed =
+        std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "MMS_PERF %-14s bodies=%zu joints=%zu steps=%d total=%.2fs avg=%.2fms\n",
+                 label, boxes + 1, joints.size(), measured, double(elapsed),
+                 double(elapsed) * 1000.0 / measured);
+}
+
+// A row of touching boxes joined pairwise, the shape MMD actually builds: box i
+// and box i+1 sit one box-width apart with the joint frames set so the rest pose
+// already satisfies the constraint. The pile scenes cannot test this -- their
+// joints would demand that bodies 1.4 units apart share an origin, which is a
+// constraint violation from the first step and says nothing about joint cost.
+template <std::size_t N>
+void PerfChain(const MmsPhysicsSolverV1& api, std::size_t boxes, bool limited,
+               const char* label, int warmup, int measured) {
+    std::array<MmsPhysicsBodyV1, N> bodies{};
+    std::array<MmsPhysicsStateV1, N> states{};
+    std::vector<MmsPhysicsJointV1> joints;
+    for (std::size_t i = 0; i < boxes; ++i) {
+        bodies[i] = Body(static_cast<uint64_t>(i + 1), MMS_PHYSICS_SHAPE_BOX);
+        states[i] = Pose(static_cast<uint64_t>(i + 1), static_cast<float>(i), .5f);
+        states[i].force[1] = -19.62f;
+    }
+    bodies[boxes] = Body(static_cast<uint64_t>(boxes + 1), MMS_PHYSICS_SHAPE_BOX,
+                         MMS_PHYSICS_MOTION_STATIC);
+    bodies[boxes].size[0] = static_cast<float>(boxes) * .5f + 2.f;
+    bodies[boxes].size[1] = .25f;
+    bodies[boxes].size[2] = 4.f;
+    states[boxes] = Pose(static_cast<uint64_t>(boxes + 1));
+    states[boxes].world[13] = -.25f;
+    for (uint32_t i = 0; i + 1 < boxes; ++i) {
+        MmsPhysicsJointV1 joint = FreeJoint();
+        joint.bodyA = i;
+        joint.bodyB = i + 1;
+        joint.frameB[12] = -1.f;
+        if (limited) {
+            for (int axis = 0; axis < 3; ++axis) {
+                joint.linearLower[axis] = -.05f;
+                joint.linearUpper[axis] = .05f;
+                joint.angularLower[axis] = -.1f;
+                joint.angularUpper[axis] = .1f;
+            }
+        }
+        joints.push_back(joint);
+    }
+    Scene<N> world(api, bodies, states, std::span<const MmsPhysicsJointV1>(joints));
+    for (int step = 0; step < warmup; ++step)
+        world.StepSeconds(1, 1.f / 60.f, "warm up the chain scene");
+    const auto start = std::chrono::steady_clock::now();
+    for (int step = 0; step < measured; ++step)
+        world.StepSeconds(1, 1.f / 60.f, "step the chain scene");
+    const auto elapsed =
+        std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "MMS_PERF %-14s bodies=%zu joints=%zu steps=%d total=%.2fs avg=%.2fms\n",
+                 label, boxes + 1, joints.size(), measured, double(elapsed),
+                 double(elapsed) * 1000.0 / measured);
+}
+
+// Sweep: does the step cost track body count, or the joint machinery? The
+// 184 ms that this project quoted came from rigid140, which has 27 joints and
+// the root channel; the 47-body pile without joints measured 5.6 ms.
+void RunPerfSweep(const MmsPhysicsSolverV1& api, bool bridge) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", bridge ? L"1" : nullptr);
+    const char* mode = bridge ? "bridge" : "local";
+    std::fprintf(stderr, "MMS_PERF_BEGIN mode=%s\n", mode);
+    PerfPile<48>(api, 47, {}, mode, 3, 20);
+    PerfPile<151>(api, 150, {}, mode, 3, 10);
+    PerfPile<301>(api, 300, {}, mode, 2, 5);
+    // A chain of free joints over the same 47 boxes: same body count, joint rows
+    // added, still no root bodies because every parent is dynamic.
+    std::vector<MmsPhysicsJointV1> chain;
+    for (uint32_t i = 0; i + 1 < 47; ++i) {
+        MmsPhysicsJointV1 joint = FreeJoint();
+        joint.bodyA = i;
+        joint.bodyB = i + 1;
+        chain.push_back(joint);
+    }
+    PerfPile<48>(api, 47, chain, "47+46joints", 3, 10);
+
+    PerfChain<48>(api, 47, false, "chain-free", 3, 10);
+    PerfChain<48>(api, 47, true, "chain-limited", 3, 10);
+    PerfChain<151>(api, 150, true, "chain150-lim", 2, 5);
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+}
+
 void RunPerfDiagnostic(const MmsPhysicsSolverV1& api) {
     const char* mode = std::getenv("MMS_SMOKE_PERF");
     if (!mode) return;
@@ -1251,7 +1368,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(plugin.create(&perfApi, nullptr, &perfInstance) == MMS_OK &&
               plugin.start(perfInstance) == MMS_OK,
               "register for the perf diagnostic");
-        RunPerfDiagnostic(perfHost.solver);
+        RunPerfSweep(perfHost.solver, std::strcmp(std::getenv("MMS_SMOKE_PERF"), "local") != 0);
         plugin.stop(perfInstance);
         plugin.destroy(perfInstance);
         std::printf("PASS perf diagnostic completed\n");
