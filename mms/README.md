@@ -228,6 +228,23 @@ adapter 在创建时用 GJK + EPA 穿透求解器在世界坐标凸包上测一�
 
 判据用「两个后端对同一场景给出相同的静止高度」：盒子从 4 落到 0.25 高地板，本地 0.498、上游 0.508。这个断言抓到了上面全部三个缺陷。
 
+### 已知缺陷
+
+**细长刚体倾倒会让求解器中止进程。** 场景：0.2 × 1.5 × 0.2 的盒子倾斜 15° 落到 8 × 0.5 × 8 的地板上。走桥接时进程在第 60 至 90 步之间死掉，退出码 3，最后输出是 `PDRD_FIT_RUN_ENTER`（`crates/ppf-cts-solver/src/driver/step.rs:2402` 的调用点），没有断言输出也没有 panic 文本。同一场景走本地求解器可以正常跑完 150 步，盒子从 y=1.8000 落到 0.0989、从直立翻倒（upright 0.9659 → -0.0001）。
+
+所以缺陷在求解器的刚体拟合里，不在宿主、也不在 adapter 的回读路径：回读在 `step()` 返回之后才跑，日志已经死在它内部。
+
+两条路径对这个场景的运动本身也不一致：第 30 步时盒子在本地还基本直立（upright 0.9611），走桥接已经翻了 60°（0.4877）。记录在案，未解释。
+
+该场景不能放进 `mms_ppf_smoke` 的常规用例（会杀掉进程），改由 `MMS_SMOKE_TOPPLE=local|bridge` 单独跑：
+
+```
+MMS_SMOKE_TOPPLE=local  mms_ppf_smoke.exe MmsPPFBone.dll   # 跑完并打印 MMS_TOPPLE ... survived
+MMS_SMOKE_TOPPLE=bridge mms_ppf_smoke.exe MmsPPFBone.dll   # 中途退出，退出码 3
+```
+
+两边用各自的引力通道：本地求解器吃每刚体的 force（mass 2 × -9.81 = -19.62），桥接用自己的重力向量。不给本地这条力，它根本不动，对照就失去意义。
+
 CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER/EXIT`）现在只在设置 `PPF_CPU_TRACE=1` 时输出：这些行每次派发要写 4 至 5 行 stderr，而一步有 21 万次派发，打开时会把单步从 1 至 3 秒拖到 5 至 20 秒。
 
 ## 诊断（默认关闭）
@@ -241,6 +258,9 @@ CPU 后端的逐次派发诊断（`CPU_DISPATCH`、`CPU_LAUNCH`、`CPU_RUN_ENTER
   关闭时不做 QPC 调用，也不创建或追加日志文件。
 - `MMS_PPF_HULL_SIMPLIFY=0`：关闭密集点云的 `btShapeHull` 简化，作为 A/B 对照；不设置或为非 0 值时保持默认的简化行为。该开关只改变接触形状的顶点预算，物理参数与其他默认路径不变。
 - `MMS_PPF_BRIDGE=1`：创建世界时优先尝试上游求解器桥接，失败或场景不支持时回退本地循环并打印原因。该变量不是开关某个优化，而是选择另一条求解路径，默认关闭。
+- `MMS_SMOKE_TOPPLE=local|bridge`：只跑倾倒诊断场景并退出，用于复现上面那条崩溃。不属于常规 smoke 断言。
+- `MMS_PPF_DIAG_POSE=1`：每一步为每个刚体打印 `MMS_POSE body=<i> pos=… cl=… off=… out=…`，以及创建时的 `MMS_CREATE … invT=…`。位姿翻倍那类缺陷就是靠这两行定位的。
+- `PPF_BRIDGE_ROT_DIAG=1`：桥接侧打印 `ROT_DIAG body=… start=… count=… rest_len=…` 与拟合出的四元数。
 
 ## 测试
 
