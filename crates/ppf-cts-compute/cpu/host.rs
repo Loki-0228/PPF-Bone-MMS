@@ -47,6 +47,9 @@ use crate::{
 use crate::mem::Pool;
 
 use std::collections::BTreeMap;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 // ===========================================================================
 // The diagnostic channel's wire record.
@@ -112,74 +115,66 @@ pub fn merge_records(records: &[DiagRecord]) -> Diag {
     }
 }
 
-/// Whether the per-dispatch stderr trace is on.
-///
-/// The trace is opt-in because it costs real time: a rigid140 scene issues
-/// roughly 210,000 dispatches per solved step, and every one of them would
-/// otherwise write several lines to stderr. Set `PPF_CPU_TRACE=1` to bring it
-/// back when a hung or misordered launch needs to be localized.
-/// Reports a dispatch that has been running for too long.
-///
-/// A hang inside a kernel leaves the process alive with no CPU use and no
-/// output, and the last line the solver printed names a group of kernels rather
-/// than the one that stopped. A background sample of the current kernel turns
-/// that into a name. Off unless PPF_CPU_STUCK_WATCH is set, and it only prints
-/// once per stuck dispatch, so a healthy run pays a mutex lock and nothing else.
-struct StuckWatch;
+type CurrentDispatch = Mutex<Option<(&'static str, Instant)>>;
 
-static STUCK_CURRENT: std::sync::Mutex<Option<(&'static str, std::time::Instant)>> =
-    std::sync::Mutex::new(None);
-static STUCK_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static STUCK_THREAD: std::sync::Once = std::sync::Once::new();
+/// One device runs one dispatch at a time. Its sampler must exit before the
+/// device's library can be unloaded, even if other host devices are still live.
+struct StuckWatch {
+    current: Arc<CurrentDispatch>,
+    stop: mpsc::Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
 
 fn stuck_watch_enabled() -> bool {
     std::env::var_os("PPF_CPU_STUCK_WATCH").is_some_and(|value| value != "0")
 }
 
 impl StuckWatch {
-    fn enter(name: &'static str) -> Self {
-        if !stuck_watch_enabled() {
-            return Self;
-        }
-        STUCK_THREAD.call_once(|| {
-            std::thread::spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                // The value is copied out before printing: the lock is never held
-                // across a write to stderr, because a blocked stderr would then
-                // block every dispatch that wants to record its name.
-                let current = {
-                    let Ok(guard) = STUCK_CURRENT.lock() else { continue };
-                    *guard
-                };
-                if let Some((name, since)) = current {
-                    let waited = since.elapsed().as_secs();
-                    if waited >= 5
-                        && !STUCK_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        eprintln!("CPU_STUCK kernel={} seconds={}", name, waited);
+    fn new() -> Self {
+        let current: Arc<CurrentDispatch> = Arc::default();
+        let sample = Arc::clone(&current);
+        let (stop, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("ppf-stuck-watch".into())
+            .spawn(move || {
+                while receiver.recv_timeout(Duration::from_secs(2)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    // Claim the report under the same lock as enter/exit, then
+                    // release it before writing to a potentially blocked stderr.
+                    let report = sample.lock().unwrap().take_if(|(_, since)| since.elapsed().as_secs() >= 5);
+                    if let Some((name, since)) = report {
+                        eprintln!("CPU_STUCK kernel={} seconds={}", name, since.elapsed().as_secs());
                     }
                 }
-            });
-        });
-        if let Ok(mut guard) = STUCK_CURRENT.lock() {
-            *guard = Some((name, std::time::Instant::now()));
-        }
-        Self
+            })
+            .expect("start the CPU kernel watchdog");
+        Self { current, stop, worker: Some(worker) }
+    }
+
+    fn enter(&self, name: &'static str) -> WatchedDispatch<'_> {
+        *self.current.lock().unwrap() = Some((name, Instant::now()));
+        WatchedDispatch(&self.current)
     }
 }
 
 impl Drop for StuckWatch {
     fn drop(&mut self) {
-        if !stuck_watch_enabled() {
-            return;
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        if let Ok(mut guard) = STUCK_CURRENT.lock() {
-            *guard = None;
-        }
-        STUCK_REPORTED.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
+struct WatchedDispatch<'a>(&'a CurrentDispatch);
+
+impl Drop for WatchedDispatch<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+/// Whether the per-dispatch stderr trace is on. A rigid140 scene issues
+/// roughly 210,000 dispatches per solved step, so the trace is opt-in.
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PPF_CPU_TRACE").is_some_and(|v| v != "0"))
@@ -757,6 +752,7 @@ fn validate_request(
 /// this file stay free of every name the workload uses.
 pub struct HostDevice {
     info: DeviceInfo,
+    stuck_watch: Option<StuckWatch>,
     /// The caller's declaration table, indexed by [`KernelId`].
     table: &'static [KernelDecl],
     /// The caller's entry points, indexed by the same id. `new` refuses a pair
@@ -830,6 +826,7 @@ impl HostDevice {
         HostDevice {
             table,
             launch,
+            stuck_watch: None,
             info: DeviceInfo {
                 backend: "host",
                 device_name: String::from("host cpu"),
@@ -938,7 +935,11 @@ impl HostDevice {
         // stopped. With PPF_CPU_STUCK_WATCH=1 a watchdog samples which kernel is
         // current and reports one that has been running for more than a few
         // seconds, so a hang names itself.
-        let stuck = StuckWatch::enter(decl.name);
+        let stuck = if stuck_watch_enabled() {
+            Some(self.stuck_watch.get_or_insert_with(StuckWatch::new).enter(decl.name))
+        } else {
+            None
+        };
         let serial = (!disjoint_probe && !matches!(decl.scatter, Scatter::Disjoint))
             || sched::should_run_serially(decl.nanos_per_item, total);
         if serial {

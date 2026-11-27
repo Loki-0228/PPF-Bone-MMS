@@ -47,6 +47,11 @@ target_link_libraries(MmsPPFBone PRIVATE BulletCollision LinearMath "${PPF_MMS_B
 set(package "${CMAKE_BINARY_DIR}/$<CONFIG>/PPFBone")
 set_target_properties(MmsPPFBone PROPERTIES PREFIX ""
     RUNTIME_OUTPUT_DIRECTORY "${package}" LIBRARY_OUTPUT_DIRECTORY "${package}")
+add_custom_target(stage_mms_bridge
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${package}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll" "${package}/ppf_mms_bridge.dll"
+    VERBATIM)
+add_dependencies(MmsPPFBone stage_mms_bridge)
 include("${MMS_SDK_DIR}/cmake/embed_manifest.cmake")
 mms_embed_plugin_manifest(MmsPPFBone plugin.json)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/licenses")
@@ -54,7 +59,6 @@ configure_file("${PPF_BULLET_SOURCE_DIR}/LICENSE.txt" licenses/Bullet3-LICENSE.t
 configure_file("../LICENSE" licenses/PPF-Bone-LICENSE.txt COPYONLY)
 configure_file("../NOTICE_BONE_FORK.md" licenses/NOTICE_BONE_FORK.md COPYONLY)
 add_custom_command(TARGET MmsPPFBone POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll" "${package}/ppf_mms_bridge.dll"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_BINARY_DIR}/licenses" "${package}/licenses")
 
 include(CTest)
@@ -65,4 +69,14 @@ if(BUILD_TESTING)
     target_compile_definitions(mms_ppf_smoke PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     add_dependencies(mms_ppf_smoke MmsPPFBone)
     add_test(NAME mms_ppf_smoke COMMAND mms_ppf_smoke "$<TARGET_FILE:MmsPPFBone>")
+
+    add_executable(mms_ppf_unload ../crates/ppf-mms-bridge/tests/unload_harness.cpp)
+    target_compile_features(mms_ppf_unload PRIVATE cxx_std_20)
+    target_compile_definitions(mms_ppf_unload PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(mms_ppf_unload PRIVATE "../crates/ppf-mms-bridge/include")
+    add_dependencies(mms_ppf_unload stage_mms_bridge)
+    foreach(mode IN ITEMS normal watch)
+        add_test(NAME mms_ppf_unload_${mode} COMMAND mms_ppf_unload "${package}/ppf_mms_bridge.dll" ${mode})
+        set_tests_properties(mms_ppf_unload_${mode} PROPERTIES TIMEOUT 90)
+    endforeach()
 endif()

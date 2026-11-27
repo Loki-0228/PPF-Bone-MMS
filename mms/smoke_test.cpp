@@ -1445,10 +1445,17 @@ void RunPerfDiagnostic(const MmsPhysicsSolverV1& api) {
 
 int wmain(int argc, wchar_t** argv) {
     Check(argc == 2, "usage: mms_ppf_smoke MmsPPFBone.dll");
-    const auto pluginPath = std::filesystem::absolute(argv[1]);
+    const auto pluginPath = std::filesystem::absolute(argv[1]).lexically_normal();
+    const auto bridgePath = pluginPath.parent_path() / L"ppf_mms_bridge.dll";
     const auto module = LoadLibraryExW(pluginPath.c_str(), nullptr,
                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     Check(module, "load native plugin DLL");
+    Check(GetModuleHandleW(bridgePath.c_str()), "load the bridge packaged beside the plugin");
+    const auto unload = [&] {
+        Check(FreeLibrary(module), "unload plugin DLL");
+        Check(!GetModuleHandleW(pluginPath.c_str()) && !GetModuleHandleW(bridgePath.c_str()),
+              "both the plugin and its CPU bridge are unmapped");
+    };
     Check(FindResourceW(module, L"MMS_PLUGIN_MANIFEST_V1", MAKEINTRESOURCEW(10)), "embedded manifest");
     const auto entry = reinterpret_cast<MmsPluginGetApiFn>(GetProcAddress(module, "MMSPluginGetApi"));
     const auto lastHullVertexCount =
@@ -1468,6 +1475,7 @@ int wmain(int argc, wchar_t** argv) {
         RunPerfSweep(perfHost.solver, std::strcmp(std::getenv("MMS_SMOKE_PERF"), "local") != 0);
         plugin.stop(perfInstance);
         plugin.destroy(perfInstance);
+        unload();
         std::printf("PASS perf diagnostic completed\n");
         return 0;
     }
@@ -1481,6 +1489,7 @@ int wmain(int argc, wchar_t** argv) {
         RunToppleDiagnostic(toppleHost.solver);
         plugin.stop(toppleInstance);
         plugin.destroy(toppleInstance);
+        unload();
         std::printf("PASS topple diagnostic completed\n");
         return 0;
     }
@@ -1577,6 +1586,6 @@ int wmain(int argc, wchar_t** argv) {
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);
 
-    Check(FreeLibrary(module), "unload plugin DLL");
+    unload();
     std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls, dense hull reduction, diagnostics and unloading");
 }

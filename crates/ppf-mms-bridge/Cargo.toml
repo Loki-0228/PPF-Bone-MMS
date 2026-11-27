@@ -8,7 +8,12 @@ license.workspace = true
 name = "ppf_mms_bridge"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Rust applications embedding the rlib can supply their own global allocator.
+host-allocator = []
+
 [dependencies]
+rayon.workspace = true
 ppf-cts-joints = { path = "../ppf-cts-joints" }
 # Phase 3 real-core path: the bridge drives the solver library in-process.
 ppf-cts-solver = { path = "../ppf-cts-solver", default-features = false, features = ["cpu"] }

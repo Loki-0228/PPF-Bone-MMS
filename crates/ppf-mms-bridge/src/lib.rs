@@ -1,17 +1,18 @@
 //! Minimal C ABI for the MMS <-> PPF bridge.
 //!
-//! This crate is the transport/lifecycle milestone: it owns an opaque bridge
-//! handle, a bounded per-body command/result ABI and panic containment at the
-//! DLL boundary. The step body currently runs a deterministic reference
-//! integrator so the ABI and the harness can be validated without dragging the
-//! solver binary's driver into the DLL. Wiring the real solver core is the next
-//! milestone: ppf-cts-solver is a binary crate whose driver modules are private,
-//! so it needs a small library facade before the bridge can call it in-process.
+//! V1 uses the reference integrator. V2 owns an in-process solver session and
+//! releases its workers before returning from destroy.
 
 pub mod joint_abi;
+mod last_error;
+#[cfg(all(target_os = "windows", target_env = "msvc", target_pointer_width = "64", not(feature = "host-allocator")))]
+mod dll_heap;
+mod native_session;
+mod worker_pool;
 
-use std::cell::RefCell;
-use std::ffi::{c_char, CStr, CString};
+use native_session::{NativeBody, NativeBridge, NativeError};
+use last_error::{clear_error, set_error};
+use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
@@ -58,23 +59,6 @@ pub const PPF_MMS_INPUT_FORCE: u32 = 1 << 2;
 
 const GRAVITY: f32 = -9.8;
 const GROUND_Y: f32 = 0.0;
-
-thread_local! {
-    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
-}
-
-fn set_error(message: impl Into<String>) {
-    let sanitized = message.into().replace('\0', " ");
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = CString::new(sanitized).ok();
-    });
-}
-
-fn clear_error() {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -163,18 +147,6 @@ pub struct PpfMmsSceneDescV2 {
     pub flags: u32,
 }
 
-struct NativeBody {
-    start: usize,
-    count: usize,
-    kind: u32,
-}
-
-struct NativeBridge {
-    session: ppf_cts_solver::bridge::BridgeSession,
-    bodies: Vec<NativeBody>,
-    spec: ppf_cts_solver::bridge::BridgeScene,
-}
-
 struct Body {
     position: [f32; 3],
     linear_velocity: [f32; 3],
@@ -231,67 +203,52 @@ fn step_native(
     output: &mut PpfMmsStepOutput,
     next_frame: u32,
 ) -> i32 {
-    for index in 0..input.body_count as usize {
-        let command = unsafe { *input.inputs.add(index) };
-        let body = command.index as usize;
-        if body >= native.bodies.len() {
-            set_error(format!("ppf_mms_step: input {index} targets an unknown body"));
-            return PPF_MMS_STATUS_INVALID_ARGUMENT;
-        }
-        if command.flags & PPF_MMS_INPUT_POSITION != 0 {
-            if let Err(message) = native.session.update_root_pose(
-                body as u32,
-                command.position.map(f64::from),
-                [1.0, 0.0, 0.0, 0.0],
-            ) {
-                set_error(format!("ppf_mms_step: {message}"));
-                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+    let commands = unsafe { std::slice::from_raw_parts(input.inputs, input.body_count as usize) }.to_vec();
+    let dt = input.dt;
+    let poses = native.call(move |state| {
+        for command in commands {
+            let body = command.index as usize;
+            if command.flags & PPF_MMS_INPUT_POSITION != 0 {
+                state.session.update_root_pose(
+                    command.index, command.position.map(f64::from), [1.0, 0.0, 0.0, 0.0],
+                ).map_err(NativeError::invalid)?;
+            }
+            if command.flags & PPF_MMS_INPUT_VELOCITY != 0 {
+                state.session.override_body_velocity(body, command.linear_velocity, dt)
+                    .map_err(NativeError::invalid)?;
+            }
+            if command.flags & PPF_MMS_INPUT_FORCE != 0 {
+                state.session.apply_body_force(body, command.force, dt).map_err(NativeError::invalid)?;
             }
         }
-        if command.flags & PPF_MMS_INPUT_VELOCITY != 0 {
-            if let Err(message) = native
-                .session
-                .override_body_velocity(body, command.linear_velocity, input.dt)
-            {
-                set_error(format!("ppf_mms_step: {message}"));
-                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+        state.session.step(dt)
+            .map_err(|message| NativeError::solver(format!("native solver refused the step: {message}")))?;
+        let vertices = state.session.vertices();
+        let mut poses = Vec::with_capacity(state.bodies.len());
+        for (index, body) in state.bodies.iter().enumerate() {
+            let mut position = [0.0f32; 3];
+            for column in body.start..body.start + body.count {
+                for axis in 0..3 {
+                    position[axis] += vertices[(axis, column)];
+                }
             }
-        }
-        if command.flags & PPF_MMS_INPUT_FORCE != 0 {
-            if let Err(message) = native.session.apply_body_force(body, command.force, input.dt) {
-                set_error(format!("ppf_mms_step: {message}"));
-                return PPF_MMS_STATUS_INVALID_ARGUMENT;
+            for value in &mut position {
+                *value /= body.count as f32;
             }
+            poses.push(PpfMmsBodyOutput {
+                position,
+                quaternion: state.session.body_rotation(index).unwrap_or([1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            });
         }
-    }
-    if let Err(message) = native.session.step(input.dt) {
-        set_error(format!("ppf_mms_step: native solver refused the step: {message}"));
-        return PPF_MMS_STATUS_STEP_ERROR;
-    }
-    let vertices = native.session.vertices();
-    for (index, body) in native.bodies.iter().enumerate() {
-        let mut position = [0.0f32; 3];
-        for column in body.start..body.start + body.count {
-            for axis in 0..3 {
-                position[axis] += vertices[(axis, column)];
-            }
-        }
-        for value in &mut position {
-            *value /= body.count as f32;
-        }
-        let slot = unsafe { &mut *output.outputs.add(index) };
-        slot.position = position;
-        // The body's actual orientation. This used to be a constant identity,
-        // so every dynamic body stayed axis-aligned however the solver turned it.
-        slot.quaternion = native
-            .session
-            .body_rotation(index)
-            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-        slot.linear_velocity = [0.0; 3];
-        slot.angular_velocity = [0.0; 3];
-        slot.contacts = 0;
-    }
-    output.body_count = native.bodies.len() as u32;
+        Ok(poses)
+    });
+    let poses = match poses {
+        Ok(poses) => poses,
+        Err(error) => return error.report("ppf_mms_step"),
+    };
+    unsafe { ptr::copy_nonoverlapping(poses.as_ptr(), output.outputs, poses.len()) };
+    output.body_count = native.body_count as u32;
     output.frame = next_frame;
     output.status = PPF_MMS_STATUS_OK;
     clear_error();
@@ -313,7 +270,7 @@ unsafe fn step_impl(
     let body_count = bridge
         .native
         .as_ref()
-        .map_or(bridge.bodies.len(), |native| native.bodies.len());
+        .map_or(bridge.bodies.len(), |native| native.body_count);
     if input.body_count != body_count as u32 {
         set_error("ppf_mms_step: input body count does not match the bridge");
         return PPF_MMS_STATUS_INVALID_ARGUMENT;
@@ -401,6 +358,7 @@ unsafe fn create_v2_impl_with_pairs(
     pair_count: u32,
     out: *mut *mut PpfMmsBridge,
 ) -> i32 {
+    route_crt_asserts_to_stderr();
     if out.is_null() {
         set_error("ppf_mms_create_v2: out handle is null");
         return PPF_MMS_STATUS_INVALID_ARGUMENT;
@@ -512,7 +470,7 @@ unsafe fn create_v2_impl_with_pairs(
             }
             tetrahedra.push(tet);
         }
-        native_bodies.push(NativeBody { start: vertex_start, count, kind: body.kind });
+        native_bodies.push(NativeBody { start: vertex_start, count });
         vertex_start += count;
         bodies.push(ppf_cts_solver::bridge::BridgeBody {
             kind,
@@ -558,16 +516,13 @@ unsafe fn create_v2_impl_with_pairs(
         fps: desc.fps,
         disabled_pairs,
     };
-    let session = match ppf_cts_solver::bridge::BridgeSession::create(&spec) {
-        Ok(session) => session,
-        Err(message) => {
-            set_error(format!("ppf_mms_create_v2: {message}"));
-            return PPF_MMS_STATUS_STEP_ERROR;
-        }
+    let native = match NativeBridge::new(spec, native_bodies) {
+        Ok(native) => native,
+        Err(error) => return error.report("ppf_mms_create_v2"),
     };
     *out = Box::into_raw(Box::new(PpfMmsBridge {
         bodies: Vec::new(),
-        native: Some(NativeBridge { session, bodies: native_bodies, spec }),
+        native: Some(native),
         frame: 0,
         joints: Vec::new(),
     }));
@@ -640,7 +595,6 @@ pub unsafe extern "C" fn ppf_mms_create_v2(
     scene: *const PpfMmsSceneDescV2,
     out: *mut *mut PpfMmsBridge,
 ) -> i32 {
-    route_crt_asserts_to_stderr();
     match catch_unwind(AssertUnwindSafe(|| create_v2_impl(scene, out))) {
         Ok(status) => status,
         Err(_) => {
@@ -747,7 +701,7 @@ pub unsafe extern "C" fn ppf_mms_set_root_motion_v1(
                 set_error(format!("ppf_mms_set_root_motion_v1: body {i} header/version mismatch"));
                 return PPF_MMS_STATUS_INVALID_ARGUMENT;
             }
-            if body.body_id as usize >= native.bodies.len() {
+            if body.body_id as usize >= native.body_count {
                 set_error(format!("ppf_mms_set_root_motion_v1: body {} is out of range", body.body_id));
                 return PPF_MMS_STATUS_INVALID_ARGUMENT;
             }
@@ -819,9 +773,9 @@ pub unsafe extern "C" fn ppf_mms_set_root_motion_v1(
                 mode, keys, control_events: controls,
             });
         }
-        match native.session.install_roots(&motions) {
+        match native.call(move |state| state.session.install_roots(&motions).map_err(NativeError::solver)) {
             Ok(()) => { clear_error(); PPF_MMS_STATUS_OK }
-            Err(message) => { set_error(format!("ppf_mms_set_root_motion_v1: {message}")); PPF_MMS_STATUS_STEP_ERROR }
+            Err(error) => error.report("ppf_mms_set_root_motion_v1"),
         }
     })) {
         Ok(status) => status,
@@ -883,27 +837,29 @@ pub unsafe extern "C" fn ppf_mms_update_root_motion_v1(
             set_error("ppf_mms_update_root_motion_v1: native bridge is not initialized");
             return PPF_MMS_STATUS_INVALID_ARGUMENT;
         };
-        for i in 0..count as usize {
-            let update = *updates.add(i);
+        let updates = std::slice::from_raw_parts(updates, count as usize);
+        for (i, update) in updates.iter().enumerate() {
             if update.header_size as usize != core::mem::size_of::<PpfMmsRootPoseUpdateV1>()
                 || update.version != 1 || update.reserved != 0
-                || update.body_id as usize >= native.bodies.len()
+                || update.body_id as usize >= native.body_count
                 || update.center_world_m.iter().chain(update.rotation_world_wxyz.iter()).any(|v| !v.is_finite())
             {
                 set_error(format!("ppf_mms_update_root_motion_v1: update {i} header/body/pose invalid"));
                 return PPF_MMS_STATUS_INVALID_ARGUMENT;
             }
-            if let Err(message) = native.session.update_root_pose(
-                update.body_id,
-                update.center_world_m,
-                update.rotation_world_wxyz,
-            ) {
-                set_error(format!("ppf_mms_update_root_motion_v1: {message}"));
-                return PPF_MMS_STATUS_STEP_ERROR;
-            }
         }
-        clear_error();
-        PPF_MMS_STATUS_OK
+        let updates = updates.to_vec();
+        match native.call(move |state| {
+            for update in updates {
+                state.session.update_root_pose(
+                    update.body_id, update.center_world_m, update.rotation_world_wxyz,
+                ).map_err(NativeError::solver)?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => { clear_error(); PPF_MMS_STATUS_OK }
+            Err(error) => error.report("ppf_mms_update_root_motion_v1"),
+        }
     })) {
         Ok(status) => status,
         Err(_) => {
@@ -1001,11 +957,7 @@ pub unsafe extern "C" fn ppf_mms_destroy(bridge: *mut PpfMmsBridge) {
 
 #[no_mangle]
 pub extern "C" fn ppf_mms_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map_or(ptr::null(), |message| message.as_ptr())
-    })
+    last_error::get()
 }
 
 #[no_mangle]
@@ -1013,21 +965,13 @@ pub unsafe extern "C" fn ppf_mms_error_copy(buffer: *mut c_char, capacity: u32) 
     if buffer.is_null() || capacity == 0 {
         return 0;
     }
-    LAST_ERROR.with(|slot| {
-        if let Some(message) = slot.borrow().as_ref() {
-            let bytes = message.as_bytes_with_nul();
-            let count = bytes.len().min(capacity as usize - 1);
-            ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, buffer, count);
-            *buffer.add(count) = 0;
-            count as u32
-        } else {
-            *buffer = 0;
-            0
-        }
-    })
-}
-
-#[allow(dead_code)]
-fn _assert_cstr_api(error: *const c_char) -> bool {
-    error.is_null() || unsafe { CStr::from_ptr(error) }.to_bytes().is_empty()
+    let error = last_error::get();
+    if error.is_null() {
+        *buffer = 0;
+        return 0;
+    }
+    let count = CStr::from_ptr(error).to_bytes_with_nul().len().min(capacity as usize - 1);
+    ptr::copy_nonoverlapping(error, buffer, count);
+    *buffer.add(count) = 0;
+    count as u32
 }

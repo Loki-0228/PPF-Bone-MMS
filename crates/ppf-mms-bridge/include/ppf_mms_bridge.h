@@ -282,7 +282,11 @@ int32_t ppf_mms_set_joints_v1(PpfMmsBridge* bridge, const PpfMmsJointSpring6DofV
 
 int32_t ppf_mms_create(const PpfMmsBodyDesc* descs, uint32_t count, PpfMmsBridge** out);
 int32_t ppf_mms_step(PpfMmsBridge* bridge, const PpfMmsStepInput* input, PpfMmsStepOutput* output);
+/* Serialize calls on each handle. Destroy every live handle and finish any
+ * outstanding ABI calls before unloading. Destroy joins the world's workers. */
 void ppf_mms_destroy(PpfMmsBridge* bridge);
+/* Borrowed string owned by the bridge. Copy it before another call changes
+ * this caller's diagnostic, or before the DLL is unloaded. */
 const char* ppf_mms_last_error(void);
 uint32_t ppf_mms_error_copy(char* buffer, uint32_t capacity);
 
