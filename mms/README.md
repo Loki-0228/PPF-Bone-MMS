@@ -303,6 +303,10 @@ Expression: fabsf(x) <= float(BOUNDED_LIMIT) && "fmath::sin_bounded called with 
 
 smoke 的既有数字全部不变：`SOLVER_SETTLE` 0.498 / 0.508、`BRIDGE_HULL` 0.1392 / 0.1189、`BRIDGE_ROTATION` 0.9397、`SUBSTEP_SPLIT` 差 1.8e-5。
 
+同一个缺陷还有第二个现场：`pdrd_exp_so3` 里 `sin_bounded(a)` 的参数是一次 Newton 步的长度，剧烈接触时同样无界。那里改成 `sin_periodic(a)`（并取 `sin_periodic(a + π/2)` 作余弦）——指数映射本身就按周期定义，用归约比夹紧更符合语义：极大的增量会自然衰减到单位旋转。
+
+**这个场景没有进常规 smoke**，原因记在这里免得别人再加一遍：同一个 15° 倾倒场景，单独跑（`MMS_SMOKE_TOPPLE=bridge`）末态 y = 0.7411，放进整套里却是 y = 4.2669，而且整套有时会在该场景内部中止（exit code 3，日志停在 `> matrix_assembly...` 之后）。一个自己都不可复现的场景，当不了任何东西的护栏，所以它保留为诊断入口，直到这个分歧查清。
+
 **两条没生效的改道路子**记下来免得重试：插件侧与 `ppf-mms-bridge` crate 里各调一次 `_set_error_mode(_OUT_TO_STDERR)`，对话框照旧——断言发生在编译内核那批 TU 自己的 CRT 实例里，从别的模块设这个模式到不了它。要压制得在那批 TU 里加静态初始化；更根本的做法是把触发断言的值修掉，这次就是后者。
 
 两边用各自的引力通道：本地求解器吃每刚体的 force（mass 2 × -9.81 = -19.62），桥接用自己的重力向量。不给本地这条力，它根本不动，对照就失去意义。

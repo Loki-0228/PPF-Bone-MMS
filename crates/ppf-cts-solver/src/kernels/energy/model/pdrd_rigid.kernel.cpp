@@ -326,11 +326,21 @@ pdrd_exp_so3(const Vec3f &theta) {
         s = 1.0f - a2 / 6.0f;          // sin(a)/a
         c = 0.5f - a2 / 24.0f;         // (1 - cos a)/a^2
     } else {
-        // A rotation increment of one Newton iteration, so `a` is small and
-        // bounded; the result is re-orthogonalized by the rigid fit on the
-        // next iteration, which is far coarser than the intrinsics' error.
-        s = fmath::div(fmath::sin_bounded(a), a);
-        c = fmath::div(1.0f - fmath::cos_bounded(a), a2);
+        // NOT bounded, whatever this comment claimed. The increment is one
+        // Newton step of the reduced solve, and a violent contact can make that
+        // step large; the polar fit re-orthogonalizes afterwards, but it never
+        // gets the chance if the bounded intrinsics assert first. Measured on a
+        // box tipping about an edge: "fmath::sin_bounded called with an
+        // unbounded argument", which the CRT answers with a dialog that freezes
+        // the process.
+        //
+        // The exponential map is periodic in a, so the reduction belongs here
+        // rather than a clamp: sin_periodic takes any magnitude, and the cosine
+        // is the same reduction a quarter turn ahead. A huge increment then
+        // decays toward the identity, which is what an enormous one-step
+        // rotation should do.
+        s = fmath::div(fmath::sin_periodic(a), a);
+        c = fmath::div(1.0f - fmath::sin_periodic(a + 1.57079632679f), a2);
     }
     return I + s * K + c * (K * K);
 }
