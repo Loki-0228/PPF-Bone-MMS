@@ -1,6 +1,7 @@
 #include <mms/physics_backend.h>
 #include <windows.h>
 
+#include "bridge_adapter.hpp"
 #include "rigid_world.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <numbers>
@@ -1003,8 +1005,26 @@ void CheckBridgeAdapter(const MmsPhysicsSolverV1& api) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX), Body(2, MMS_PHYSICS_SHAPE_BOX)};
     auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    states[0].linearVelocity[0] = .5f;
     Scene<2> bridge(api, bodies, states);
-    bridge.StepSeconds(30, 1.f / 60.f, "step the plugin with the bridge adapter");
+    constexpr float seconds = 1.f / 60.f;
+    const auto checkVelocity = [&](const auto& before, const auto& after, const char* message) {
+        for (std::size_t i = 0; i < after.size(); ++i)
+            for (int axis = 0; axis < 3; ++axis) {
+                const float expected = (after[i].world[12 + axis] - before[i].world[12 + axis]) / seconds;
+                Check(std::abs(after[i].linearVelocity[axis] - expected) < 1e-5f, message);
+            }
+    };
+    bridge.StepSeconds(1, seconds);
+    checkVelocity(states, bridge.state, "first in-place step reports velocity from the created pose");
+    auto output = states;
+    for (auto& state : output)
+        std::fill_n(state.world + 12, 3, std::numeric_limits<float>::quiet_NaN());
+    const MmsPhysicsStepV1 step{{sizeof(step), 1, 0}, 2, 24, seconds, .2f, 0.f, 0, bridge.state.data(), output.data()};
+    Check(api.step(api.user, bridge.world, &step) == MMS_OK, "step the bridge into a separate output array");
+    checkVelocity(bridge.state, output, "separate output reports velocity from the previous solver pose");
+    bridge.state = output;
+    bridge.StepSeconds(28, seconds, "step the plugin with the bridge adapter");
     Check(std::isfinite(bridge.state[0].world[13]) && bridge.state[0].world[13] < 0.f,
           "bridge adapter readback falls through the plugin CreateWorld/StepWorld path");
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
@@ -1065,6 +1085,18 @@ void CheckBridgeSubsteps(const MmsPhysicsSolverV1& api) {
 // applies a torque to it, so the orientation must be the same after a few steps;
 // with the constant identity it comes back as no turn at all.
 void CheckBridgeRotation(const MmsPhysicsSolverV1& api) {
+    // After a local +90 degree turn about X and a world +90 degree turn
+    // about Z, the three authored basis vectors point along +Y, +Z and +X.
+    const float createdAboutX[16] = {1,0,0,0, 0,0,1,0, 0,-1,0,0, 0,0,0,1};
+    const float deltaAboutZ[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1};
+    const float expected[16] = {0,1,0,0, 0,0,1,0, 1,0,0,0, 0,0,0,1};
+    float composed[16]{};
+    ppf::mms::ComposeBridgeRotation(createdAboutX, deltaAboutZ, composed);
+    for (int column = 0; column < 3; ++column)
+        for (int row = 0; row < 3; ++row)
+            Check(composed[4 * column + row] == expected[4 * column + row],
+                  "the bridge applies the world-space rotation to the authored body axes");
+
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
     constexpr float turn = 20.f * 3.14159265358979f / 180.f;
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX)};
@@ -1086,24 +1118,7 @@ void CheckBridgeRotation(const MmsPhysicsSolverV1& api) {
                  double(reported));
     Check(std::abs(reported - c) < .05f,
           "the bridge reports the body's orientation, not a constant identity");
-
-    // A CHECK ON A CHANGING ORIENTATION IS NOT HERE YET. The scene for it — a
-    // 0.2 x 1.5 x 0.2 box tilted 15 degrees onto a 8 x .5 x 8 floor, 150 steps —
-    // kills the process inside the solver's PDRD rigid fit (the run stops right
-    // after PDRD_FIT_RUN_ENTER, exit code 3, no assertion printed). That is a
-    // separate open defect, recorded in the diagnosis summary rather than
-    // papered over with a weaker scene.
 }
-
-// A tipped box is NOT part of this suite, on purpose.
-//
-// It was added as a regression guard for the polar-decomposition defect, and it
-// does not hold up there yet: the same 15 degree scene reaches y = 0.7411 run on
-// its own and y = 4.2669 inside the suite, and the suite sometimes aborts inside
-// it (exit code 3, log stops right after "matrix_assembly"). A check whose own
-// scene is not reproducible run-to-run cannot guard anything, so it stays a
-// diagnostic -- MMS_SMOKE_TOPPLE / _TILT / _HALF -- until that discrepancy is
-// understood. Recorded in the module notes as an open issue.
 
 // Two bodies that start interpenetrating have no separation direction for the
 // barrier to act along, so the solver refuses the step. MMD authors such pairs
@@ -1172,57 +1187,85 @@ void CheckBridgeKinematicRoot(const MmsPhysicsSolverV1& api) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
 }
 
-} // namespace
+using ToppleTrajectory = std::array<std::array<float, 16>, 150>;
 
-
-
-// DIAGNOSTIC, not part of the suite: run the tall-thin-box topple scene through
-// whichever solver MMS_SMOKE_TOPPLE names and report whether it survives. Both
-// paths are exercised because a crash there has to be attributed before it can be
-// worked on, and the scene cannot live in the suite while it kills the process.
-//
-// Set MMS_SMOKE_TOPPLE=local or =bridge. The environment variable is also what
-// selects the solver, so one run cannot mask the other.
-void RunToppleDiagnostic(const MmsPhysicsSolverV1& api) {
-    const char* mode = std::getenv("MMS_SMOKE_TOPPLE");
-    if (!mode) return;
-    const bool bridge = std::strcmp(mode, "bridge") == 0;
+ToppleTrajectory RunTopple(const MmsPhysicsSolverV1& api, bool bridge, float halfHeight,
+                           double tiltDegrees, bool report = false) {
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", bridge ? L"1" : nullptr);
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX),
                              Body(2, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC)};
     bodies[0].size[0] = .1f;
-    // The two knobs that make the failure reproducible at all: how tall the box is
-    // and how far it is tilted. Sweeping them maps where the solver gives up.
-    const char* halfEnv = std::getenv("MMS_SMOKE_TOPPLE_HALF");
-    bodies[0].size[1] = halfEnv ? static_cast<float>(std::atof(halfEnv)) : .75f;
+    bodies[0].size[1] = halfHeight;
     bodies[0].size[2] = .1f;
     bodies[1].size[0] = 4.f;
     bodies[1].size[1] = .25f;
     bodies[1].size[2] = 4.f;
     auto states = std::array{Pose(1, 0.f, 1.8f), Pose(2)};
     states[1].world[13] = -.25f;
-    const char* tiltEnv = std::getenv("MMS_SMOKE_TOPPLE_TILT");
-    const double tiltDegrees = tiltEnv ? std::atof(tiltEnv) : 15.0;
     const float tilt = static_cast<float>(tiltDegrees * 3.14159265358979 / 180.0);
     const float ct = std::cos(tilt), st = std::sin(tilt);
     states[0].world[0] = ct;
     states[0].world[1] = st;
     states[0].world[4] = -st;
     states[0].world[5] = ct;
-    // The local solver takes gravity as a per-body force; the bridge has its own.
-    // Without it the local run never moves and the comparison means nothing.
     if (!bridge) states[0].force[1] = -19.62f;
     Scene<2> world(api, bodies, states);
-    for (int step = 0; step < 150; ++step) {
+    ToppleTrajectory trajectory;
+    for (size_t step = 0; step < trajectory.size(); ++step) {
         world.StepSeconds(1, 1.f / 60.f, "topple a tilted tall box");
-        if (step % 30 == 29)
-            std::fprintf(stderr, "MMS_TOPPLE mode=%s half=%.2f tilt=%.0f step=%d y=%.4f upright=%.4f\n",
-                         mode, double(bodies[0].size[1]), tiltDegrees, step + 1,
-                         double(world.state[0].world[13]), double(world.state[0].world[5]));
+        std::copy_n(world.state[0].world, 16, trajectory[step].begin());
+        if (report && step % 30 == 29)
+            std::fprintf(stderr, "MMS_TOPPLE mode=%s half=%.2f tilt=%.0f step=%zu y=%.4f upright=%.4f\n",
+                         bridge ? "bridge" : "local", double(halfHeight), tiltDegrees, step + 1,
+                         double(trajectory[step][13]), double(trajectory[step][5]));
     }
     SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    return trajectory;
+}
+
+void CheckToppleReplay(const ToppleTrajectory& cold, const ToppleTrajectory& replay) {
+    float maxDelta = 0.f;
+    float maxTiltChange = 0.f;
+    for (size_t step = 0; step < cold.size(); ++step) {
+        maxTiltChange = std::max(maxTiltChange, std::abs(cold[0][5] - cold[step][5]));
+        for (size_t i = 0; i < cold[step].size(); ++i) {
+            const float delta = std::abs(cold[step][i] - replay[step][i]);
+            Check(std::isfinite(delta), "topple trajectories contain finite poses");
+            maxDelta = std::max(maxDelta, delta);
+        }
+    }
+    std::fprintf(stderr, "MMS_TOPPLE_REPLAY steps=%zu cold_y=%.6f replay_y=%.6f max_pose_delta=%.8g\n",
+                 cold.size(), double(cold.back()[13]), double(replay.back()[13]), double(maxDelta));
+    Check(std::abs(cold[0][5] - std::cos(15.f * std::numbers::pi_v<float> / 180.f)) < 1e-4f,
+          "the slender box retains its authored tilt in free fall");
+    Check(maxTiltChange > .1f, "the tilted box rotates on contact");
+    Check(maxDelta < 1e-5f, "recreating the bridge world reproduces the complete topple trajectory");
+    // After toppling, the short half-extent sets the height above the floor.
+    Check(std::abs(cold.back()[13] - .1f) < .04f && std::abs(cold.back()[5]) < .05f,
+          "the slender box lands on its side");
+}
+
+void RunToppleDiagnostic(const MmsPhysicsSolverV1& api) {
+    const char* mode = std::getenv("MMS_SMOKE_TOPPLE");
+    const bool bridge = std::strcmp(mode, "bridge") == 0;
+    const char* halfEnv = std::getenv("MMS_SMOKE_TOPPLE_HALF");
+    const char* tiltEnv = std::getenv("MMS_SMOKE_TOPPLE_TILT");
+    const char* preEnv = std::getenv("MMS_SMOKE_TOPPLE_PRE");
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", bridge ? L"1" : nullptr);
+    for (int earlier = 0; earlier < (preEnv ? std::atoi(preEnv) : 0); ++earlier) {
+        auto warmBodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX),
+                                     Body(2, MMS_PHYSICS_SHAPE_BOX, MMS_PHYSICS_MOTION_STATIC)};
+        auto warmStates = std::array{Pose(1, 0.f, 1.f), Pose(2)};
+        warmStates[1].world[13] = -.25f;
+        Scene<2> warm(api, warmBodies, warmStates);
+        warm.StepSeconds(3, 1.f / 60.f, "a throwaway world before the topple scene");
+    }
+    RunTopple(api, bridge, halfEnv ? static_cast<float>(std::atof(halfEnv)) : .75f,
+              tiltEnv ? std::atof(tiltEnv) : 15.0, true);
     std::fprintf(stderr, "MMS_TOPPLE mode=%s survived\n", mode);
 }
+
+} // namespace
 
 // A repeatable bridge benchmark, behind MMS_SMOKE_PERF=1.
 //
@@ -1402,7 +1445,9 @@ void RunPerfDiagnostic(const MmsPhysicsSolverV1& api) {
 
 int wmain(int argc, wchar_t** argv) {
     Check(argc == 2, "usage: mms_ppf_smoke MmsPPFBone.dll");
-    const auto module = LoadLibraryW(argv[1]);
+    const auto pluginPath = std::filesystem::absolute(argv[1]);
+    const auto module = LoadLibraryExW(pluginPath.c_str(), nullptr,
+                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     Check(module, "load native plugin DLL");
     Check(FindResourceW(module, L"MMS_PLUGIN_MANIFEST_V1", MAKEINTRESOURCEW(10)), "embedded manifest");
     const auto entry = reinterpret_cast<MmsPluginGetApiFn>(GetProcAddress(module, "MMSPluginGetApi"));
@@ -1451,6 +1496,7 @@ int wmain(int argc, wchar_t** argv) {
     constexpr uint64_t implemented = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
         MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF;
     Check(host.solver.capabilities == implemented, "solver advertises implemented features");
+    const auto coldTopple = RunTopple(host.solver, true, .75f, 15.0);
     CheckSynchronization(host.solver);
     CheckHeavyHairRigids(host.solver);
     CheckFloor(host.solver);
@@ -1526,6 +1572,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckBridgeJoint(meshHost.solver);
     CheckBridgeHull(meshHost.solver);
     CheckBridgeKinematicRoot(meshHost.solver);
+    CheckToppleReplay(coldTopple, RunTopple(meshHost.solver, true, .75f, 15.0));
     Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
           "unregister the mesh solver when stopping");
     plugin.destroy(meshInstance);

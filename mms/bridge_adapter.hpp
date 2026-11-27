@@ -5,6 +5,19 @@
 
 namespace ppf::mms {
 
+// Rest vertices already include the created orientation. The fitted delta
+// acts on each of its three world-space basis vectors. Matrices are column-major.
+inline void ComposeBridgeRotation(const float* created, const float* worldDelta, float* world) {
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row) {
+            float sum = 0.f;
+            for (int k = 0; k < 3; ++k)
+                sum += worldDelta[4 * k + row] * created[4 * column + k];
+            world[4 * column + row] = sum;
+        }
+    }
+}
+
 // Box-only adapter onto ppf_mms_bridge.dll. It validates the whole MMS scene
 // before touching the bridge; callers keep the local solver when Create returns
 // null. Triangles are generated per body, vertices are world metres.

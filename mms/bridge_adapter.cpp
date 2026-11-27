@@ -122,26 +122,17 @@ struct BridgeWorld::Impl {
     // the initial frame: centre = delta * centroid_world, rotation = delta R.
     struct KinematicRef {
         uint32_t body=0;
-        float initial[16]{};         // M0, row major
-        float inverse_initial[16]{}; // M0^-1, row major
+        float initial[16]{};         // M0, column-major
+        float inverse_initial[16]{}; // M0^-1, column-major
         double centroid_world[3]{};
     };
     // The bridge reports each body's centroid, not its authored origin, so the
     // local centroid offset is needed to rebuild the host transform on readback.
     std::vector<std::array<float,3>> centroid_local;
-    // The bridge reports a zero velocity for every body (bridge/lib.rs fills the
-    // output with constants), so the adapter has to derive it from the positions
-    // it just read. Without this the host feeds a zero velocity back in on the
-    // next step — the advisory override channel replaces the solver's own
-    // velocity — and a falling body restarts from rest every frame: measured as
-    // a constant 0.163 m/s drift, which is exactly one frame of gravity per
-    // step, instead of accelerating.
-    // The transform each body was created with. The bridge's rotation readback is
-    // RELATIVE to that frame — its rest shape is stored in world coordinates, so
-    // comparing rest against current returns the turn since creation, identity
-    // at t=0. Composing with this makes the reported pose absolute, which is what
-    // the host expects.
+    // Rest vertices include this transform. A fitted world-space delta acts on
+    // its axes to recover the host orientation.
     std::vector<std::array<float,16>> initial_world;
+    // The authored origin of each body at creation or after the previous step.
     std::vector<std::array<float,3>> previous_position;
     // The velocity reported to the host last step. The host echoes it straight
     // back, and forwarding that echo as an override pins the body at a constant
@@ -149,7 +140,6 @@ struct BridgeWorld::Impl {
     // steady 0.163 m/s instead of free fall. So the override is only sent when
     // the host actually changed the value.
     std::vector<std::array<float,3>> previous_velocity;
-    bool has_previous_position=false;
     std::vector<uint32_t> motions;
     std::vector<KinematicRef> kinematic;
     std::vector<PpfMmsRootKeyV1> root_keys;
@@ -660,36 +650,19 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
     for(uint32_t i=0;i<impl_->body_count;++i){
         auto& dst=step.output[i];
         dst.id=step.input[i].id;
-        std::memcpy(dst.linearVelocity,out[i].linear_velocity,sizeof(dst.linearVelocity));
         std::memcpy(dst.angularVelocity,out[i].angular_velocity,sizeof(dst.angularVelocity));
-        if(impl_->has_previous_position&&impl_->motions[i]==MMS_PHYSICS_MOTION_DYNAMIC){
-            const float seconds=step.seconds>0.f?step.seconds:(1.f/60.f);
-            const auto& previous=impl_->previous_position[i];
-            // Written before the pose below so the host carries the solver's real
-            // momentum into the next step instead of restarting from rest.
-            const float world[3]={dst.world[12],dst.world[13],dst.world[14]};
-            for(int axis=0;axis<3;++axis)
-                dst.linearVelocity[axis]=(world[axis]-previous[axis])/seconds;
-        }
         if(impl_->motions[i]!=MMS_PHYSICS_MOTION_DYNAMIC){
             // The host requires a non-dynamic body to keep the pose it passed in,
             // so static and kinematic bodies echo the host frame and only the
             // dynamic ones take the solver's centroid result.
             std::memcpy(dst.world,step.input[i].world,sizeof(dst.world));
+            std::memcpy(dst.linearVelocity,out[i].linear_velocity,sizeof(dst.linearVelocity));
         }else{
             // The bridge reports every body as (centroid, rotation). The host frame
             // is the authored origin, so subtract the rotated body-local centroid.
             float delta[16];MatrixFromPose(out[i].position,out[i].quaternion,delta);
-            // Absolute rotation = the created frame's rotation times the turn the
-            // bridge reports, which is relative to it.
-            const float* initial=impl_->initial_world[i].data();
             float world[16];
-            for(int column=0;column<3;++column)
-                for(int row=0;row<3;++row){
-                    float sum=0.f;
-                    for(int k=0;k<3;++k)sum+=initial[4*k+row]*delta[4*column+k];
-                    world[4*column+row]=sum;
-                }
+            ComposeBridgeRotation(impl_->initial_world[i].data(),delta,world);
             world[3]=world[7]=world[11]=0.f;world[15]=1.f;
             // Rotate the body-local centroid, WITHOUT the matrix translation:
             // the world matrix carries the centroid position, and adding it in
@@ -709,6 +682,9 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
                     double(world[12]),double(world[13]),double(world[14]));
             }
             std::memcpy(dst.world,world,sizeof(world));
+            const auto& previous=impl_->previous_position[i];
+            for(int axis=0;axis<3;++axis)
+                dst.linearVelocity[axis]=(world[12+axis]-previous[axis])/hostSeconds;
         }
 
         dst.force[0]=dst.force[1]=dst.force[2]=0;dst.torque[0]=dst.torque[1]=dst.torque[2]=0;
@@ -723,7 +699,6 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
                                      step.output[i].linearVelocity[1],
                                      step.output[i].linearVelocity[2]};
     }
-    impl_->has_previous_position=true;
     return MMS_OK;
 }
 

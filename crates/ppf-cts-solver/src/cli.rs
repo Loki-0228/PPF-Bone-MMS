@@ -1252,8 +1252,18 @@ fn construct_fresh_dataset(scene:&Scene,mesh:&MeshSet,sim_args:&SimArgs,props:&m
             lock_data,
         )
 }
-pub(crate) fn fresh_authority_dataset(scene:&mut Scene)->DataSet {
-let sim_args=scene.args();let mesh=scene.make_mesh();let face_area=triutils::face_areas(&mesh.vertex,&mesh.mesh.mesh.face);let tet_volume=triutils::tet_volumes(&mesh.vertex,&mesh.mesh.mesh.tet);let mut props=scene.make_props(&mesh,&face_area,&tet_volume);let constraint=scene.make_constraint(0.,0.);append_fresh_face_edges(&mesh,&mut props,&face_area);construct_fresh_dataset(scene,&mesh,&sim_args,&mut props,constraint)
+pub(crate) fn fresh_authority_dataset(scene: &mut Scene) -> DataSet {
+    let mesh = scene.make_mesh();
+    fresh_dataset_from_mesh(scene, &mesh)
+}
+
+pub(crate) fn fresh_dataset_from_mesh(scene: &Scene, mesh: &MeshSet) -> DataSet {
+    let face_area = triutils::face_areas(&mesh.vertex, &mesh.mesh.mesh.face);
+    let tet_volume = triutils::tet_volumes(&mesh.vertex, &mesh.mesh.mesh.tet);
+    let mut props = scene.make_props(mesh, &face_area, &tet_volume);
+    let constraint = scene.make_constraint(0., 0.);
+    append_fresh_face_edges(mesh, &mut props, &face_area);
+    construct_fresh_dataset(scene, mesh, &scene.args(), &mut props, constraint)
 }
 pub(crate) fn compiled_restoring_identity()->restoring_mass_authority::SolverIdentity {
     let hex=|bytes:[u8;32]|bytes.iter().map(|b|format!("{b:02x}")).collect::<String>();

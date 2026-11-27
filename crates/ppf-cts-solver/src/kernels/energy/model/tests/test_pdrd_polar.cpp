@@ -291,6 +291,75 @@ int main() {
         check(worst_orth < 1e-3f, "worst orthonormality error", worst_orth, 1e-3f);
     }
 
+    // A thin box enters the bridge with its vertices already rotated 15
+    // degrees. Its rest Gram matrix has large off-diagonal terms. For a
+    // subsequent world-space turn R, the exact covariance is R * G.
+    {
+        float tilt[9], gram[9] = {};
+        axis_angle(0, 0, 1, TEST_PI / 12, tilt);
+        const float half_extents[3] = {0.1f, 0.75f, 0.1f};
+        for (int c = 0; c < 3; ++c) {
+            for (int r = 0; r < 3; ++r) {
+                for (int k = 0; k < 3; ++k) {
+                    gram[r + 3*c] += 8.0f * half_extents[k] * half_extents[k]
+                        * tilt[r + 3*k] * tilt[c + 3*k];
+                }
+            }
+        }
+        PdrdBodyProp body{};
+        body.vertex_count = 8;
+        body.mass_per_vertex = 1.0f;
+        inv3(gram, body.rest_gram_inv.data());
+        const unsigned ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const Vec3f vertices[8] = {};
+        const float axes[][3] = {{0, 0, 1}, {0, 1, 0}, {1, 0, 0}, {0.4f, 0.7f, 0.3f}};
+        float worst = 0.0f;
+        for (const auto& axis : axes) {
+            for (int degrees = 0; degrees <= 180; ++degrees) {
+                float turn[9], scratch[12] = {};
+                axis_angle(axis[0], axis[1], axis[2], degrees * TEST_PI / 180, turn);
+                matmul(turn, gram, scratch + 3);
+                PdrdRigidState fitted{};
+                pdrd_fit_finish_row(ids, &body, vertices, scratch, &fitted, 0);
+                const float error = rot_err_deg(fitted.R, turn);
+                worst = std::isfinite(error) ? std::fmax(worst, error) : INFINITY;
+            }
+        }
+        check(worst < 0.1f, "off-axis thin box world turn (724 fits)", worst, 0.1f);
+
+        // For M = R H the closest proper rotation remains R when symmetric
+        // H has two positive eigenvalues and only its smallest singular
+        // direction is compressed, collapsed or reflected.
+        float turn[9];
+        axis_angle(0.4f, 0.7f, 0.3f, 1.8f, turn);
+        worst = 0.0f;
+        const float smallest_values[] = {0.035f, 0.0f, -0.035f};
+        for (float smallest : smallest_values) {
+            const float stretch[] = {smallest,0,0, 0,3.7f,0, 0,0,0.09f};
+            float scratch[12] = {};
+            matmul(turn, stretch, scratch + 3);
+            PdrdRigidState fitted{};
+            pdrd_fit_finish_row(ids, &body, vertices, scratch, &fitted, 0);
+            worst = std::fmax(worst, rot_err_deg(fitted.R, turn));
+            check(orthonormality_err(fitted.R) < 1e-4f, "deformed fit is orthonormal",
+                  orthonormality_err(fitted.R), 1e-4f);
+            check(std::fabs(det3(fitted.R) - 1.0f) < 1e-4f, "deformed fit is proper",
+                  std::fabs(det3(fitted.R) - 1.0f), 1e-4f);
+        }
+        check(worst < 0.1f, "deformed, rank-two and reflected covariance", worst, 0.1f);
+        float scratch[12] = {};
+        for (int r = 0; r < 3; ++r) scratch[6 + r] = turn[3 + r];
+        PdrdRigidState rank_one{};
+        pdrd_fit_finish_row(ids, &body, vertices, scratch, &rank_one, 0);
+        float axis_error = 0.0f;
+        for (int r = 0; r < 3; ++r) {
+            axis_error += std::fabs(rank_one.R[3 + r] - turn[3 + r]);
+        }
+        check(axis_error < 1e-4f, "rank-one fit retains its resolved axis", axis_error, 1e-4f);
+        check(std::fabs(det3(rank_one.R) - 1.0f) < 1e-4f, "rank-one fit is proper",
+              std::fabs(det3(rank_one.R) - 1.0f), 1e-4f);
+    }
+
     // ---- Test 4: end-to-end rigidity, fit + partial rigidify snap ------------
     // The actual bug surfaced as a half-volume collapse (det(F) ~ 0.49) when the
     // 180-deg fit was wrong and the snap lerped linearly across it. At an exact

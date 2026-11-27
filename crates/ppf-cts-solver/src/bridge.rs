@@ -188,6 +188,34 @@ pub struct BridgeSession {
     root_bodies: Vec<u32>,
 }
 
+/// Horn's quaternion fit for S = sum(rest * current^T). The rotation
+/// maximizing the fit belongs to the largest algebraic eigenvalue.
+fn rotation_from_covariance(covariance: [[f64; 3]; 3]) -> Option<[f32; 4]> {
+    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = covariance;
+    let horn = na::Matrix4::new(
+        xx + yy + zz, yz - zy,      zx - xz,      xy - yx,
+        yz - zy,      xx - yy - zz, xy + yx,      zx + xz,
+        zx - xz,      xy + yx,      yy - xx - zz, yz + zy,
+        xy - yx,      zx + xz,      yz + zy,      zz - xx - yy,
+    );
+    if !horn.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let eigen = na::linalg::SymmetricEigen::try_new(horn, f64::EPSILON, 64)?;
+    let (index, largest) = eigen.eigenvalues.argmax();
+    // A collapsed or collinear point cloud leaves at least one rotation
+    // axis undetermined. A tied leading eigenvalue cannot specify a pose.
+    let gap_tolerance = 32.0 * f64::EPSILON * eigen.eigenvalues.amax();
+    if eigen.eigenvalues.iter().enumerate().any(|(i, value)| {
+        i != index && largest - value <= gap_tolerance
+    }) {
+        return None;
+    }
+    let q = eigen.eigenvectors.column(index);
+    let sign = if q[0] < 0.0 { -1.0 } else { 1.0 };
+    Some(std::array::from_fn(|i| (sign * q[i]) as f32))
+}
+
 struct ReleaseGuard {
     armed: bool,
 }
@@ -260,7 +288,7 @@ impl BridgeSession {
             .collect();
         let mut scene = crate::scene::Scene::from_bridge(spec)?;
         let backend_mesh = scene.make_mesh();
-        let mut dataset = Box::new(crate::cli::fresh_authority_dataset(&mut scene));
+        let mut dataset = Box::new(crate::cli::fresh_dataset_from_mesh(&scene, &backend_mesh));
         if !spec.disabled_pairs.is_empty() {
             // The native initialize() snapshots the collision topology. The
             // bridge must install the filtered start-link CSR here, before
@@ -474,12 +502,8 @@ impl BridgeSession {
 
     /// Best-fit rigid rotation of one body, as a (w, x, y, z) quaternion.
     ///
-    /// The bridge reported a constant identity here, so every dynamic body stayed
-    /// axis-aligned in the host no matter what the solver did with it. The fit is
-    /// Horn's method: build the 4x4 symmetric matrix from the rest/current
-    /// cross-covariance and take its dominant eigenvector by power iteration,
-    /// which converges in a few rounds for a well-conditioned covariance and
-    /// needs no SVD.
+    /// Both point sets are in world space, so the result maps the created
+    /// body's world-space axes to its current axes.
     pub fn body_rotation(&self, body: usize) -> Result<[f32; 4], String> {
         let &(start, count) = self
             .ranges
@@ -532,56 +556,18 @@ impl BridgeSession {
                 }
             }
         }
-        let s = [
-            [covariance[0][0], covariance[0][1], covariance[0][2]],
-            [covariance[1][0], covariance[1][1], covariance[1][2]],
-            [covariance[2][0], covariance[2][1], covariance[2][2]],
-        ];
-        let (sxx, sxy, sxz) = (s[0][0], s[0][1], s[0][2]);
-        let (syx, syy, syz) = (s[1][0], s[1][1], s[1][2]);
-        let (szx, szy, szz) = (s[2][0], s[2][1], s[2][2]);
-        let trace = sxx + syy + szz;
-        let k = [
-            [trace, syz - szy, szx - sxz, sxy - syx],
-            [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
-            [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
-            [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
-        ];
-        let mut v = [0.25f64, 0.25, 0.25, 0.25];
-        for _ in 0..32 {
-            let mut next = [0.0f64; 4];
-            for row in 0..4 {
-                for column_axis in 0..4 {
-                    next[row] += k[row][column_axis] * v[column_axis];
-                }
-            }
-            let norm = (next[0] * next[0] + next[1] * next[1] + next[2] * next[2] + next[3] * next[3])
-                .sqrt();
-            if !(norm > 1e-12) || !norm.is_finite() {
-                return Ok([1.0, 0.0, 0.0, 0.0]);
-            }
-            for value in &mut next {
-                *value /= norm;
-            }
-            let delta: f64 = (0..4).map(|i| (next[i] - v[i]).abs()).fold(0.0, f64::max);
-            v = next;
-            if delta < 1e-12 {
-                break;
-            }
-        }
-        // Horn's eigenvector is (w, x, y, z) already, the order the ABI uses.
-        if !v.iter().all(|value| value.is_finite()) || v[0] < 0.0 {
-            for value in &mut v {
-                *value = -*value;
-            }
-        }
+        let q = rotation_from_covariance(covariance)
+            .ok_or_else(|| format!("body {body} has no unique finite fitted rotation"))?;
         if std::env::var_os("PPF_BRIDGE_ROT_DIAG").is_some() && body == 0 {
             eprintln!(
                 "ROT_DIAG body={body} q=({:.4},{:.4},{:.4},{:.4}) s=({:.4},{:.4},{:.4}/{:.4},{:.4},{:.4}/{:.4},{:.4},{:.4})",
-                v[0], v[1], v[2], v[3], sxx, sxy, sxz, syx, syy, syz, szx, szy, szz
+                q[0], q[1], q[2], q[3],
+                covariance[0][0], covariance[0][1], covariance[0][2],
+                covariance[1][0], covariance[1][1], covariance[1][2],
+                covariance[2][0], covariance[2][1], covariance[2][2]
             );
         }
-        Ok([v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32])
+        Ok(q)
     }
 
     /// Advance exactly one native step of dt seconds.
@@ -665,6 +651,27 @@ mod tests {
     use ppf_cts_joints::record::{
         DEFAULT_ANGULAR_LIMIT_WEIGHT, DEFAULT_LINEAR_LIMIT_WEIGHT, MODE_FREE,
     };
+
+    #[test]
+    fn elongated_box_fit_recovers_rest_and_world_space_turns() {
+        let initial = na::Rotation3::from_axis_angle(&na::Vector3::z_axis(), 15_f64.to_radians());
+        let gram_local = na::Matrix3::from_diagonal(&na::Vector3::new(0.1f64.powi(2), 0.75f64.powi(2), 0.1f64.powi(2)));
+        let gram_world = initial.matrix() * gram_local * initial.matrix().transpose();
+        for turn in [na::Rotation3::identity(), na::Rotation3::from_euler_angles(0.63, -0.42, 0.17)] {
+            let covariance = gram_world * turn.matrix().transpose();
+            let rows = std::array::from_fn(|r| std::array::from_fn(|c| covariance[(r, c)]));
+            let [w, x, y, z] = rotation_from_covariance(rows).unwrap().map(f64::from);
+            let fit = na::UnitQuaternion::new_normalize(na::Quaternion::new(w, x, y, z));
+            assert!(fit.angle_to(&na::UnitQuaternion::from_rotation_matrix(&turn)) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn collapsed_collinear_and_nonfinite_fits_are_rejected() {
+        assert!(rotation_from_covariance([[0.0; 3]; 3]).is_none());
+        assert!(rotation_from_covariance([[1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]]).is_none());
+        assert!(rotation_from_covariance([[f64::NAN; 3]; 3]).is_none());
+    }
 
     fn identity_frame() -> [f32; 16] {
         [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,

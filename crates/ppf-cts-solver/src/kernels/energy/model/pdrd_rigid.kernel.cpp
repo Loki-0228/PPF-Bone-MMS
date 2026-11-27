@@ -69,6 +69,8 @@
 using Vec3f = linalg::SVec<float, 3>;
 using Mat3x3f = linalg::SMat<float, 3, 3>;
 
+#include "../../utility/svd3x3.kernel.cpp"
+
 // The bodies below are reached from the host as well as from a kernel: the CUDA
 // rigid-fit kernels call them on the device, and pdrd_polar.hpp wraps them for
 // the host, which is how tests/test_pdrd_polar.cpp exercises them. So they take
@@ -175,56 +177,42 @@ pdrd_mat_to_quat(const float *R,
     }
 }
 
-// Best-fit rotation (polar factor) of a near-rotation 3x3 M (column-major), via
-// the quaternion fixed-point iteration of Mueller et al., "A Robust Method to
-// Extract the Rotational Part of Deformations" (2016): omega = (sum_c R_c x M_c)
-// / (|sum_c R_c . M_c| + eps), q <- exp(omega) q. Pure float, no matrix inverse,
-// so it is allocation-free and needs no scratch on either backend.
-//
-// SEED: a Gram-Schmidt orthonormalization of M's columns (not the identity).
-// The identity seed is degenerate at the 180-degree antipodal singularity of
-// SO(3): for a symmetric body (e.g. a cube, whose rest Gram is isotropic so
-// M ~ R*sigma) settled near a half-turn from its rest pose, M is nearly diagonal
-// with negative trace, the cross-product torque at the identity is ~0, and the
-// fixed 20-iteration crawl can return a grossly wrong rotation. That wrong R
-// then drives the rigidify snap to lerp the body across a large angle and
-// collapse it. The Gram-Schmidt seed lands on (or very near) the true rotation
-// for any orientation, including 180 degrees, so the Mueller iteration only
-// polishes. Falls back to the identity seed if M is degenerate (near-zero
-// columns), which is not the antipodal case.
+// Gram-Schmidt gives a proper starting rotation, including at a half-turn.
+// The caller supplies the identity as the fallback for degenerate columns.
 [[seam::host_device_fn]] inline void
-pdrd_polar_quat(const float *M,
-                    float *Rout) {
-    float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    {
-        // Gram-Schmidt on the columns m0,m1,m2 of M -> orthonormal seed R_s.
-        float m0[3] = {M[0], M[1], M[2]};
-        float m1[3] = {M[3], M[4], M[5]};
-        float n0 = fmath::sqrt(m0[0] * m0[0] + m0[1] * m0[1] + m0[2] * m0[2]);
-        if (n0 > 1e-12f) {
-            float u0[3] = {fmath::div(m0[0], n0), fmath::div(m0[1], n0),
-                           fmath::div(m0[2], n0)};
-            float d = m1[0] * u0[0] + m1[1] * u0[1] + m1[2] * u0[2];
-            float t1[3] = {m1[0] - d * u0[0], m1[1] - d * u0[1],
-                           m1[2] - d * u0[2]};
-            float n1 =
-                fmath::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
-            if (n1 > 1e-12f) {
-                float u1[3] = {fmath::div(t1[0], n1), fmath::div(t1[1], n1),
-                               fmath::div(t1[2], n1)};
-                // u2 = u0 x u1 (right-handed -> proper rotation, det +1).
-                float u2[3] = {u0[1] * u1[2] - u0[2] * u1[1],
-                               u0[2] * u1[0] - u0[0] * u1[2],
-                               u0[0] * u1[1] - u0[1] * u1[0]};
-                float Rs[9] = {u0[0], u0[1], u0[2], u1[0], u1[1],
-                               u1[2], u2[0], u2[1], u2[2]};
-                pdrd_mat_to_quat(Rs, q);
-            }
+pdrd_gram_schmidt_seed(const float *M, float *q) {
+    // Gram-Schmidt on the columns m0,m1,m2 of M -> orthonormal seed R_s.
+    float m0[3] = {M[0], M[1], M[2]};
+    float m1[3] = {M[3], M[4], M[5]};
+    float n0 = fmath::sqrt(m0[0] * m0[0] + m0[1] * m0[1] + m0[2] * m0[2]);
+    if (n0 > 1e-12f) {
+        float u0[3] = {fmath::div(m0[0], n0), fmath::div(m0[1], n0),
+                       fmath::div(m0[2], n0)};
+        float d = m1[0] * u0[0] + m1[1] * u0[1] + m1[2] * u0[2];
+        float t1[3] = {m1[0] - d * u0[0], m1[1] - d * u0[1],
+                       m1[2] - d * u0[2]};
+        float n1 =
+            fmath::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+        if (n1 > 1e-12f) {
+            float u1[3] = {fmath::div(t1[0], n1), fmath::div(t1[1], n1),
+                           fmath::div(t1[2], n1)};
+            // u2 = u0 x u1 (right-handed -> proper rotation, det +1).
+            float u2[3] = {u0[1] * u1[2] - u0[2] * u1[1],
+                           u0[2] * u1[0] - u0[0] * u1[2],
+                           u0[0] * u1[1] - u0[1] * u1[0]};
+            float Rs[9] = {u0[0], u0[1], u0[2], u1[0], u1[1],
+                           u1[2], u2[0], u2[1], u2[2]};
+            pdrd_mat_to_quat(Rs, q);
         }
     }
-    // Choose the better finite proper seed for the same Procrustes objective.
-    // GS remains essential at half-turns; identity can be better for an
-    // off-axis anisotropic Gram matrix. Ties retain the original GS seed.
+}
+
+// Mueller's fixed-point polar iteration. The Gram-Schmidt seed handles
+// half-turns. Identity may score higher on a rotated anisotropic rest shape.
+[[seam::host_device_fn]] inline void
+pdrd_polar_quat(const float *M, float *Rout) {
+    float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    pdrd_gram_schmidt_seed(M, q);
     float seedR[9];
     pdrd_quat_to_mat(q, seedR);
     float seed_score = 0.0f;
@@ -267,11 +255,7 @@ pdrd_polar_quat(const float *M,
         // argument" at float_math.hpp:157, which the CRT answers with a modal
         // dialog that freezes the whole process.
         //
-        // A runaway increment means the iteration has broken down, not that the
-        // body really turned that far: the Gram-Schmidt seed already sits close
-        // to the polar factor, so a huge step is the division losing its
-        // denominator. Stopping here keeps the seed's rotation, which is a valid
-        // rotation, instead of snapping the body somewhere arbitrary.
+        // Stop at the current proper rotation when the local update is unbounded.
         constexpr float kMaxIncrement = 1.0f;
         if (!(ang <= kMaxIncrement)) {
             break;
@@ -292,6 +276,59 @@ pdrd_polar_quat(const float *M,
         q[3] = nw * inv;
     }
     pdrd_quat_to_mat(q, Rout);
+}
+
+// M is the cross-covariance, so exact rigid motion gives M = R * rest_gram.
+[[seam::device_fn]] inline void
+pdrd_fit_rotation(const Mat3x3f &covariance, const Mat3x3f &rest_gram_inv, float *rotation) {
+    const Mat3x3f deformation = covariance * rest_gram_inv;
+    float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    pdrd_gram_schmidt_seed(deformation.data(), q);
+    pdrd_quat_to_mat(q, rotation);
+    float difference = 0.0f;
+    for (unsigned i = 0; i < 9u; ++i) {
+        float error = deformation.data()[i] - rotation[i];
+        difference += error * error;
+    }
+    // An already rigid iterate needs only re-orthonormalization.
+    if (difference <= 1e-10f) return;
+
+    // A contact-limited iterate may be sheared. Its least-squares rotation
+    // is the proper polar factor of M, with the original vertex weighting.
+    float scale = 0.0f;
+    for (unsigned i = 0; i < 9u; ++i) {
+        scale = fmath::max(scale, fmath::abs(covariance.data()[i]));
+    }
+    if (scale > 0.0f && scale <= 3.402823466e+38f) {
+        Mat3x3f normalized, u, vt;
+        Vec3f sigma;
+        for (unsigned i = 0; i < 9u; ++i) normalized.data()[i] = covariance.data()[i] / scale;
+        svd3x3_rv(normalized, u, sigma, vt);
+        // Singular values are ordered smallest first. At rank one keep
+        // the resolved direction and choose a perpendicular for the free
+        // twist. At rank two the resolved pair fixes a unique rotation.
+        if (sigma[2] > 0.0f) {
+            if (sigma[1] <= 2e-6f * sigma[2]) {
+                const Vec3f axis = u.col(2);
+                const Vec3f helper = fmath::abs(axis[0]) < 0.9f
+                    ? Vec3f(1.0f, 0.0f, 0.0f) : Vec3f(0.0f, 1.0f, 0.0f);
+                const Vec3f second = axis.cross(helper).normalized();
+                for (unsigned r = 0; r < 3u; ++r) u(r, 1) = second[r];
+            }
+            if (fmath::abs(sigma[0]) <= 2e-6f * sigma[2]) {
+                Vec3f first = u.col(1).cross(u.col(2));
+                if (vt.determinant() < 0.0f) first = -first;
+                for (unsigned r = 0; r < 3u; ++r) u(r, 0) = first[r];
+            }
+            const Mat3x3f fitted = u * vt;
+            if (fmath::abs(fitted.determinant() - 1.0f) < 1e-3f) {
+                for (unsigned i = 0; i < 9u; ++i) rotation[i] = fitted.data()[i];
+                return;
+            }
+        }
+    }
+    // Preserve the previous proper seed for an unresolved orientation.
+    pdrd_polar_quat(covariance.data(), rotation);
 }
 
 // ------------------------------------------------------------------ SO(3) math
@@ -997,9 +1034,9 @@ pdrd_rigid_anchor(const PdrdRigidState &s) {
     }
     const float inverse_count = 1.0f / float(bp.vertex_count);
     const Vec3f anchor = positions[vert_list[bp.vertex_start]];
-    float covariance[9];
+    Mat3x3f covariance;
     for (unsigned e = 0; e < 9u; ++e) {
-        covariance[e] = scratch[12u * b + 3u + e];
+        covariance.data()[e] = scratch[12u * b + 3u + e];
     }
     s.anchor[0] = anchor[0];
     s.anchor[1] = anchor[1];
@@ -1007,7 +1044,7 @@ pdrd_rigid_anchor(const PdrdRigidState &s) {
     s.x[0] = scratch[12u * b + 0u] * inverse_count;
     s.x[1] = scratch[12u * b + 1u] * inverse_count;
     s.x[2] = scratch[12u * b + 2u] * inverse_count;
-    pdrd_polar_quat(covariance, s.R);
+    pdrd_fit_rotation(covariance, bp.rest_gram_inv, s.R);
     // Iref = m (tr(Sbar) I - Sbar). SMat is column-major, which is the order
     // PdrdRigidState::Iref declares, so the copy is a straight run.
     const Mat3x3f rest_gram = bp.rest_gram_inv.inverse();
