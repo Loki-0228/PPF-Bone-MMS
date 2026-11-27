@@ -257,7 +257,26 @@ pdrd_polar_quat(const float *M,
         if (ang < 1e-9f) {
             break;
         }
-        // A polar-decomposition increment, so `ang` is small and bounded.
+        // `ang` IS NOT BOUNDED, whatever the comment here used to say. The
+        // denominator is |od| + 1e-9, and od -- the summed dot product between
+        // the running rotation and the covariance -- goes to zero near a
+        // half-turn, which is the antipodal singularity this file discusses
+        // above. Then ang = |on| / 1e-9 can be arbitrarily large, and feeding it
+        // to the bounded intrinsics trips their assert: measured on a box
+        // tipping about an edge, "fmath::sin_bounded called with an unbounded
+        // argument" at float_math.hpp:157, which the CRT answers with a modal
+        // dialog that freezes the whole process.
+        //
+        // A runaway increment means the iteration has broken down, not that the
+        // body really turned that far: the Gram-Schmidt seed already sits close
+        // to the polar factor, so a huge step is the division losing its
+        // denominator. Stopping here keeps the seed's rotation, which is a valid
+        // rotation, instead of snapping the body somewhere arbitrary.
+        constexpr float kMaxIncrement = 1.0f;
+        if (!(ang <= kMaxIncrement)) {
+            break;
+        }
+        // A polar-decomposition increment, now actually small and bounded.
         float s = fmath::div(fmath::sin_bounded(0.5f * ang), ang);
         float dq[4] = {s * w0, s * w1, s * w2, fmath::cos_bounded(0.5f * ang)};
         // q <- dq * q  (quaternion product), then renormalize.
