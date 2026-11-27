@@ -249,7 +249,12 @@ fn step_native(
         }
         let slot = unsafe { &mut *output.outputs.add(index) };
         slot.position = position;
-        slot.quaternion = [1.0, 0.0, 0.0, 0.0];
+        // The body's actual orientation. This used to be a constant identity,
+        // so every dynamic body stayed axis-aligned however the solver turned it.
+        slot.quaternion = native
+            .session
+            .body_rotation(index)
+            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
         slot.linear_velocity = [0.0; 3];
         slot.angular_velocity = [0.0; 3];
         slot.contacts = 0;

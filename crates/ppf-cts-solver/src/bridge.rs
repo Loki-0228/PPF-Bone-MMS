@@ -472,6 +472,118 @@ impl BridgeSession {
         self.override_body_velocity(body, velocity, dt)
     }
 
+    /// Best-fit rigid rotation of one body, as a (w, x, y, z) quaternion.
+    ///
+    /// The bridge reported a constant identity here, so every dynamic body stayed
+    /// axis-aligned in the host no matter what the solver did with it. The fit is
+    /// Horn's method: build the 4x4 symmetric matrix from the rest/current
+    /// cross-covariance and take its dominant eigenvector by power iteration,
+    /// which converges in a few rounds for a well-conditioned covariance and
+    /// needs no SVD.
+    pub fn body_rotation(&self, body: usize) -> Result<[f32; 4], String> {
+        let &(start, count) = self
+            .ranges
+            .get(body)
+            .ok_or_else(|| format!("body {body} is out of range"))?;
+        if count < 4 {
+            return Ok([1.0, 0.0, 0.0, 0.0]);
+        }
+        let vertices = self.vertices();
+        let rest = self.scene.pdrd_rest_centered();
+        if std::env::var_os("PPF_BRIDGE_ROT_DIAG").is_some() && body == 0 {
+            eprintln!(
+                "ROT_DIAG body={body} start={start} count={count} rest_len={} verts={}",
+                rest.len(),
+                vertices.ncols()
+            );
+        }
+        if rest.len() < 3 * (start + count) {
+            return Err(format!("body {body} has no rest shape in the session"));
+        }
+        let mut current_centroid = [0.0f64; 3];
+        for column in start..start + count {
+            for axis in 0..3 {
+                current_centroid[axis] += vertices[(axis, column)] as f64;
+            }
+        }
+        for value in &mut current_centroid {
+            *value /= count as f64;
+        }
+        // Cross-covariance between the rest shape and the current vertices, both
+        // taken about their own centroid. The rest shape is already centered.
+        let mut covariance = [[0.0f64; 3]; 3];
+        for column in start..start + count {
+            let r = [
+                rest[3 * column] as f64,
+                rest[3 * column + 1] as f64,
+                rest[3 * column + 2] as f64,
+            ];
+            let c = [
+                vertices[(0, column)] as f64 - current_centroid[0],
+                vertices[(1, column)] as f64 - current_centroid[1],
+                vertices[(2, column)] as f64 - current_centroid[2],
+            ];
+            // S[row][col] = sum(rest[row] * current[col]), the orientation Horn's
+            // matrix expects: it recovers the rotation that takes the rest shape
+            // onto the current one, not its inverse.
+            for row in 0..3 {
+                for column_axis in 0..3 {
+                    covariance[row][column_axis] += r[row] * c[column_axis];
+                }
+            }
+        }
+        let s = [
+            [covariance[0][0], covariance[0][1], covariance[0][2]],
+            [covariance[1][0], covariance[1][1], covariance[1][2]],
+            [covariance[2][0], covariance[2][1], covariance[2][2]],
+        ];
+        let (sxx, sxy, sxz) = (s[0][0], s[0][1], s[0][2]);
+        let (syx, syy, syz) = (s[1][0], s[1][1], s[1][2]);
+        let (szx, szy, szz) = (s[2][0], s[2][1], s[2][2]);
+        let trace = sxx + syy + szz;
+        let k = [
+            [trace, syz - szy, szx - sxz, sxy - syx],
+            [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+            [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+            [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+        ];
+        let mut v = [0.25f64, 0.25, 0.25, 0.25];
+        for _ in 0..32 {
+            let mut next = [0.0f64; 4];
+            for row in 0..4 {
+                for column_axis in 0..4 {
+                    next[row] += k[row][column_axis] * v[column_axis];
+                }
+            }
+            let norm = (next[0] * next[0] + next[1] * next[1] + next[2] * next[2] + next[3] * next[3])
+                .sqrt();
+            if !(norm > 1e-12) || !norm.is_finite() {
+                return Ok([1.0, 0.0, 0.0, 0.0]);
+            }
+            for value in &mut next {
+                *value /= norm;
+            }
+            let delta: f64 = (0..4).map(|i| (next[i] - v[i]).abs()).fold(0.0, f64::max);
+            v = next;
+            if delta < 1e-12 {
+                break;
+            }
+        }
+        // Horn's eigenvector is (w, x, y, z) already, the order the ABI uses.
+        if !v.iter().all(|value| value.is_finite()) || v[0] < 0.0 {
+            for value in &mut v {
+                *value = -*value;
+            }
+        }
+        if std::env::var_os("PPF_BRIDGE_ROT_DIAG").is_some() && body == 0 {
+            eprintln!(
+                "ROT_DIAG body={body} q=({:.4},{:.4},{:.4},{:.4}) s=({:.4},{:.4},{:.4}/{:.4},{:.4},{:.4}/{:.4},{:.4},{:.4})",
+                v[0], v[1], v[2], v[3], sxx, sxy, sxz, syx, syy, syz, szx, szy, szz
+            );
+        }
+        Ok([v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32])
+    }
+
     /// Advance exactly one native step of dt seconds.
     pub fn step(&mut self, dt: f32) -> Result<(), String> {
         if self.released {

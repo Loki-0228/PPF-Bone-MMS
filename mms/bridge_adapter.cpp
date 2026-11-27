@@ -136,6 +136,12 @@ struct BridgeWorld::Impl {
     // velocity — and a falling body restarts from rest every frame: measured as
     // a constant 0.163 m/s drift, which is exactly one frame of gravity per
     // step, instead of accelerating.
+    // The transform each body was created with. The bridge's rotation readback is
+    // RELATIVE to that frame — its rest shape is stored in world coordinates, so
+    // comparing rest against current returns the turn since creation, identity
+    // at t=0. Composing with this makes the reported pose absolute, which is what
+    // the host expects.
+    std::vector<std::array<float,16>> initial_world;
     std::vector<std::array<float,3>> previous_position;
     // The velocity reported to the host last step. The host echoes it straight
     // back, and forwarding that echo as an override pins the body at a constant
@@ -342,6 +348,8 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         // velocity is measured from.
         d.previous_position.resize(scene.bodyCount);
         d.previous_position[i]={st.world[12],st.world[13],st.world[14]};
+        d.initial_world.resize(scene.bodyCount);
+        std::memcpy(d.initial_world[i].data(),st.world,sizeof(st.world));
         if(std::getenv("MMS_PPF_DIAG_POSE")){
             std::fprintf(stderr,"MMS_CREATE body=%u wc=(%.4f,%.4f,%.4f) invT=(%.4f,%.4f,%.4f) invRow1=(%.3f,%.3f,%.3f) cl=(%.4f,%.4f,%.4f)\n",
                 i,double(worldCentroid[0]),double(worldCentroid[1]),double(worldCentroid[2]),
@@ -671,15 +679,28 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
         }else{
             // The bridge reports every body as (centroid, rotation). The host frame
             // is the authored origin, so subtract the rotated body-local centroid.
-            float world[16];MatrixFromPose(out[i].position,out[i].quaternion,world);
+            float delta[16];MatrixFromPose(out[i].position,out[i].quaternion,delta);
+            // Absolute rotation = the created frame's rotation times the turn the
+            // bridge reports, which is relative to it.
+            const float* initial=impl_->initial_world[i].data();
+            float world[16];
+            for(int column=0;column<3;++column)
+                for(int row=0;row<3;++row){
+                    float sum=0.f;
+                    for(int k=0;k<3;++k)sum+=initial[4*k+row]*delta[4*column+k];
+                    world[4*column+row]=sum;
+                }
+            world[3]=world[7]=world[11]=0.f;world[15]=1.f;
             // Rotate the body-local centroid, WITHOUT the matrix translation:
-            // the world matrix already holds the centroid position, and adding
-            // it in again here is what made every dynamic body report zero.
+            // the world matrix carries the centroid position, and adding it in
+            // again here is what made every dynamic body report zero.
             const float* local=impl_->centroid_local[i].data();
             float offset[3];
             for(int row=0;row<3;++row)
                 offset[row]=world[row]*local[0]+world[4+row]*local[1]+world[8+row]*local[2];
-            world[12]-=offset[0];world[13]-=offset[1];world[14]-=offset[2];
+            world[12]=out[i].position[0]-offset[0];
+            world[13]=out[i].position[1]-offset[1];
+            world[14]=out[i].position[2]-offset[2];
             if(std::getenv("MMS_PPF_DIAG_POSE")){
                 std::fprintf(stderr,"MMS_POSE body=%u pos=(%.4f,%.4f,%.4f) cl=(%.4f,%.4f,%.4f) off=(%.4f,%.4f,%.4f) out=(%.4f,%.4f,%.4f)\n",
                     i,double(out[i].position[0]),double(out[i].position[1]),double(out[i].position[2]),

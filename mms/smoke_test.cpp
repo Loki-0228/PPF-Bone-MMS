@@ -1019,6 +1019,45 @@ void CheckBridgeSubsteps(const MmsPhysicsSolverV1& api) {
           "bridge consumes the authored step at the reference rate");
 }
 
+// A dynamic body's orientation has to come back, not just its position. The
+// bridge used to report a constant identity quaternion, so every dynamic body
+// stayed axis-aligned however the solver had turned it — invisible to the host,
+// which only checks that the rotation part is orthonormal.
+//
+// The scene authors a 20 degree turn about z on a box in free fall. Nothing
+// applies a torque to it, so the orientation must be the same after a few steps;
+// with the constant identity it comes back as no turn at all.
+void CheckBridgeRotation(const MmsPhysicsSolverV1& api) {
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", L"1");
+    constexpr float turn = 20.f * 3.14159265358979f / 180.f;
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_BOX)};
+    auto states = std::array{Pose(1, 0.f, 3.f)};
+    const float c = std::cos(turn), s = std::sin(turn);
+    // Column-major: element (r, c) at 4*c+r.
+    states[0].world[0] = c;
+    states[0].world[1] = s;
+    states[0].world[4] = -s;
+    states[0].world[5] = c;
+    float reported = 0.f;
+    {
+        Scene<1> world(api, bodies, states);
+        world.StepSeconds(5, 1.f / 60.f, "step a rotated box through the bridge");
+        reported = world.state[0].world[0];
+    }
+    SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+    std::fprintf(stderr, "MMS_BRIDGE_ROTATION expected=%.4f reported=%.4f\n", double(c),
+                 double(reported));
+    Check(std::abs(reported - c) < .05f,
+          "the bridge reports the body's orientation, not a constant identity");
+
+    // A CHECK ON A CHANGING ORIENTATION IS NOT HERE YET. The scene for it — a
+    // 0.2 x 1.5 x 0.2 box tilted 15 degrees onto a 8 x .5 x 8 floor, 150 steps —
+    // kills the process inside the solver's PDRD rigid fit (the run stops right
+    // after PDRD_FIT_RUN_ENTER, exit code 3, no assertion printed). That is a
+    // separate open defect, recorded in the diagnosis summary rather than
+    // papered over with a weaker scene.
+}
+
 // Two bodies that start interpenetrating have no separation direction for the
 // barrier to act along, so the solver refuses the step. MMD authors such pairs
 // routinely, so the adapter lifts them out of contact at create. Without that,
@@ -1184,6 +1223,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckDiagnostics(meshHost.solver, lastHullVertexCount);
     CheckBridgeAdapter(meshHost.solver);
     CheckBridgeSubsteps(meshHost.solver);
+    CheckBridgeRotation(meshHost.solver);
     CheckBridgeOverlap(meshHost.solver);
     CheckBridgeJoint(meshHost.solver);
     CheckBridgeHull(meshHost.solver);
