@@ -392,8 +392,10 @@ impl Reduction<'_> {
             return Ok(());
         }
         let floats = 12 * bodies;
-        let _caller = std::panic::Location::caller();
-        eprintln!("PDRD_FIT_ENTER bodies={} body_vertices={} floats={} zero_len={} caller={}:{}", bodies, body_vertices, floats, zero.len(), _caller.file(), _caller.line());
+        if std::env::var_os("PPF_BRIDGE_DEBUG").is_some() {
+            let _caller = std::panic::Location::caller();
+            eprintln!("PDRD_FIT_ENTER bodies={} body_vertices={} floats={} zero_len={} caller={}:{}", bodies, body_vertices, floats, zero.len(), _caller.file(), _caller.line());
+        }
         debug_assert!(zero.len() >= floats);
 
         let centroid = PdrdFitCentroidRowArgs {
@@ -434,20 +436,27 @@ impl Reduction<'_> {
             count: bodies as u32,
             seam_arena_count: 0,
         };
-        eprintln!("PDRD_FIT_RUN_ENTER");
-        eprintln!("PDRD_FIT_RUN_ENTER");
+        // Hot-path diagnostics are off unless PPF_BRIDGE_DEBUG is set: these ran on
+        // every step of every scene, which is noise in a shipped plugin and hides
+        // the lines that matter when something does go wrong.
+        if std::env::var_os("PPF_BRIDGE_DEBUG").is_some() {
+            eprintln!("PDRD_FIT_RUN_ENTER");
+        }
         device.run("pdrd.fit", |encoder| {
             ppf_cts_compute::encode_zero(encoder, scratch, floats * std::mem::size_of::<f32>())?;
             encoder.elements(&centroid, body_vertices)?;
             encoder.elements(&covariance, body_vertices)?;
             encoder.elements(&finish, bodies as u32)
         })?;
-        eprintln!("PDRD_FIT_RUN_OK");
+        if std::env::var_os("PPF_BRIDGE_DEBUG").is_some() {
+            eprintln!("PDRD_FIT_RUN_OK");
+        }
         // Only the explicitly selected continuous bodies need an accurate
         // common fit. Legacy-only scenes return without any readback or write.
         let mask=&self.staged.continuous_fit_mask;
-        eprintln!("PDRD_FIT_MASK len={} selected={}", mask.len(), mask.iter().filter(|v|**v).count());
-        eprintln!("PDRD_FIT_MASK len={} selected={}", mask.len(), mask.iter().filter(|v|**v).count());
+        if std::env::var_os("PPF_BRIDGE_DEBUG").is_some() {
+            eprintln!("PDRD_FIT_MASK len={} selected={}", mask.len(), mask.iter().filter(|v|**v).count());
+        }
         if !mask.is_empty() {
             if mask.len()!=bodies {return Err(Fault::Platform{call:"continuous rigid fit",detail:"selected body count mismatch".into()});}
             if mask.iter().any(|v|*v) {

@@ -1354,7 +1354,10 @@ pub unsafe fn begin_step<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
         return Err(super::scene::Fatal::invariant(format!(
             "BRIDGE_JOINT_REFERENCE_UNBOUND: reference handle {:?} cannot hold {} PDRD bodies", reference, state.rigid.n_bodies)));
     }
-    eprintln!("FIT_BEGIN dt={} bodies={} nrow={} verts={} rest={}", dt, state.rigid.n_bodies, state.rigid.nrow, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
+    let bridge_debug = std::env::var_os("PPF_BRIDGE_DEBUG").is_some();
+    if bridge_debug {
+        eprintln!("FIT_BEGIN dt={} bodies={} nrow={} verts={} rest={}", dt, state.rigid.n_bodies, state.rigid.nrow, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
+    }
     if !dt.is_finite() || dt<=0.0 {
         return Err(super::scene::Fatal::invariant(format!(
             "solver driver: dt must be finite and positive for the joint step, but is {dt}")));
@@ -1364,13 +1367,19 @@ pub unsafe fn begin_step<D:Device>(device:&mut D,data:&crate::data::DataSet,stat
         let body_prop=state.rigid_staged.body_prop.handle();
         let rest=state.rigid_staged.rest_centered.handle();
             for (i, bp) in data.prop.pdrd_body.as_slice().iter().enumerate() {
-                eprintln!("FIT_BODY_ROW b={} start={} count={} volume={} gram0={:?} mass={}", i, bp.vertex_start, bp.vertex_count, bp.volume, bp.rest_gram_inv, bp.mass_per_vertex);
+                if bridge_debug {
+                    eprintln!("FIT_BODY_ROW b={} start={} count={} volume={} gram0={:?} mass={}", i, bp.vertex_start, bp.vertex_count, bp.volume, bp.rest_gram_inv, bp.mass_per_vertex);
+                }
             }
-            eprintln!("JOINTS_FIT_ENTER bodies={} nrow={} dim={} vert_list={} rest_centered={}", state.rigid.n_bodies, state.rigid.nrow, state.rigid.dim, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
+            if bridge_debug {
+                eprintln!("JOINTS_FIT_ENTER bodies={} nrow={} dim={} vert_list={} rest_centered={}", state.rigid.n_bodies, state.rigid.nrow, state.rigid.dim, data.pdrd_vert_list.size, data.pdrd_rest_centered.size);
+            }
         let mut reduction=super::pdrd::Reduction { map:&state.rigid,staged:&mut state.rigid_staged };
         eprintln!("RIGID_FIT_CALL");
         reduction.fit(device,vert_list,state.prop_vertex.handle(),body_prop,rest,state.positions.handle(),state.rigid_fit_scratch.handle(),state.joints.reference.handle(),data.pdrd_vert_list.size,&state.pcg_rigid.zero)?;
-        eprintln!("FIT_OK");
+        if bridge_debug {
+            eprintln!("FIT_OK");
+        }
     }
     // This fit is both the current and reference pose at substep start.
     // `rigid_state` is not fitted until the Newton loop and may be uninitialized

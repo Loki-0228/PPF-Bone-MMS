@@ -1108,7 +1108,9 @@ impl Scene {
                 0.0, 0.0, 0.0, // joint_pin
             ]);
             let row_start = vertex_start;
-            eprintln!("BRIDGE_PDRD_ROW body={} start={} count={} volume={} centroid=({},{},{}) mass={} gram_finite={} first_index={} last_index={}", body_id, row_start, count, volume, centroid.x, centroid.y, centroid.z, mass_per_vertex, inv.iter().all(|v| v.is_finite()), pdrd_index.get(row_start).copied().unwrap_or(0), pdrd_index.get(row_start + count - 1).copied().unwrap_or(0));
+            if std::env::var_os("PPF_BRIDGE_DEBUG").is_some() {
+                eprintln!("BRIDGE_PDRD_ROW body={} start={} count={} volume={} centroid=({},{},{}) mass={} gram_finite={} first_index={} last_index={}", body_id, row_start, count, volume, centroid.x, centroid.y, centroid.z, mass_per_vertex, inv.iter().all(|v| v.is_finite()), pdrd_index.get(row_start).copied().unwrap_or(0), pdrd_index.get(row_start + count - 1).copied().unwrap_or(0));
+            }
             vertex_start += count;
         }
 
