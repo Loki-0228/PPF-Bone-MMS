@@ -15,6 +15,38 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
+/// The solver keeps its asserts live in release builds, and on Windows the CRT
+/// answers a failed assert with a modal dialog -- buttons Abort/Retry/Ignore --
+/// that nobody is there to click. Inside MMD that reads as a hung editor: the
+/// window stops answering, the process burns no CPU, and no log says why.
+///
+/// The dialog comes from THIS module's CRT, not the caller's: the plugin links
+/// the static runtime while this library uses the dynamic one, so a caller that
+/// routes its own asserts to stderr has no effect here. Setting the mode here is
+/// what actually reaches the assert.
+///
+/// An abort that prints its file and expression is strictly better than a box
+/// nobody can see: same failure, visible and non-blocking.
+fn route_crt_asserts_to_stderr() {
+    #[cfg(windows)]
+    {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| unsafe {
+            // _OUT_TO_STDERR = 2
+            set_error_mode(2);
+        });
+    }
+}
+
+#[cfg(windows)]
+unsafe fn set_error_mode(mode: std::ffi::c_int) -> std::ffi::c_int {
+    unsafe extern "C" {
+        fn _set_error_mode(mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    unsafe { _set_error_mode(mode) }
+}
+
 pub const PPF_MMS_STATUS_OK: i32 = 0;
 pub const PPF_MMS_STATUS_INVALID_ARGUMENT: i32 = 1;
 pub const PPF_MMS_STATUS_PANIC: i32 = 2;
@@ -608,6 +640,7 @@ pub unsafe extern "C" fn ppf_mms_create_v2(
     scene: *const PpfMmsSceneDescV2,
     out: *mut *mut PpfMmsBridge,
 ) -> i32 {
+    route_crt_asserts_to_stderr();
     match catch_unwind(AssertUnwindSafe(|| create_v2_impl(scene, out))) {
         Ok(status) => status,
         Err(_) => {

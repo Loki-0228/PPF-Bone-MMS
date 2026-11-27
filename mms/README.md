@@ -278,7 +278,19 @@ CPU_STUCK kernel=pdrd_fit_finish_row_entry seconds=5
 
 所以缺陷落在 `pdrd_fit_finish_row_entry`——刚体拟合的第三趟，按 body 逐个写 `PdrdRigidState`，本场景只有 2 个元素、走串行路径。
 
-再往下就不是无限循环了：卡住时进程 36 个线程、CPU 在 10 秒内**零增长**（1.125 → 1.125），说明它是**阻塞**而不是空转。派发路径里除了看门狗自己没有锁，所以阻塞点在原生 `launch` 或 seam 的 arena 侧，需要调用栈。本机没有可用调试器（`Windows Kits/10/Debuggers/x64` 只有 `dbghelp.dll` 与 `symsrv.dll`），这条缺陷停在「已定位到内核、未定位到语句」。
+再往下不是无限循环，也不是普通阻塞：卡住时进程 36 个线程、CPU 在 10 秒内**零增长**（1.125 → 1.125），主窗口标题是 `Microsoft Visual C++ Runtime Library`。**它停在 CRT 的断言对话框上等人点按钮**，所以在编辑器里表现为「卡死」。把对话框的子控件文本读出来，断言原文是：
+
+```
+Assertion failed!
+Program: ...\PPF-Bone\build\Release\PPFBone\ppf_mms_bridge.dll
+File: D:\MMD-Next\PPF-Bone\crates\ppf-cts-solver\src\kernels/float_math.hpp
+Line: 157
+Expression: fabsf(x) <= float(BOUNDED_LIMIT) && "fmath::sin_bounded called with an unbounded argument"
+```
+
+也就是说：`fmath::sin_bounded` 收到了超过 7 的参数。`pdrd_rigid.kernel.cpp` 里这个调用是极分解的增量角 `0.5 * ang`，而 `ang = |on| / (|od| + 1e-9)`——`od` 是旋转与协方差的点积，在**接近半圈**的反极点附近趋近于零，1e-9 的 epsilon 挡不住，`ang` 可以任意大。同一文件第 187 行的注释正好在讨论这个反极奇点。所以缺陷是「极分解增量角没有夹紧」，不是并发、也不是迭代不收敛。
+
+尝试过两条把断言改道的路子，都没生效，记下来免得别人重试：插件侧 `_set_error_mode(_OUT_TO_STDERR)`、桥接 crate 里同样的 `_set_error_mode`。两次对话框照旧——断言发生在内核 TU 自己的 CRT 实例里，从别的模块设这个模式到不了它。真要压制，得在编译内核的那些 TU 里加静态初始化。派发路径里除了看门狗自己没有锁，所以阻塞点在原生 `launch` 或 seam 的 arena 侧，需要调用栈。本机没有可用调试器（`Windows Kits/10/Debuggers/x64` 只有 `dbghelp.dll` 与 `symsrv.dll`），这条缺陷停在「已定位到内核、未定位到语句」。
 
 两边用各自的引力通道：本地求解器吃每刚体的 force（mass 2 × -9.81 = -19.62），桥接用自己的重力向量。不给本地这条力，它根本不动，对照就失去意义。
 

@@ -2,6 +2,7 @@
 #include "rigid_world.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -381,8 +382,26 @@ void MMS_CALL Destroy(void* user) noexcept { delete static_cast<Plugin*>(user); 
 
 } // namespace
 
+// THE CRT ASSERTION BOX FREEZES THE HOST.
+//
+// The solver keeps its asserts live in release builds on purpose (float_math.hpp
+// says the assert traps a caller that assumed a bound it does not have), so a
+// violated bound ends in the CRT assert path. With the default error mode that
+// path opens a modal dialog -- "Microsoft Visual C++ Runtime Library", buttons
+// Abort/Retry/Ignore -- and the process sits there with zero CPU forever. Inside
+// MMD that is indistinguishable from a hung editor: the window stops answering
+// and there is nothing in any log to say why.
+//
+// Routing the report to stderr turns the same failure into an abort that names
+// its file and expression, which is both visible and non-blocking. It does not
+// make the solver's bound violation go away; it makes the failure honest.
+void RouteCrtAssertsToStderr() noexcept {
+    _set_error_mode(_OUT_TO_STDERR);
+}
+
 extern "C" MmsResult MMS_CALL MMSPluginGetApi(
     uint32_t major, uint32_t minor, uint32_t bytes, MmsPluginApiV1* out) {
+    RouteCrtAssertsToStderr();
     if (!out || bytes < sizeof(*out)) return MMS_E_ARGUMENT;
     if (major != MMS_ABI_MAJOR || minor != MMS_ABI_MINOR) return MMS_E_VERSION;
     *out = {{sizeof(*out), MMS_ABI_MAJOR, MMS_ABI_MINOR}, Create, Start, Event, Stop, Destroy};
