@@ -889,6 +889,42 @@ void CheckMeshHulls(const MmsPhysicsSolverV1& api) {
     if (invalid) api.destroy(api.user, invalid);
 }
 
+// The whole chain the objective is about: the host hands over a point cloud, the
+// plugin builds its collider from it, and the upstream solver runs the scene. The
+// mesh-hull checks elsewhere all run on the local solver, so nothing so far has
+// shown that a dense host cloud survives the trip through the bridge.
+//
+// The cloud is a SPHERE squashed to a fifth of its height, so the collider the
+// plugin builds differs from the analytic sphere the body declares: an ellipsoid
+// resting on a plane stops at half its own height plus the host margin, 0.1 +
+// 0.025 = 0.125, where the untouched sphere primitive would stop at 0.525. A
+// check that used a plain sphere cloud could not tell whether the host cloud
+// reached the solver at all, because both shapes rest at the same height.
+void CheckBridgeMeshHull(const MmsPhysicsSolverV1& api) {
+    auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
+                             Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
+    auto states = std::array{Pose(1), Pose(2, 0.f, 2.f)};
+    states[1].force[1] = -19.62f;
+    std::vector<float> squashed = DenseSphereCloud();
+    for (std::size_t i = 1; i < squashed.size(); i += 3) squashed[i] *= .2f;
+    const HullDefinition dense{1, std::move(squashed)};
+    const auto settle = [&](const char* message, bool bridge) {
+        SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", bridge ? L"1" : nullptr);
+        Scene<2> world(api, bodies, states, std::span<const HullDefinition>(&dense, 1));
+        world.StepSeconds(240, 1.f / 60.f, message);
+        SetEnvironmentVariableW(L"MMS_PPF_BRIDGE", nullptr);
+        return world.state[1].world[13];
+    };
+    const float bridgeHeight = settle("settle a dense host hull through the bridge", true);
+    const float localHeight = settle("settle a dense host hull locally", false);
+    std::fprintf(stderr, "MMS_BRIDGE_HULL bridge=%.4f local=%.4f\n", double(bridgeHeight),
+                 double(localHeight));
+    Check(std::abs(bridgeHeight - .125f) < .06f,
+          "a dense host hull keeps its contact height through the bridge");
+    Check(std::abs(bridgeHeight - localHeight) < .06f,
+          "the bridge and the local solver agree on a dense host hull");
+}
+
 void CheckDenseHullReduction(const MmsPhysicsSolverV1& api, uint32_t (*lastHullVertexCount)()) {
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
         Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
@@ -1465,6 +1501,7 @@ int wmain(int argc, wchar_t** argv) {
           "solver advertises mesh hulls on a 1.5 host");
     CheckMeshHulls(meshHost.solver);
     CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
+    CheckBridgeMeshHull(meshHost.solver);
     CheckDiagnostics(meshHost.solver, lastHullVertexCount);
     CheckBridgeAdapter(meshHost.solver);
     CheckBridgeSubsteps(meshHost.solver);
