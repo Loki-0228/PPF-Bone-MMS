@@ -29,7 +29,7 @@ def main(argv):
     sealed_mode = len(argv) > 1 and argv[1].startswith('--sealed-solver-mode=')
     if sealed_mode:
         solver_mode = argv[1].split('=', 1)[1]
-        if solver_mode not in ('strict', 'animation'):
+        if solver_mode != 'strict':
             raise ValueError('R14_SOLVER_MODE_INVALID')
         argv = [argv[0], *argv[2:]]
     # Generated v2 POSIX commands carry a canonical target frozen at Build.

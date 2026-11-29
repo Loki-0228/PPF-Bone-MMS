@@ -6171,7 +6171,7 @@ unsafe fn solve_rigid_inner<D: Device>(
             };
             static RETAIN_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let retain_scratch = !audit && *RETAIN_SCRATCH.get_or_init(||
-                std::env::var_os("PPF_BODY_FULL_SCRATCH_REUSE").is_some_and(|value| value == "1"));
+                (std::env::var_os("PPF_BODY_FULL_SCRATCH_REUSE").map_or(cfg!(cuda_backend), |value| value == "1")));
             let mut scratch = std::mem::take(&mut rigid.full_body_scratch);
             let result = full_body_native::try_solve(
                 device, op, reduction, joints, roots, rigid, seed_residual, work, err0, tolerance,

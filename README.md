@@ -20,8 +20,8 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 本次更新
 
-- 修复重新捕获骨骼和 Pin 动画时旧求解回放影响采样的问题。面板的 CG 容差直接传给求解器，动画模式仍按会话保存。[Blender 插件 1.0.69](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.69)
-- 新网格、骨骼和混合模拟共用整体相对 L1 收敛判定。修复了部分多 Pin 与求解缩步问题，CUDA 动画模式复用临时缓冲，并省去可证明无结果的零偏移相交检查。旧存档续算沿用原判定。[Windows 求解器 2026.11.29](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.29)
+- 修复重新捕获骨骼和 Pin 动画时旧求解回放影响采样的问题。插件直接传输面板上的 CG 容差，已移除动画模式开关。[Blender 插件 1.0.69](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.69)
+- 新网格、骨骼和混合模拟共用整体相对 L1 收敛判定。修复了部分多 Pin 与求解缩步问题，CUDA 默认复用刚体直接解和矩阵组装缓冲，并省去可证明无结果的零偏移相交检查。CPU 默认关闭这三项。旧动画模式会话请用原版本续算，或重新传输后从头运行。[Windows 求解器 2026.11.29](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.29)
 
 [下载 2026.11.29 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.29.zip)。
 
@@ -43,8 +43,8 @@ Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Li
 
 ### What's new
 
-- Recapturing bone and pin animation now samples the source animation independently of cached simulation playback. Transfer preserves the session's animation mode and numerical CG tolerance. [Blender add-on 1.0.69](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.69)
-- New mesh, skeletal and mixed simulations use a single relative L1 convergence criterion. This release fixes several pin and step-retry cases. CUDA Animation Mode reuses solver buffers and skips intersection checks when a zero offset proves they cannot report a hit. Existing checkpoints retain their original convergence policy. [Windows solver 2026.11.29](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.29)
+- Recapturing bone and pin animation now samples the source animation independently of cached simulation playback. Transfer uses the CG tolerance set in the panel. The Animation Mode switch has been removed. [Blender add-on 1.0.69](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.69)
+- New mesh, skeletal and mixed simulations use a single relative L1 convergence criterion. This release fixes several pin and step-retry cases. CUDA now reuses direct-solve and matrix-assembly buffers and skips provably empty zero-offset intersection checks by default. CPU leaves these three optimizations off. To continue a legacy Animation Mode session, use its previous runtime or transfer again and start a fresh simulation. [Windows solver 2026.11.29](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.29)
 
 [Download the 2026.11.29 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.29.zip).
 

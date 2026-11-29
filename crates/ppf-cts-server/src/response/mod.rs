@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::config::EngineConfig;
 use ppf_cts_core::state::{Build, ServerState, Solver};
-use ppf_cts_formats::files::{session_data_dir, session_dir, COMMAND_BAT};
+use ppf_cts_formats::files::{session_data_dir, session_dir};
 
 fn sealed_mesh_pcg_acceptance(session: &std::path::Path) -> Option<Value> {
     let text = std::fs::read_to_string(session.join("param.toml")).ok()?;
@@ -74,7 +74,23 @@ pub(crate) fn check_legacy_r14_animation_resume(command_path: &std::path::Path, 
     use std::io::{BufRead, BufReader};
 
     let command = std::fs::read_to_string(command_path).map_err(|e| format!("read solver run script: {e}"))?;
-    if !command.contains("_r14_solver_launcher.py") || command.contains(" --sealed-solver-mode=") {
+    let assignments: Vec<_> = command.lines().filter_map(|line|
+        line.strip_prefix("@set \"PPF_ANIMATION_BOUNDED_PROGRESS=")
+            .and_then(|value| value.strip_suffix('"'))).collect();
+    if assignments.len() > 1 || assignments.iter().any(|value| *value != "") {
+        return Err("UNSUPPORTED_SOLVER_MODE: transfer again and start a new run".into());
+    }
+    for tail in command.split("--sealed-solver-mode=").skip(1) {
+        let value = tail.split_whitespace().next().unwrap_or("").trim_matches('"');
+        if value != "strict" {
+            return Err("UNSUPPORTED_SOLVER_MODE: transfer again and start a new run".into());
+        }
+    }
+    let mode = command_solver_mode(&command);
+    if mode == Some("animation") || ((command.contains("PPF_SESSION_SOLVER_MODE=") || command.contains("PPF_ANIMATION_BOUNDED_PROGRESS=") || command.contains("[PPFbone3 trial]")) && mode.is_none()) {
+        return Err("UNSUPPORTED_SOLVER_MODE: transfer again and start a new run".into());
+    }
+    if mode == Some("strict") {
         return Ok(());
     }
     let log = match std::fs::File::open(stdout_path) {
@@ -112,9 +128,7 @@ pub fn build_response(state: &ServerState, config: &EngineConfig) -> Value {
     }
     let state=&effective;
     let mut m = shape::base_map(state, config);
-    if config.solver_mode_v1 {
-        m.insert("solver_mode_v1".into(), json!(true));
-    }
+
     if retained {
         m.insert("resume_block_reason".into(), Value::String("CHECKPOINTS_FROM_PREVIOUS_BUILD".into()));
     }
@@ -138,15 +152,6 @@ pub fn build_response(state: &ServerState, config: &EngineConfig) -> Value {
             }
         }
         m.insert("saved_states".into(), json!(saved));
-        if config.solver_mode_v1 && state.build == Build::Built {
-            // The same per-session launcher that Run and Resume use owns the
-            // mode. In particular R14 includes command.bat in its build seal.
-            if let Some(mode) = std::fs::read_to_string(info_path.join(COMMAND_BAT))
-                .ok().as_deref().and_then(command_solver_mode)
-            {
-                m.insert("solver_mode".into(), json!(mode));
-            }
-        }
         match state.solver {
             Solver::Running | Solver::Saving => {
                 let live = summary::build_live_summary(
@@ -186,6 +191,26 @@ mod tests {
         assert_eq!(command_solver_mode(&legacy.replace("=1", "=")), None);
         assert_eq!(command_solver_mode(&legacy.replace("=1", "=").replace("mode=animation", "mode=strict")), Some("strict"));
         assert_eq!(command_solver_mode("@echo off\npython -I _r14_solver_launcher.py"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn historical_mode_guard_rejects_animation_and_unknown_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir.path().join("command.bat");
+        let log = dir.path().join("stdout.log");
+        for (text, stdout, allowed) in [
+            ("@rem PPF_SESSION_SOLVER_MODE=strict\n", "", true),
+            ("@echo off\n", "", true),
+            ("@rem PPF_SESSION_SOLVER_MODE=animation\n", "", false),
+            ("@rem PPF_SESSION_SOLVER_MODE=unknown\n", "", false),
+            ("@rem PPF_SESSION_SOLVER_MODE=strict\n@rem PPF_SESSION_SOLVER_MODE=animation\n", "", false),
+            ("python -I _r14_solver_launcher.py\n", "[PPFbone3 trial] backend=cuda mode=animation recipe=G-CPU+D2-CUDA\n", false),
+        ] {
+            std::fs::write(&command, text).unwrap();
+            std::fs::write(&log, stdout).unwrap();
+            assert_eq!(check_legacy_r14_animation_resume(&command, &log).is_ok(), allowed, "{text}");
+        }
     }
 
     #[test]

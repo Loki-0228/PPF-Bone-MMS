@@ -77,6 +77,12 @@ pub(super) const MAX_ERROR_DETAIL_BYTES: usize = 8192;
 pub(super) async fn spawn_build_task(engine: &ServerEngine, preserve_output: bool, expected: &BuildContext) {
     let Some((context, cancel, prepared)) = engine.begin_build(expected, || {
         let root = &expected.root;
+        #[cfg(windows)]
+        if preserve_output && ppf_cts_core::datamodel::list_saved_states(&ppf_cts_formats::files::session_output_dir(Path::new(root))).into_iter().any(|frame| frame > 0) {
+            let session = ppf_cts_formats::files::session_dir(Path::new(root));
+            crate::response::check_legacy_r14_animation_resume(&session.join(ppf_cts_formats::files::COMMAND_BAT), &session.join("stdout.log"))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        }
         // Sidecars and output retention belong to the same selection as
         // the command. Finish synchronously before selection can move.
         clear_build_violations(root);
@@ -1036,7 +1042,6 @@ pub struct SolverBuild {
     /// writes the marker, so it states what the bundler believed it copied;
     /// the binary states what it is.
     pub backend: String,
-    pub solver_mode_v1: bool,
 }
 
 /// Resolve [`SolverBuild`] for this process, once, at startup.
@@ -1066,14 +1071,9 @@ pub fn solver_build() -> SolverBuild {
         );
         String::new()
     });
-    let solver_mode_v1 = cfg!(windows)
-        && matches!(backend.as_str(), "cpu" | "cuda")
-        && std::fs::read_to_string(worker.with_file_name("_bone_trial_options.py"))
-            .is_ok_and(|source| source.lines().any(|line| line == "SESSION_SOLVER_MODE_VERSION = 1"));
     SolverBuild {
         target_dir: target.to_string_lossy().into_owned(),
         backend,
-        solver_mode_v1,
     }
 }
 

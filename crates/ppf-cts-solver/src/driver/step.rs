@@ -111,8 +111,6 @@ use super::{assemble, dirichlet, log, pcg};
 
 #[path = "b32_shadow.rs"]
 pub(super) mod b32_shadow;
-#[path = "bounded_animation_progress.rs"]
-mod bounded_animation_progress;
 
 use ppf_cts_compute::{Device, EncoderExt, Fault, Handle};
 
@@ -1411,11 +1409,6 @@ unsafe fn advance_trial_impl<D: Device>(
     let exact_root_final_receipt = exact_root_final_shadow
         || std::env::var_os("PPF_ROOT_EXACT_FINAL_RECEIPT").is_some_and(|value| value == "1");
     let mut exact_root_final_reported = false;
-    let mut bounded_progress = if std::env::var_os("PPF_ANIMATION_BOUNDED_PROGRESS")
-        .is_some_and(|value| value == "1")
-    { bounded_animation_progress::Progress::new(prm.target_toi) } else { None };
-    let bounded_progress_trace = bounded_progress.is_some()
-        && std::env::var_os("PPF_ANIMATION_BOUNDED_PROGRESS_TRACE").is_some_and(|value| value == "1");
     // This witness exists only for this advance and is set only after the
     // final successful root certificate fitted the current eval_x.
     let mut certified_final_fit_step: Option<u32>;
@@ -4108,22 +4101,7 @@ unsafe fn advance_trial_impl<D: Device>(
             );
         }
         let final_ready = progress_ready && (original_boundary_ready || (exact_root_final && exact_boundary_ready));
-        // Delay only the normal final transition away from authored endpoint
-        // and host resampling paths. The extra passes use the existing ordinary
-        // Newton continuation and its existing precommit failure handling.
-        let delay_final = final_ready && original_boundary_ready
-            && !authored_root_plan.lands_on_boundary && !root_plan.lands_on_boundary
-            && kinematics_shortened.is_none() && state.fem_roots.runtime.is_none()
-            && bounded_progress.as_mut().is_some_and(|policy|
-                policy.delay_final(toi_advanced, step, prm.max_newton_steps));
-        if bounded_progress_trace && final_ready {
-            if let Some(policy) = bounded_progress.as_ref().filter(|policy| policy.used() != 0) {
-                let event = if delay_final { "extend" } else { "finalizing" };
-                eprintln!("PPF_ANIMATION_BOUNDED_PROGRESS event={event} step={step} extra={} authored={:.9e} goal={:.9e} toi={:.17e} cap={}",
-                    policy.used(), prm.target_toi, policy.goal(), toi_advanced, prm.max_newton_steps);
-            }
-        }
-        if final_ready && !delay_final {
+        if final_ready {
             final_step = true;
         } else {
             step += 1;

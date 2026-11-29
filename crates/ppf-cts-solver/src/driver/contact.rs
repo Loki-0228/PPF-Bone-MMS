@@ -564,8 +564,7 @@ impl Contact {
             point_query_probe: ContactQueryProbe::default(),
             scan_edge_query: ppf_cts_compute::Buffer::none(),
             scan_vertex_query: ppf_cts_compute::Buffer::none(),
-            zero_offset_scan: std::env::var_os("PPF_INTERSECTION_SKIP_ZERO_OFFSET")
-                .is_some_and(|value| value == "1")
+            zero_offset_scan: (std::env::var_os("PPF_INTERSECTION_SKIP_ZERO_OFFSET").map_or(cfg!(cuda_backend), |value| value == "1"))
                 .then(|| intersection::ZeroOffsetProof::from_scene(data)),
             cx: ReadbackBuffer::default(),
             cy: ReadbackBuffer::default(),

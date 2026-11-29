@@ -1236,15 +1236,6 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
         "group": group_params,
         "pin_config": pin_config,
     }
-    from ..facade import communicator
-    mode_response = communicator._runner.current_mode_response()
-    from ..state import Phase
-    if state.animation_mode and communicator._engine.state.phase == Phase.ONLINE and not mode_response:
-        from ...i18n import pgettext_iface
-        raise ValueError(pgettext_iface("Waiting for solver mode capability from the current connection"))
-    mode_supported = mode_response.get("solver_mode_v1") is True
-    if mode_supported:
-        result["solver_mode"] = "animation" if state.animation_mode else "strict"
     if cross_stitch:
         result["cross_stitch"] = cross_stitch
     if dyn_param:

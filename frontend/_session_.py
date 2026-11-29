@@ -668,6 +668,9 @@ class FixedSession:
 
                 session.start(blocking=True)
         """
+        if self._cmd_path and platform.system() == "Windows":
+            from ._bone_trial_options import validate_preserved_mode
+            validate_preserved_mode(self._cmd_path, "strict")
         from ._build_contract_ import verify_session
         self._build_contract = verify_session(self.fixed_scene, self.info.path)
         if target_frame is not None and self._build_contract is not None:

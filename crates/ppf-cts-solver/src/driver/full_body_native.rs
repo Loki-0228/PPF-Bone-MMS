@@ -349,7 +349,7 @@ pub(super) unsafe fn try_solve<D: Device>(
 
     static RETAIN_CAPTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let retain_capture = retain_scratch && *RETAIN_CAPTURE.get_or_init(|| {
-        std::env::var_os("PPF_BODY_FULL_CAPTURE_SCRATCH_REUSE").is_some_and(|value| value == "1")
+        (std::env::var_os("PPF_BODY_FULL_CAPTURE_SCRATCH_REUSE").map_or(cfg!(cuda_backend), |value| value == "1"))
     });
     let mut attempt = |device: &mut D,
                        borrowed: Option<&full_body_factor::Factor>,
