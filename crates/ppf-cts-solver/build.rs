@@ -293,7 +293,7 @@ fn metal_unavailable_reason() -> Option<String> {
 /// toolkit, it fails to compile. Whether anything ELSE here breaks on 13 is
 /// unmeasured, since every host and every CI leg builds with 12.8. This
 /// constant is the only place the pin is written down.
-const REQUIRED_CUDA_RELEASE: &str = "release 12.8";
+const SUPPORTED_CUDA_RELEASES: &[&str] = &["release 12.8", "release 12.9", "release 13.0"];
 
 /// Fail before `make` runs if the toolkit is not [`REQUIRED_CUDA_RELEASE`].
 ///
@@ -341,36 +341,29 @@ fn require_cuda_12_8(cpp_dir: &str, kernel_root: &Path) {
         Ok(o) if o.status.success() => o,
         Ok(o) => panic!(
             "build.rs: `{nvcc} --version` failed with status {}.\n\
-             The solver needs CUDA {REQUIRED_CUDA_RELEASE}.",
+             The solver needs a supported CUDA toolkit ({SUPPORTED_CUDA_RELEASES:?}).",
             o.status
         ),
         Err(e) => panic!(
             "build.rs: cannot run `{nvcc} --version`: {e}.\n\
-             The solver compiles through that exact path, so it must be a CUDA \
-             {REQUIRED_CUDA_RELEASE} toolkit."
+             The solver compiles through that exact path, so it must be a supported \
+             CUDA toolkit ({SUPPORTED_CUDA_RELEASES:?})."
         ),
     };
 
     let banner = String::from_utf8_lossy(&out.stdout);
-    if !banner.contains(REQUIRED_CUDA_RELEASE) {
+    if !SUPPORTED_CUDA_RELEASES.iter().any(|rel| banner.contains(rel)) {
         let found = banner
             .lines()
             .find(|l| l.contains("release "))
             .unwrap_or("unknown")
             .trim();
         panic!(
-            "build.rs: wrong CUDA toolkit.\n\
-             \x20 required : {REQUIRED_CUDA_RELEASE}\n\
+            "build.rs: unsupported CUDA toolkit.\n\
+             \x20 supported: {SUPPORTED_CUDA_RELEASES:?}\n\
              \x20 found    : {found}\n\
              \x20 via      : {nvcc}\n\
-             The CUDA backend reads cudaDeviceProp::kernelExecTimeoutEnabled, which \
-             CUDA 13 removed, so this would fail to compile.\n\
-             On an AWS Deep Learning AMI several toolkits are installed at once \
-             and /usr/local/cuda points at the newest by default; repoint that \
-             symlink at /usr/local/cuda-12.8 (see the CUDA pin in \
-             .github/workflows/template/aws-template.yml), or export \
-             PPF_CUDA_ROOT naming a 12.8 toolkit root, which is how \
-             build-linux-native/build.sh selects the toolkit it provisions."
+             Export PPF_CUDA_ROOT naming a supported CUDA 12.8/12.9/13.0 toolkit root."
         );
     }
 }
@@ -5501,7 +5494,12 @@ mod arch_guard {
     /// rather than drift. Any failure is fatal, for the reason the manifest
     /// gives: proceeding on an empty list checks nothing and reports a pass.
     fn manifest_arches(cpp_dir: &str) -> Vec<u32> {
-        let manifest = Path::new(cpp_dir).join("cuda_arch.txt");
+        println!("cargo:rerun-if-env-changed=PPF_CUDA_ARCH_FILE");
+        let manifest = match std::env::var("PPF_CUDA_ARCH_FILE") {
+            Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+            _ => Path::new(cpp_dir).join("cuda_arch.txt"),
+        };
+        println!("cargo:rerun-if-changed={}", manifest.display());
         let text = std::fs::read_to_string(&manifest).unwrap_or_else(|e| {
             panic!("cannot read {}: {e}", manifest.display())
         });

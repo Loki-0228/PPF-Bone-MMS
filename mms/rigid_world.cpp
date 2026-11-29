@@ -696,23 +696,17 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
     if (!out) return MMS_E_ARGUMENT;
     *out = nullptr;
     if (!scene || scene->h.size < sizeof(*scene)) return MMS_E_ARGUMENT;
-    if (scene->h.major != 1 || scene->h.minor > 1) return MMS_E_VERSION;
-    const bool meshScene = scene->h.minor >= 1;
-    if (meshScene && scene->h.size < sizeof(MmsPhysicsSceneV1_1)) return MMS_E_ARGUMENT;
+    if (scene->h.major != 1 || scene->h.minor != 0) return MMS_E_VERSION;
     if (scene->bodyCount > std::numeric_limits<int>::max() ||
         (scene->bodyCount && (!scene->bodies || !scene->initialStates)) ||
         (scene->jointCount && !scene->joints)) return MMS_E_ARGUMENT;
     try {
-        // Optional service-1.5 hull list. The first entry for a body wins and
-        // later duplicates are ignored; the host owns the point arrays for this
-        // call only and the collision proxies copy what they need.
         std::vector<BodyHull> hulls(scene->bodyCount);
-        if (meshScene) {
-            const auto& mesh = *reinterpret_cast<const MmsPhysicsSceneV1_1*>(scene);
-            if (mesh.hullCount && !mesh.hulls) return MMS_E_ARGUMENT;
+        if (scene->hullCount) {
+            if (!scene->hulls) return MMS_E_ARGUMENT;
             std::vector<bool> assigned(scene->bodyCount, false);
-            for (uint32_t i = 0; i < mesh.hullCount; ++i) {
-                const auto& entry = mesh.hulls[i];
+            for (uint32_t i = 0; i < scene->hullCount; ++i) {
+                const auto& entry = scene->hulls[i];
                 if (entry.bodyIndex >= scene->bodyCount || entry.pointCount > maxHullPoints ||
                     (entry.pointCount && !entry.points)) return MMS_E_ARGUMENT;
                 if (assigned[entry.bodyIndex]) continue;
@@ -742,14 +736,20 @@ MmsResult MMS_CALL CreateWorld(void* user, const MmsPhysicsSceneV1* scene, MmsPh
             const unsigned maxSubsteps = user
                 ? std::clamp(static_cast<const EngineSettings*>(user)->maxSubsteps, 1u, defaultMaxSubsteps)
                 : defaultMaxSubsteps;
+            bool useCuda = engine && engine->computeDevice == EngineSettings::ComputeDevice::cuda;
+            wchar_t devBuf[16]{};
+            if (GetEnvironmentVariableW(L"MMS_PPF_DEVICE", devBuf, static_cast<DWORD>(std::size(devBuf))) > 0) {
+                if (_wcsicmp(devBuf, L"cuda") == 0) useCuda = true;
+                else if (_wcsicmp(devBuf, L"cpu") == 0) useCuda = false;
+            }
             if (auto* bridge = BridgeWorld::Create(*scene,
-                    meshScene ? reinterpret_cast<const MmsPhysicsSceneV1_1*>(scene) : nullptr,
-                    maxSubsteps, why)) {
+                    scene->hullCount ? scene : nullptr,
+                    maxSubsteps, why, useCuda)) {
                 auto* slot = new WorldSlot;
                 slot->bridge = bridge;
                 *out = reinterpret_cast<MmsPhysicsWorld>(slot);
-                std::fprintf(stderr, "MMS_PPF_BRIDGE active: bodies=%u joints=%u\n",
-                             scene->bodyCount, scene->jointCount);
+                std::fprintf(stderr, "MMS_PPF_BRIDGE active: device=%s bodies=%u joints=%u\n",
+                             useCuda ? "cuda" : "cpu", scene->bodyCount, scene->jointCount);
                 return MMS_OK;
             }
             const std::string trace = "MMS_PPF_BRIDGE fallback: " + why + "\n";

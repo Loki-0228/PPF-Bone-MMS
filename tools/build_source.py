@@ -35,6 +35,8 @@ def require_cuda_guard_tools(env):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cuda-root',type=Path)
+    parser.add_argument('--cuda-profile',choices=('auto','cu12','cu13'),default='auto',
+                        help='Sparse CUDA target profile: cu12 (sm_61..120), cu13 (sm_75..120), or auto from nvcc release')
     parser.add_argument('--rocm-root',type=Path)
     parser.add_argument('--backend',choices=('auto','cpu','cuda','metal','rocm'),default='auto')
     parser.add_argument('--python',type=Path,default=Path(sys.executable))
@@ -86,7 +88,9 @@ def main():
     if cuda is not None and backend=='cuda':
         cuda=cuda.resolve(strict=not args.print_commands)
         env['CUDA_PATH']=str(cuda);env['PPF_CUDA_ROOT']=str(cuda)
-        env['PATH']=str(cuda/'bin')+os.pathsep+env['PATH']
+        cuda_bins=[str(cuda/'bin')]
+        if (cuda/'bin/x64').is_dir():cuda_bins.insert(0,str(cuda/'bin/x64'))
+        env['PATH']=os.pathsep.join(cuda_bins)+os.pathsep+env['PATH']
     if backend=='cuda' and args.phase in ('all','rust') and not args.print_commands:
         require_cuda_guard_tools(env)
         env['PPF_FORMAL_CUDA_GUARD']='1'
@@ -101,12 +105,24 @@ def main():
     if windows and backend=='cuda' and args.phase in ('all','backend'):
         if not args.print_commands and not shutil.which('cl.exe',path=env['PATH']):
             raise SystemExit('Open a Visual Studio x64 developer console before running this command.')
-        if cuda is None:raise SystemExit('Name CUDA 12.8 with --cuda-root or CUDA_PATH.')
+        if cuda is None:raise SystemExit('Name a supported CUDA toolkit (12.8/12.9/13.0) with --cuda-root or CUDA_PATH.')
         nvcc=cuda/'bin/nvcc.exe'
+        if not nvcc.is_file() and (cuda/'bin/x64/nvcc.exe').is_file():
+            nvcc=cuda/'bin/x64/nvcc.exe'
+        cuda_profile=args.cuda_profile
         if not args.print_commands:
             version=subprocess.check_output([str(nvcc),'--version'],env=env,text=True,errors='replace')
-            if 'release 12.8,' not in version:raise SystemExit('This source requires CUDA 12.8; selected compiler: '+version)
+            supported=('release 12.8,','release 12.9,','release 13.0,')
+            if not any(tag in version for tag in supported):
+                raise SystemExit('This source supports CUDA 12.8/12.9/13.0; selected compiler: '+version)
+            if cuda_profile=='auto':
+                cuda_profile='cu13' if 'release 13.' in version else 'cu12'
+        elif cuda_profile=='auto':
+            cuda_profile='cu12'
         cpp=ROOT/'crates/ppf-cts-compute/cuda'
+        arch_file=cpp/('cuda_arch_cu13.txt' if cuda_profile=='cu13' else 'cuda_arch.txt')
+        env['PPF_CUDA_ARCH_FILE']=str(arch_file)
+        print('CUDA_PROFILE',cuda_profile,'ARCH_FILE',arch_file,flush=True)
         output=cpp/'build'
         env.update(BUILD_WIN=str(ROOT/'build-win-native'),SRC_DIR=str(ROOT),CPP_DIR=str(cpp),
                    KERNEL_DIR=str(ROOT/'crates/ppf-cts-solver/src/kernels'),

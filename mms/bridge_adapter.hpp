@@ -18,15 +18,23 @@ inline void ComposeBridgeRotation(const float* created, const float* worldDelta,
     }
 }
 
-// Box-only adapter onto ppf_mms_bridge.dll. It validates the whole MMS scene
-// before touching the bridge; callers keep the local solver when Create returns
-// null. Triangles are generated per body, vertices are world metres.
+// Returns true when the optional CUDA bridge DLL and CUDA backend DLL are
+// staged alongside MmsPPFBone.dll.
+bool CudaBridgeAvailable() noexcept;
+
+// Releases any dynamically loaded CPU/CUDA bridge DLLs when the plugin tears down.
+void UnloadBridgeApis() noexcept;
+
+// Adapter onto ppf_mms_bridge.dll (CPU) or ppf_mms_bridge_cuda.dll (CUDA).
+// It validates the whole MMS scene before touching the bridge; callers keep
+// the local solver when Create returns null. Triangles are generated per body,
+// vertices are world metres.
 class BridgeWorld {
 public:
     // maxSubsteps caps the per-host-step split the service-1.3 timing asks for;
     // the caller passes the live engine setting so a confirmed change applies.
-    static BridgeWorld* Create(const MmsPhysicsSceneV1& scene, const MmsPhysicsSceneV1_1* mesh,
-                               unsigned maxSubsteps, std::string& error);
+    static BridgeWorld* Create(const MmsPhysicsSceneV1& scene, const MmsPhysicsSceneV1* mesh,
+                               unsigned maxSubsteps, std::string& error, bool useCuda = false);
     MmsResult Step(const MmsPhysicsStepV1& step);
     ~BridgeWorld();
     BridgeWorld(const BridgeWorld&) = delete;

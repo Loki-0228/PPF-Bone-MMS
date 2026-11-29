@@ -1,3 +1,4 @@
+#include "bridge_adapter.hpp"
 #include "collision_proxy.hpp"
 #include "rigid_world.hpp"
 
@@ -14,6 +15,8 @@ using EngineSettings = ppf::mms::EngineSettings;
 // labels use \u escapes so this stays a valid UTF-8 JSON document regardless of
 // the code page the C++ compiler used for the source file.
 constexpr char settingsSchemaJson[] = R"json({"schemaVersion":1,"items":[{"id":"computeDevice","kind":"enum","label":{"zh":"\u8ba1\u7b97\u8bbe\u5907","en":"Compute device","ja":"\u8a08\u7b97\u30c7\u30d0\u30a4\u30b9"},"default":"cpu","options":[{"value":"cpu","label":{"zh":"CPU","en":"CPU","ja":"CPU"}},{"value":"cuda","label":{"zh":"CUDA","en":"CUDA","ja":"CUDA"},"available":false,"note":{"zh":"\u672c\u6784\u5efa\u672a\u5305\u542b CUDA \u6c42\u89e3\u540e\u7aef","en":"This build has no CUDA backend","ja":"\u3053\u306e\u30d3\u30eb\u30c9\u306b\u306f CUDA \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u304c\u3042\u308a\u307e\u305b\u3093"}}]},{"id":"maxSubsteps","kind":"int","label":{"zh":"\u6700\u5927\u5185\u90e8\u5b50\u6b65","en":"Max internal substeps","ja":"\u5185\u90e8\u30b5\u30d6\u30b9\u30c6\u30c3\u30d7\u4e0a\u9650"},"default":8,"min":1,"max":8},{"id":"solver","kind":"enum","label":{"zh":"\u6c42\u89e3\u5668","en":"Solver","ja":"\u30bd\u30eb\u30d0\u30fc"},"default":"local","options":[{"value":"local","label":{"zh":"\u5185\u7f6e Bullet","en":"Built-in Bullet","ja":"\u7d44\u307f\u8fbc\u307f Bullet"}},{"value":"upstream","label":{"zh":"\u4e0a\u6e38 PPF","en":"Upstream PPF","ja":"\u4e0a\u6d41 PPF"},"note":{"zh":"\u5b8c\u6574 PPF \u6c42\u89e3\u5668\uff1bCPU \u540e\u7aef\u5355\u6b65\u9700\u8981\u6570\u79d2","en":"The complete PPF solver; the CPU backend needs seconds per step","ja":"\u5b8c\u5168\u306a PPF \u30bd\u30eb\u30d0\u30fc\u3002CPU \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u306f 1 \u30b9\u30c6\u30c3\u30d7\u306b\u6570\u79d2\u304b\u304b\u308a\u307e\u3059"}}]}]})json";
+
+constexpr char settingsSchemaJsonWithCuda[] = R"json({"schemaVersion":1,"items":[{"id":"computeDevice","kind":"enum","label":{"zh":"\u8ba1\u7b97\u8bbe\u5907","en":"Compute device","ja":"\u8a08\u7b97\u30c7\u30d0\u30a4\u30b9"},"default":"cpu","options":[{"value":"cpu","label":{"zh":"CPU","en":"CPU","ja":"CPU"}},{"value":"cuda","label":{"zh":"CUDA","en":"CUDA","ja":"CUDA"},"available":true,"note":{"zh":"\u4f7f\u7528 NVIDIA CUDA \u52a0\u901f\u4e0a\u6e38 PPF \u6c42\u89e3\u5668","en":"Accelerate Upstream PPF solver with NVIDIA CUDA","ja":"NVIDIA CUDA \u3067\u4e0a\u6d41 PPF \u30bd\u30eb\u30d0\u30fc\u3092\u9ad8\u901f\u5316"}}]},{"id":"maxSubsteps","kind":"int","label":{"zh":"\u6700\u5927\u5185\u90e8\u5b50\u6b65","en":"Max internal substeps","ja":"\u5185\u90e8\u30b5\u30d6\u30b9\u30c6\u30c3\u30d7\u4e0a\u9650"},"default":8,"min":1,"max":8},{"id":"solver","kind":"enum","label":{"zh":"\u6c42\u89e3\u5668","en":"Solver","ja":"\u30bd\u30eb\u30d0\u30fc"},"default":"local","options":[{"value":"local","label":{"zh":"\u5185\u7f6e Bullet","en":"Built-in Bullet","ja":"\u7d44\u307f\u8fbc\u307f Bullet"}},{"value":"upstream","label":{"zh":"\u4e0a\u6e38 PPF","en":"Upstream PPF","ja":"\u4e0a\u6d41 PPF"},"note":{"zh":"\u5b8c\u6574 PPF \u6c42\u89e3\u5668\uff1b\u53ef\u9009 CPU \u6216 CUDA \u540e\u7aef","en":"The complete PPF solver; supports CPU or CUDA backend","ja":"\u5b8c\u5168\u306a PPF \u30bd\u30eb\u30d0\u30fc\u3002CPU \u307e\u305f\u306f CUDA \u30d0\u30c3\u30af\u30a8\u30f3\u30c9\u3092\u9078\u629e\u53ef\u80fd"}}]}]})json";
 
 constexpr std::size_t maxSettingsJsonBytes = 4096;
 
@@ -84,8 +87,11 @@ public:
         if (cursor_ != end_) return MMS_E_ARGUMENT;
         // Leave every previous value in effect when the requested device is not
         // built into this solver.
-        if (cuda) return MMS_E_UNSUPPORTED;
-        if (hasDevice) settings.computeDevice = EngineSettings::ComputeDevice::cpu;
+        if (cuda && !ppf::mms::CudaBridgeAvailable()) return MMS_E_UNSUPPORTED;
+        if (hasDevice) {
+            settings.computeDevice = cuda ? EngineSettings::ComputeDevice::cuda
+                                          : EngineSettings::ComputeDevice::cpu;
+        }
         if (hasMaxSubsteps) settings.maxSubsteps = maxSubsteps;
         if (hasSolver) {
             settings.solver = upstreamSolver ? EngineSettings::SolverBackend::upstream
@@ -281,7 +287,9 @@ struct Plugin {
     EngineSettings settings;
 };
 
-const char* MMS_CALL SettingsSchema(void*) noexcept { return settingsSchemaJson; }
+const char* MMS_CALL SettingsSchema(void*) noexcept {
+    return ppf::mms::CudaBridgeAvailable() ? settingsSchemaJsonWithCuda : settingsSchemaJson;
+}
 
 MmsResult MMS_CALL ApplySettings(void* user, const char* json) noexcept {
     auto* settings = static_cast<EngineSettings*>(user);
@@ -309,34 +317,12 @@ MmsResult MMS_CALL Create(const MmsHostV1* host, const MmsCreateInfoV1*, void** 
 
     constexpr char id[] = MMS_PHYSICS_BACKEND_SERVICE;
     MmsPhysicsBackendApiV1 physics{};
-    const auto query = [&](uint32_t minor) {
-        physics = {};
-        return host->queryService(host->context, {id, sizeof(id) - 1}, 1, minor, sizeof(physics), &physics);
-    };
-    // Prefer 1.5 (mesh hulls): it also carries the 1.4 settings table and the
-    // 1.3 step-timing attributes. A host that cannot answer it keeps the best of
-    // the lower contracts, down to the plain 1.0 registration.
-    auto result = query(MMS_PHYSICS_BACKEND_MESH_MINOR);
-    bool meshHulls = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_MESH_MINOR;
-    bool engineSettings = meshHulls;
-    bool stepTiming = meshHulls;
-    if (!meshHulls) {
-        result = query(MMS_PHYSICS_BACKEND_SETTINGS_MINOR);
-        engineSettings = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_SETTINGS_MINOR;
-        stepTiming = engineSettings;
-        if (!engineSettings) {
-            result = query(MMS_PHYSICS_BACKEND_TIMING_MINOR);
-            stepTiming = result == MMS_OK && physics.h.minor >= MMS_PHYSICS_BACKEND_TIMING_MINOR;
-            if (!stepTiming) {
-                result = query(0);
-                if (result != MMS_OK) return result;
-            }
-        }
-    }
-    if (physics.h.size < sizeof(physics) || physics.h.major != 1) return MMS_E_VERSION;
+    const auto result = host->queryService(host->context, {id, sizeof(id) - 1}, 1, 0, sizeof(physics), &physics);
+    if (result != MMS_OK) return result;
+    if (physics.h.size < sizeof(physics) || physics.h.major != 1 || physics.h.minor != 0) return MMS_E_VERSION;
     if (!physics.registerSolver || !physics.selectSolver || !physics.unregisterSolver) return MMS_E_ARGUMENT;
 
-    *out = new (std::nothrow) Plugin{physics, 0, stepTiming, engineSettings, meshHulls, EngineSettings{}};
+    *out = new (std::nothrow) Plugin{physics, 0, true, true, true, EngineSettings{}};
     return *out ? MMS_OK : MMS_E_MEMORY;
 }
 
@@ -344,22 +330,22 @@ MmsResult MMS_CALL Start(void* user) noexcept {
     auto& plugin = *static_cast<Plugin*>(user);
     auto& api = plugin.physics;
     if (plugin.solver) return api.selectSolver(api.context, plugin.solver);
-    // Step timing, engine settings and mesh hulls are opt-in solver capabilities;
-    // none is a scene requirement. Advertise only what the backend answered.
     const uint64_t capabilities = ppf::mms::capabilities |
-        (plugin.stepTiming ? MMS_PHYSICS_CAP_STEP_TIMING : uint64_t{0}) |
-        (plugin.engineSettings ? MMS_PHYSICS_CAP_ENGINE_SETTINGS : uint64_t{0}) |
-        (plugin.meshHulls ? MMS_PHYSICS_CAP_MESH_HULLS : uint64_t{0});
+        MMS_PHYSICS_CAP_STEP_TIMING |
+        MMS_PHYSICS_CAP_ENGINE_SETTINGS |
+        MMS_PHYSICS_CAP_MESH_HULLS;
     void* const settings = &plugin.settings;
-    const MmsPhysicsSolverV1 rigid{{sizeof(rigid), 1, 0}, capabilities, settings,
-        ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};
-    MmsPhysicsSolverWithSettingsV1 extended{};
-    extended.base = MmsPhysicsSolverV1{{sizeof(extended), 1, MMS_PHYSICS_BACKEND_SETTINGS_MINOR},
-        capabilities, settings, ppf::mms::CreateWorld, ppf::mms::StepWorld, ppf::mms::DestroyWorld};
-    extended.settingsSchema = SettingsSchema;
-    extended.applySettings = ApplySettings;
-    const MmsPhysicsSolverV1* table = plugin.engineSettings ? &extended.base : &rigid;
-    auto result = api.registerSolver(api.context, table, &plugin.solver);
+    MmsPhysicsSolverV1 table{};
+    table.h = {sizeof(table), 1, 0};
+    table.capabilities = capabilities;
+    table.user = settings;
+    table.create = ppf::mms::CreateWorld;
+    table.step = ppf::mms::StepWorld;
+    table.destroy = ppf::mms::DestroyWorld;
+    table.stepSoftWorld = nullptr;
+    table.settingsSchema = SettingsSchema;
+    table.applySettings = ApplySettings;
+    auto result = api.registerSolver(api.context, &table, &plugin.solver);
     if (result != MMS_OK) return result;
     result = api.selectSolver(api.context, plugin.solver);
     if (result != MMS_OK && api.unregisterSolver(api.context, plugin.solver) == MMS_OK) plugin.solver = 0;
@@ -378,7 +364,10 @@ MmsResult MMS_CALL Stop(void* user) noexcept {
     return MMS_OK;
 }
 
-void MMS_CALL Destroy(void* user) noexcept { delete static_cast<Plugin*>(user); }
+void MMS_CALL Destroy(void* user) noexcept {
+    delete static_cast<Plugin*>(user);
+    ppf::mms::UnloadBridgeApis();
+}
 
 } // namespace
 

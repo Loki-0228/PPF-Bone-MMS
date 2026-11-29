@@ -649,15 +649,21 @@ extern "C" BeStatus be_open(const BeBackendConfig *config,
     int device_id = 0;
     if (cudaGetDevice(&device_id) == cudaSuccess &&
         cudaGetDeviceProperties(&props, device_id) == cudaSuccess) {
+        int kernel_timeout = -1;
+        if (cudaDeviceGetAttribute(&kernel_timeout, cudaDevAttrKernelExecTimeout, device_id) != cudaSuccess) {
+            kernel_timeout = -1;
+        }
         char line[256];
         std::snprintf(line, sizeof(line),
                       "cuda: device %d is %s, compute capability %d.%d, "
                       "tccDriver %d, kernelExecTimeoutEnabled %d",
                       device_id, props.name, props.major, props.minor,
-                      props.tccDriver, props.kernelExecTimeoutEnabled);
+                      props.tccDriver, kernel_timeout);
         emit_log(be, 1, line);
-        g_ppf_kernel_timeout_enabled = props.kernelExecTimeoutEnabled ? 1 : 0;
-        if (props.kernelExecTimeoutEnabled) {
+        if (kernel_timeout >= 0) {
+            g_ppf_kernel_timeout_enabled = kernel_timeout ? 1 : 0;
+        }
+        if (kernel_timeout > 0) {
             emit_log(be, 1,
                      "cuda: the operating system's kernel-execution watchdog "
                      "is armed on this device");

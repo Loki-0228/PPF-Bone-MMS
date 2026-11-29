@@ -89,15 +89,12 @@ struct Host {
                 host.settingsUser = solver->user;
                 host.settingsSchema = nullptr;
                 host.applySettings = nullptr;
-                if (solver->h.major == 1 && solver->h.size == sizeof(MmsPhysicsSolverWithSettingsV1)) {
-                    Check(solver->h.minor == MMS_PHYSICS_BACKEND_SETTINGS_MINOR, "settings solver ABI");
-                    const auto* extended = reinterpret_cast<const MmsPhysicsSolverWithSettingsV1*>(solver);
-                    Check(extended->settingsSchema && extended->applySettings, "settings callbacks");
-                    host.settingsSchema = extended->settingsSchema;
-                    host.applySettings = extended->applySettings;
-                } else {
-                    Check(solver->h.major == 1 && solver->h.minor == 0 &&
-                          solver->h.size == sizeof(*solver), "rigid solver ABI");
+                Check(solver->h.major == 1 && solver->h.minor == 0 &&
+                      solver->h.size == sizeof(*solver), "unified 1.0 solver ABI");
+                if (solver->capabilities & MMS_PHYSICS_CAP_ENGINE_SETTINGS) {
+                    Check(solver->settingsSchema && solver->applySettings, "settings callbacks");
+                    host.settingsSchema = solver->settingsSchema;
+                    host.applySettings = solver->applySettings;
                 }
                 host.solver = *solver;
                 *handle = 12;
@@ -194,13 +191,17 @@ MmsResult CreateMeshWorld(const MmsPhysicsSolverV1& api, const std::array<MmsPhy
     for (const auto& hull : hulls) {
         entries.push_back({hull.bodyIndex, static_cast<uint32_t>(hull.points.size() / 3), hull.points.data()});
     }
-    MmsPhysicsSceneV1_1 scene{};
-    scene.base = MmsPhysicsSceneV1{{sizeof(scene), 1, 1}, static_cast<uint32_t>(N), 0,
-        bodies.data(), initial.data(), nullptr};
+    MmsPhysicsSceneV1 scene{};
+    scene.h = {sizeof(scene), 1, 0};
+    scene.bodyCount = static_cast<uint32_t>(N);
+    scene.jointCount = 0;
+    scene.bodies = bodies.data();
+    scene.initialStates = initial.data();
+    scene.joints = nullptr;
     scene.hullCount = static_cast<uint32_t>(entries.size());
     scene.hulls = entries.data();
     MmsPhysicsWorld world = nullptr;
-    const auto result = api.create(api.user, &scene.base, &world);
+    const auto result = api.create(api.user, &scene, &world);
     if (out) *out = world;
     return result;
 }
@@ -240,23 +241,22 @@ template<std::size_t N> struct Scene {
     }
 
     void StepTimed(unsigned count, const Timing& timing, const char* message = "step the extended record") {
-        MmsPhysicsStepV1_1 step{};
-        step.base.h = {sizeof(step), 1, 1};
-        step.base.stateCount = static_cast<uint32_t>(N);
-        step.base.solverIterations = 24;
-        step.base.seconds = timing.seconds;
-        step.base.erp = .2f;
-        step.base.cfm = 0.f;
-        step.base.reserved = 0;
-        step.base.input = state.data();
-        step.base.output = state.data();
+        MmsPhysicsStepV1 step{};
+        step.h = {sizeof(step), 1, 0};
+        step.stateCount = static_cast<uint32_t>(N);
+        step.solverIterations = 24;
+        step.seconds = timing.seconds;
+        step.erp = .2f;
+        step.cfm = 0.f;
+        step.reserved = 0;
+        step.input = state.data();
+        step.output = state.data();
         step.timelineSpeed = timing.timelineSpeed;
         step.stepRateHz = timing.stepRateHz;
         step.referenceRateHz = timing.referenceRateHz;
         step.frameBudgetSeconds = timing.frameBudgetSeconds;
-        const auto* base = reinterpret_cast<const MmsPhysicsStepV1*>(&step);
         for (unsigned i = 0; i < count; ++i) {
-            Check(solver.step(solver.user, world, base) == MMS_OK, message);
+            Check(solver.step(solver.user, world, &step) == MMS_OK, message);
         }
     }
 };
@@ -529,12 +529,10 @@ void CheckStepPacing() {
 }
 
 void CheckTiming(const MmsPhysicsSolverV1& api) {
-    static_assert(sizeof(MmsPhysicsStepV1_1) == 64 && offsetof(MmsPhysicsStepV1_1, timelineSpeed) == 48 &&
-        offsetof(MmsPhysicsStepV1_1, stepRateHz) == 52 && offsetof(MmsPhysicsStepV1_1, referenceRateHz) == 56 &&
-        offsetof(MmsPhysicsStepV1_1, frameBudgetSeconds) == 60,
-        "extended step record layout");
-    Check(sizeof(MmsPhysicsStepV1) == 48 && sizeof(MmsPhysicsStepV1_1) == 64,
-          "step record versions keep their ABI sizes");
+    static_assert(sizeof(MmsPhysicsStepV1) == 64 && offsetof(MmsPhysicsStepV1, timelineSpeed) == 48 &&
+        offsetof(MmsPhysicsStepV1, stepRateHz) == 52 && offsetof(MmsPhysicsStepV1, referenceRateHz) == 56 &&
+        offsetof(MmsPhysicsStepV1, frameBudgetSeconds) == 60,
+        "unified 1.0 step record layout");
 
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
         Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
@@ -644,9 +642,10 @@ void CheckEngineSettings(Host& host, const MmsPhysicsSolverV1& api) {
     Check(json.find("\"id\":\"computeDevice\"") != std::string_view::npos &&
           json.find("\"id\":\"maxSubsteps\"") != std::string_view::npos,
           "the settings schema lists the device and substep controls");
+    const bool cudaAvailable = json.find("\"available\":true") != std::string_view::npos;
     Check(json.find("\"value\":\"cuda\"") != std::string_view::npos &&
-          json.find("\"available\":false") != std::string_view::npos,
-          "the settings schema marks CUDA unavailable");
+          (cudaAvailable || json.find("\"available\":false") != std::string_view::npos),
+          "the settings schema reports CUDA availability");
     Check(json.find("\"default\":8") != std::string_view::npos &&
           json.find("\"min\":1") != std::string_view::npos &&
           json.find("\"max\":8") != std::string_view::npos,
@@ -699,11 +698,20 @@ void CheckEngineSettings(Host& host, const MmsPhysicsSolverV1& api) {
     Check(ApplySettings(host, "{\"computeDevice\":\"cpu\",\"maxSubsteps\":3}") == MMS_OK,
           "applySettings accepts the CPU device and a substep limit");
     const float baseline3 = runLegacy(3);
-    Check(ApplySettings(host, "{\"computeDevice\":\"cuda\"}") == MMS_E_UNSUPPORTED,
-          "a CUDA request reports unsupported");
-    Check(ApplySettings(host, "{\"computeDevice\":\"cuda\",\"maxSubsteps\":4}") == MMS_E_UNSUPPORTED,
-          "a mixed CUDA request still reports unsupported");
-    Check(std::abs(runLegacy(3) - baseline3) < 1e-6f, "the rejected CUDA request leaves the previous settings");
+    if (cudaAvailable) {
+        Check(ApplySettings(host, "{\"computeDevice\":\"cuda\"}") == MMS_OK,
+              "a CUDA request succeeds when the CUDA bridge is staged");
+        Check(ApplySettings(host, "{\"computeDevice\":\"cuda\",\"maxSubsteps\":4}") == MMS_OK,
+              "a mixed CUDA request succeeds when the CUDA bridge is staged");
+        Check(ApplySettings(host, "{\"computeDevice\":\"cpu\",\"maxSubsteps\":3}") == MMS_OK,
+              "applySettings restores CPU after CUDA selection");
+    } else {
+        Check(ApplySettings(host, "{\"computeDevice\":\"cuda\"}") == MMS_E_UNSUPPORTED,
+              "a CUDA request reports unsupported");
+        Check(ApplySettings(host, "{\"computeDevice\":\"cuda\",\"maxSubsteps\":4}") == MMS_E_UNSUPPORTED,
+              "a mixed CUDA request still reports unsupported");
+        Check(std::abs(runLegacy(3) - baseline3) < 1e-6f, "the rejected CUDA request leaves the previous settings");
+    }
 
     Check(ApplySettings(host, "not json") == MMS_E_ARGUMENT &&
           ApplySettings(host, "{\"maxSubsteps\":0}") == MMS_E_ARGUMENT &&
@@ -804,9 +812,9 @@ void CheckSolverAgreement(Host& host, const MmsPhysicsSolverV1& api) {
 }
 
 void CheckMeshHulls(const MmsPhysicsSolverV1& api) {
-    static_assert(sizeof(MmsPhysicsSceneV1_1) == 56 && offsetof(MmsPhysicsSceneV1_1, hullCount) == 40 &&
-        offsetof(MmsPhysicsSceneV1_1, hulls) == 48 && sizeof(MmsPhysicsBodyHullV1) == 16 &&
-        offsetof(MmsPhysicsBodyHullV1, points) == 8, "mesh hull scene layout");
+    static_assert(sizeof(MmsPhysicsSceneV1) == 56 && offsetof(MmsPhysicsSceneV1, hullCount) == 40 &&
+        offsetof(MmsPhysicsSceneV1, hulls) == 48 && sizeof(MmsPhysicsBodyHullV1) == 16 &&
+        offsetof(MmsPhysicsBodyHullV1, points) == 8, "unified 1.0 mesh hull scene layout");
 
     auto bodies = std::array{Body(1, MMS_PHYSICS_SHAPE_PLANE, MMS_PHYSICS_MOTION_STATIC),
         Body(2, MMS_PHYSICS_SHAPE_SPHERE)};
@@ -1450,7 +1458,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto module = LoadLibraryExW(pluginPath.c_str(), nullptr,
                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     Check(module, "load native plugin DLL");
-    Check(GetModuleHandleW(bridgePath.c_str()), "load the bridge packaged beside the plugin");
+    Check(std::filesystem::exists(bridgePath), "CPU bridge DLL is packaged beside the plugin");
     const auto unload = [&] {
         Check(FreeLibrary(module), "unload plugin DLL");
         Check(!GetModuleHandleW(pluginPath.c_str()) && !GetModuleHandleW(bridgePath.c_str()),
@@ -1497,14 +1505,13 @@ int wmain(int argc, wchar_t** argv) {
     MmsHostV1 hostApi{{sizeof(hostApi), 1, 0}, &host, Host::Query};
     void* instance = nullptr;
     Check(plugin.create(&hostApi, nullptr, &instance) == MMS_OK && plugin.start(instance) == MMS_OK && host.active,
-          "register and activate through the physics service");
-    Check(host.queries == 4 && host.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR &&
-          host.requestedMinor[1] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
-          host.requestedMinor[2] == MMS_PHYSICS_BACKEND_TIMING_MINOR && host.requestedMinor[3] == 0,
-          "a 1.0 host is asked for 1.5, 1.4 and 1.3 before the service falls back to 1.0");
+          "register and activate through the unified 1.0 physics service");
+    Check(host.queries == 1 && host.requestedMinor[0] == 0,
+          "a unified 1.0 host is queried directly at minor 0");
     constexpr uint64_t implemented = MMS_PHYSICS_CAP_SPHERE | MMS_PHYSICS_CAP_BOX | MMS_PHYSICS_CAP_CAPSULE_Y |
-        MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF;
-    Check(host.solver.capabilities == implemented, "solver advertises implemented features");
+        MMS_PHYSICS_CAP_PLANE | MMS_PHYSICS_CAP_KINEMATIC | MMS_PHYSICS_CAP_SPRING_6DOF |
+        MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS | MMS_PHYSICS_CAP_MESH_HULLS;
+    Check(host.solver.capabilities == implemented, "solver advertises unified 1.0 capabilities");
     const auto coldTopple = RunTopple(host.solver, true, .75f, 15.0);
     CheckSynchronization(host.solver);
     CheckHeavyHairRigids(host.solver);
@@ -1514,6 +1521,22 @@ int wmain(int argc, wchar_t** argv) {
     CheckContactMaterial(host.solver);
     CheckJoint(host.solver);
     CheckChain(host.solver);
+    CheckTiming(host.solver);
+    CheckEngineSettings(host, host.solver);
+    CheckSolverSetting(host, host.solver);
+    CheckSolverAgreement(host, host.solver);
+    CheckMeshHulls(host.solver);
+    CheckDenseHullReduction(host.solver, lastHullVertexCount);
+    CheckBridgeMeshHull(host.solver);
+    CheckDiagnostics(host.solver, lastHullVertexCount);
+    CheckBridgeAdapter(host.solver);
+    CheckBridgeSubsteps(host.solver);
+    CheckBridgeRotation(host.solver);
+    CheckBridgeOverlap(host.solver);
+    CheckBridgeJoint(host.solver);
+    CheckBridgeHull(host.solver);
+    CheckBridgeKinematicRoot(host.solver);
+    CheckToppleReplay(coldTopple, RunTopple(host.solver, true, .75f, 15.0));
     Check(plugin.stop(instance) == MMS_OK && !host.active && !host.solver.create, "unregister when stopping");
     Check(plugin.start(instance) == MMS_OK, "restart the plugin on the same host");
     host.solver = {};
@@ -1522,70 +1545,6 @@ int wmain(int argc, wchar_t** argv) {
     Check(plugin.stop(instance) == MMS_OK, "stop after the host revokes solver access");
     plugin.destroy(instance);
 
-    Host timedHost;
-    timedHost.supportedMinor = MMS_PHYSICS_BACKEND_TIMING_MINOR;
-    MmsHostV1 timedApi{{sizeof(timedApi), 1, 0}, &timedHost, Host::Query};
-    void* timedInstance = nullptr;
-    Check(plugin.create(&timedApi, nullptr, &timedInstance) == MMS_OK && plugin.start(timedInstance) == MMS_OK &&
-          timedHost.active, "register and activate on a 1.3 host");
-    Check(timedHost.queries == 3 && timedHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR &&
-          timedHost.requestedMinor[1] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR &&
-          timedHost.requestedMinor[2] == MMS_PHYSICS_BACKEND_TIMING_MINOR,
-          "a 1.3 host answers the timing query after the mesh and settings queries");
-    Check(timedHost.solver.capabilities == (implemented | MMS_PHYSICS_CAP_STEP_TIMING),
-          "solver advertises step timing on a 1.3 host");
-    CheckTiming(timedHost.solver);
-    Check(plugin.stop(timedInstance) == MMS_OK && !timedHost.active && !timedHost.solver.create,
-          "unregister the timed solver when stopping");
-    plugin.destroy(timedInstance);
-
-    Host settingsHost;
-    settingsHost.supportedMinor = MMS_PHYSICS_BACKEND_SETTINGS_MINOR;
-    MmsHostV1 settingsApi{{sizeof(settingsApi), 1, 0}, &settingsHost, Host::Query};
-    void* settingsInstance = nullptr;
-    Check(plugin.create(&settingsApi, nullptr, &settingsInstance) == MMS_OK &&
-          plugin.start(settingsInstance) == MMS_OK && settingsHost.active,
-          "register and activate on a 1.4 host");
-    Check(settingsHost.queries == 2 && settingsHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR &&
-          settingsHost.requestedMinor[1] == MMS_PHYSICS_BACKEND_SETTINGS_MINOR,
-          "a 1.4 host answers the settings query after the mesh query");
-    Check(settingsHost.solver.capabilities ==
-          (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS),
-          "solver advertises step timing and engine settings on a 1.4 host");
-    CheckEngineSettings(settingsHost, settingsHost.solver);
-    CheckSolverSetting(settingsHost, settingsHost.solver);
-    CheckSolverAgreement(settingsHost, settingsHost.solver);
-    Check(plugin.stop(settingsInstance) == MMS_OK && !settingsHost.active && !settingsHost.solver.create,
-          "unregister the settings solver when stopping");
-    plugin.destroy(settingsInstance);
-
-    Host meshHost;
-    meshHost.supportedMinor = MMS_PHYSICS_BACKEND_MESH_MINOR;
-    MmsHostV1 meshApi{{sizeof(meshApi), 1, 0}, &meshHost, Host::Query};
-    void* meshInstance = nullptr;
-    Check(plugin.create(&meshApi, nullptr, &meshInstance) == MMS_OK && plugin.start(meshInstance) == MMS_OK &&
-          meshHost.active, "register and activate on a 1.5 host");
-    Check(meshHost.queries == 1 && meshHost.requestedMinor[0] == MMS_PHYSICS_BACKEND_MESH_MINOR,
-          "a 1.5 host answers the mesh query directly");
-    Check(meshHost.solver.capabilities ==
-          (implemented | MMS_PHYSICS_CAP_STEP_TIMING | MMS_PHYSICS_CAP_ENGINE_SETTINGS | MMS_PHYSICS_CAP_MESH_HULLS),
-          "solver advertises mesh hulls on a 1.5 host");
-    CheckMeshHulls(meshHost.solver);
-    CheckDenseHullReduction(meshHost.solver, lastHullVertexCount);
-    CheckBridgeMeshHull(meshHost.solver);
-    CheckDiagnostics(meshHost.solver, lastHullVertexCount);
-    CheckBridgeAdapter(meshHost.solver);
-    CheckBridgeSubsteps(meshHost.solver);
-    CheckBridgeRotation(meshHost.solver);
-    CheckBridgeOverlap(meshHost.solver);
-    CheckBridgeJoint(meshHost.solver);
-    CheckBridgeHull(meshHost.solver);
-    CheckBridgeKinematicRoot(meshHost.solver);
-    CheckToppleReplay(coldTopple, RunTopple(meshHost.solver, true, .75f, 15.0));
-    Check(plugin.stop(meshInstance) == MMS_OK && !meshHost.active && !meshHost.solver.create,
-          "unregister the mesh solver when stopping");
-    plugin.destroy(meshInstance);
-
     unload();
-    std::puts("PASS MMS ABI registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls, dense hull reduction, diagnostics and unloading");
+    std::puts("PASS MMS ABI 1.0 registration, rigid collision proxies, filtering, joints, host state synchronization, step timing normalization, engine settings, mesh hulls, dense hull reduction, diagnostics and unloading");
 }

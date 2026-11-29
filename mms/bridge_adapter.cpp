@@ -15,10 +15,108 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <mutex>
 #include <vector>
+#include <windows.h>
 
 namespace ppf::mms {
 namespace {
+
+struct BridgeApi {
+    using CreateV2WithPairsFn = int32_t (*)(const PpfMmsSceneDescV2*, const PpfMmsCollisionPairV1*, uint32_t, PpfMmsBridge**);
+    using SetRootMotionV1Fn = int32_t (*)(PpfMmsBridge*, const PpfMmsRootMotionSetV1*);
+    using UpdateRootMotionV1Fn = int32_t (*)(PpfMmsBridge*, const PpfMmsRootPoseUpdateV1*, uint32_t);
+    using StepFn = int32_t (*)(PpfMmsBridge*, const PpfMmsStepInput*, PpfMmsStepOutput*);
+    using DestroyFn = void (*)(PpfMmsBridge*);
+    using LastErrorFn = const char* (*)();
+
+    HMODULE module = nullptr;
+    CreateV2WithPairsFn create_v2_with_pairs = nullptr;
+    SetRootMotionV1Fn set_root_motion_v1 = nullptr;
+    UpdateRootMotionV1Fn update_root_motion_v1 = nullptr;
+    StepFn step = nullptr;
+    DestroyFn destroy = nullptr;
+    LastErrorFn last_error = nullptr;
+};
+
+std::wstring PluginDirectory() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&PluginDirectory), &self) || !self) {
+        return {};
+    }
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(self, path, static_cast<DWORD>(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return {};
+    std::wstring dir(path, len);
+    const std::size_t slash = dir.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : dir.substr(0, slash);
+}
+
+bool FileExistsW(const std::wstring& path) noexcept {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+struct BridgeApiRegistry {
+    std::mutex mu;
+    BridgeApi cpu{};
+    BridgeApi cuda{};
+};
+
+BridgeApiRegistry& ApiRegistry() {
+    static BridgeApiRegistry reg;
+    return reg;
+}
+
+const BridgeApi* LoadBridgeApi(bool useCuda, std::string& error) {
+    auto& reg = ApiRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    BridgeApi& slot = useCuda ? reg.cuda : reg.cpu;
+    if (slot.module) return &slot;
+
+    const wchar_t* dllName = useCuda ? L"ppf_mms_bridge_cuda.dll" : L"ppf_mms_bridge.dll";
+    const std::wstring dir = PluginDirectory();
+    HMODULE mod = nullptr;
+    if (!dir.empty()) {
+        const std::wstring fullPath = dir + L"\\" + dllName;
+        mod = LoadLibraryExW(fullPath.c_str(), nullptr,
+                             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    if (!mod) {
+        mod = LoadLibraryW(dllName);
+    }
+    if (!mod) {
+        const DWORD code = GetLastError();
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "failed to load %s (win32 error %lu)",
+                      useCuda ? "ppf_mms_bridge_cuda.dll" : "ppf_mms_bridge.dll",
+                      static_cast<unsigned long>(code));
+        error = buf;
+        return nullptr;
+    }
+
+    auto resolve = [&](const char* name) -> FARPROC {
+        FARPROC p = GetProcAddress(mod, name);
+        if (!p) error = std::string("missing bridge export: ") + name;
+        return p;
+    };
+    slot.create_v2_with_pairs = reinterpret_cast<BridgeApi::CreateV2WithPairsFn>(resolve("ppf_mms_create_v2_with_pairs"));
+    slot.set_root_motion_v1 = reinterpret_cast<BridgeApi::SetRootMotionV1Fn>(resolve("ppf_mms_set_root_motion_v1"));
+    slot.update_root_motion_v1 = reinterpret_cast<BridgeApi::UpdateRootMotionV1Fn>(resolve("ppf_mms_update_root_motion_v1"));
+    slot.step = reinterpret_cast<BridgeApi::StepFn>(resolve("ppf_mms_step"));
+    slot.destroy = reinterpret_cast<BridgeApi::DestroyFn>(resolve("ppf_mms_destroy"));
+    slot.last_error = reinterpret_cast<BridgeApi::LastErrorFn>(resolve("ppf_mms_last_error"));
+    if (!slot.create_v2_with_pairs || !slot.set_root_motion_v1 || !slot.update_root_motion_v1 ||
+        !slot.step || !slot.destroy || !slot.last_error) {
+        FreeLibrary(mod);
+        slot = {};
+        return nullptr;
+    }
+    slot.module = mod;
+    return &slot;
+}
 constexpr std::array<std::array<uint32_t,3>,12> kTriangles{{
     {{0,2,1}},{{0,3,2}},{{4,5,6}},{{4,6,7}},{{0,1,5}},{{0,5,4}},
     {{1,2,6}},{{1,6,5}},{{2,3,7}},{{2,7,6}},{{3,0,4}},{{3,4,7}}
@@ -110,6 +208,7 @@ void MatrixFromPose(const float* p,const float* q,float* out){
 } // namespace
 
 struct BridgeWorld::Impl {
+    const BridgeApi* api = nullptr;
     PpfMmsBridge* bridge=nullptr;
     uint32_t body_count=0;
     std::vector<std::vector<float>> vertices;
@@ -224,7 +323,29 @@ template<typename Impl> bool BodiesOverlap(const Impl& d,uint32_t a,uint32_t b){
     return distance<0.05f;
 }
 
-BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1_1* mesh,unsigned maxSubsteps,std::string& error){
+bool CudaBridgeAvailable() noexcept {
+    const std::wstring dir = PluginDirectory();
+    if (dir.empty()) return false;
+    return FileExistsW(dir + L"\\ppf_mms_bridge_cuda.dll") &&
+           FileExistsW(dir + L"\\libsimbackend_cuda.dll");
+}
+
+void UnloadBridgeApis() noexcept {
+    auto& reg = ApiRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    if (reg.cpu.module) {
+        FreeLibrary(reg.cpu.module);
+        reg.cpu = {};
+    }
+    if (reg.cuda.module) {
+        FreeLibrary(reg.cuda.module);
+        reg.cuda = {};
+    }
+}
+
+BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysicsSceneV1* mesh,unsigned maxSubsteps,std::string& error,bool useCuda){
+    const BridgeApi* api = LoadBridgeApi(useCuda, error);
+    if (!api) return nullptr;
     if(scene.bodyCount==0||scene.bodyCount>4096){error="body count";return nullptr;}
     if(!scene.bodies||!scene.initialStates){error="missing bodies/states";return nullptr;}
     auto* w=new(std::nothrow) BridgeWorld; if(!w)return nullptr;
@@ -492,11 +613,12 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
                 if((p.body_a==i&&p.body_b==j)||(p.body_a==j&&p.body_b==i)){already=true;break;}
             if(!already)d.pairs.push_back({i,j,0});
         }
+    d.api=api;
     PpfMmsSceneDescV2 desc{};desc.header_size=sizeof(desc);desc.version=2;desc.body_count=d.body_count;
     desc.bodies=d.bodies.data();desc.joint_count=scene.jointCount;desc.joints=d.joints.empty()?nullptr:d.joints.data();desc.gravity[0]=0.f;desc.gravity[1]=-9.81f;desc.gravity[2]=0.f;
     desc.world_scaling=1.f;desc.frame_dt=1.f/60.f;desc.fps=60.0;
-    const int32_t status=ppf_mms_create_v2_with_pairs(&desc,d.pairs.empty()?nullptr:d.pairs.data(),static_cast<uint32_t>(d.pairs.size()),&d.bridge);
-    if(status!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"create failed";delete w;return nullptr;}
+    const int32_t status=d.api->create_v2_with_pairs(&desc,d.pairs.empty()?nullptr:d.pairs.data(),static_cast<uint32_t>(d.pairs.size()),&d.bridge);
+    if(status!=PPF_MMS_STATUS_OK){error=d.api->last_error()?d.api->last_error():"create failed";delete w;return nullptr;}
     if(!d.kinematic.empty()){
         // The root wire wants at least two keys for a kinematic body even when
         // the pose only arrives later through the per-step update, so seed a
@@ -533,8 +655,8 @@ BridgeWorld* BridgeWorld::Create(const MmsPhysicsSceneV1& scene,const MmsPhysics
         }
         PpfMmsRootMotionSetV1 set{};set.header_size=sizeof(set);set.version=1;set.body_controls=0;
         set.body_count=static_cast<uint32_t>(d.root_bodies.size());set.bodies=d.root_bodies.data();
-        const int32_t rootStatus=ppf_mms_set_root_motion_v1(d.bridge,&set);
-        if(rootStatus!=PPF_MMS_STATUS_OK){error=ppf_mms_last_error()?ppf_mms_last_error():"root install failed";delete w;return nullptr;}
+        const int32_t rootStatus=d.api->set_root_motion_v1(d.bridge,&set);
+        if(rootStatus!=PPF_MMS_STATUS_OK){error=d.api->last_error()?d.api->last_error():"root install failed";delete w;return nullptr;}
     }
     return w;
 }
@@ -628,18 +750,18 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
                 norm=std::sqrt(norm);
                 if(norm>0.0)for(int q=0;q<4;++q)pose.rotation_world_wxyz[q]=blended[q]/norm;
             }
-            const int32_t rootStatus=ppf_mms_update_root_motion_v1(impl_->bridge,posed.data(),
+            const int32_t rootStatus=impl_->api->update_root_motion_v1(impl_->bridge,posed.data(),
                                                                    static_cast<uint32_t>(posed.size()));
             if(rootStatus!=PPF_MMS_STATUS_OK)return MMS_E_FAILED;
         }
         PpfMmsStepInput si{};si.body_count=impl_->body_count;si.inputs=in.data();
         si.dt=hostSeconds/float(substeps);
         PpfMmsStepOutput so{};so.body_count=impl_->body_count;so.outputs=out.data();
-        const int32_t stepStatus=ppf_mms_step(impl_->bridge,&si,&so);
+        const int32_t stepStatus=impl_->api->step(impl_->bridge,&si,&so);
         if(stepStatus!=PPF_MMS_STATUS_OK){
             if(getenv("MMS_PPF_DIAG"))
                 std::fprintf(stderr,"MMS_PPF_DIAG step failed status=%d err=%s\n",
-                             int(stepStatus),ppf_mms_last_error()?ppf_mms_last_error():"(none)");
+                             int(stepStatus),impl_->api->last_error()?impl_->api->last_error():"(none)");
             return MMS_E_FAILED;
         }
     }
@@ -703,6 +825,6 @@ MmsResult BridgeWorld::Step(const MmsPhysicsStepV1& step){
 }
 
 BridgeWorld::~BridgeWorld(){
-    if(impl_){if(impl_->bridge)ppf_mms_destroy(impl_->bridge);delete impl_;}
+    if(impl_){if(impl_->bridge&&impl_->api)impl_->api->destroy(impl_->bridge);delete impl_;}
 }
 } // namespace ppf::mms

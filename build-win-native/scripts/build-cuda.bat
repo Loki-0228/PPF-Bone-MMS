@@ -49,6 +49,7 @@ echo ============================================================
 echo.
 
 set NVCC="%CUDA_PATH%\bin\nvcc.exe"
+if not exist "%CUDA_PATH%\bin\nvcc.exe" if exist "%CUDA_PATH%\bin\x64\nvcc.exe" set NVCC="%CUDA_PATH%\bin\x64\nvcc.exe"
 set EIGEN_DIR=%DEPS%\%EIGEN_STEM%
 
 REM Source files. The CUDA backend library is, exactly as the Linux Makefile
@@ -69,7 +70,11 @@ REM disagree with the SUPPORTED_SM gate that is generated from the same file.
 REM `for /f` skips blank lines and ';' comments by default, which is why the
 REM manifest comments with ';'. The floor is read in its own pass so the file
 REM does not have to list it before the cubins.
-set CUDA_ARCH_FILE=%CPP_DIR%\cuda_arch.txt
+if defined PPF_CUDA_ARCH_FILE (
+    set "CUDA_ARCH_FILE=%PPF_CUDA_ARCH_FILE%"
+) else (
+    set "CUDA_ARCH_FILE=%CPP_DIR%\cuda_arch.txt"
+)
 if not exist "%CUDA_ARCH_FILE%" (
     echo ERROR: CUDA architecture manifest not found: %CUDA_ARCH_FILE%
     exit /b 1

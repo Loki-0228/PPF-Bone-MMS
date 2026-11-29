@@ -14,16 +14,21 @@ set(PPF_BULLET_SOURCE_DIR "${MMS_SDK_DIR}/../../third_party/bullet3" CACHE PATH
 # ppf-mms-bridge" configures without pointing at a developer-machine path.
 # The previous default named a scratch workspace that gets cleaned up.
 set(PPF_MMS_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../target/release" CACHE PATH
-    "Directory containing ppf_mms_bridge.dll and ppf_mms_bridge.dll.lib")
+    "Directory containing CPU ppf_mms_bridge.dll")
+set(PPF_MMS_BRIDGE_CUDA_DIR "" CACHE PATH
+    "Optional directory containing CUDA ppf_mms_bridge.dll (staged as ppf_mms_bridge_cuda.dll)")
+set(PPF_CUDA_BACKEND_DLL "" CACHE FILEPATH
+    "Optional path to libsimbackend_cuda.dll")
+set(PPF_CUDA_RUNTIME_DLL "" CACHE FILEPATH
+    "Optional path to cudart64_12.dll or cudart64_13.dll")
 if(NOT EXISTS "${MMS_SDK_DIR}/include/mms/physics_backend.h")
     message(FATAL_ERROR "Set MMS_SDK_DIR to an MMS SDK with mms.physics.backend 1.0.")
 endif()
 if(NOT EXISTS "${PPF_BULLET_SOURCE_DIR}/src/BulletCollision/CMakeLists.txt")
     message(FATAL_ERROR "Set PPF_BULLET_SOURCE_DIR to a Bullet 3 source checkout.")
 endif()
-if(NOT EXISTS "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll" OR
-   NOT EXISTS "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll.lib")
-    message(FATAL_ERROR "Set PPF_MMS_BRIDGE_DIR to a directory with ppf_mms_bridge.dll and ppf_mms_bridge.dll.lib.")
+if(NOT EXISTS "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll")
+    message(FATAL_ERROR "Set PPF_MMS_BRIDGE_DIR to a directory with ppf_mms_bridge.dll.")
 endif()
 
 set(BULLET_PHYSICS_SOURCE_DIR "${PPF_BULLET_SOURCE_DIR}")
@@ -43,7 +48,7 @@ target_include_directories(MmsPPFBone PRIVATE "${MMS_SDK_DIR}/include" "../crate
 target_include_directories(MmsPPFBone SYSTEM PRIVATE
     "${PPF_BULLET_SOURCE_DIR}/src" "../crates/ppf-cts-solver/src/kernels")
 target_compile_definitions(MmsPPFBone PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(MmsPPFBone PRIVATE BulletCollision LinearMath "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll.lib")
+target_link_libraries(MmsPPFBone PRIVATE BulletCollision LinearMath)
 set(package "${CMAKE_BINARY_DIR}/$<CONFIG>/PPFBone")
 set_target_properties(MmsPPFBone PROPERTIES PREFIX ""
     RUNTIME_OUTPUT_DIRECTORY "${package}" LIBRARY_OUTPUT_DIRECTORY "${package}")
@@ -51,6 +56,22 @@ add_custom_target(stage_mms_bridge
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${package}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_MMS_BRIDGE_DIR}/ppf_mms_bridge.dll" "${package}/ppf_mms_bridge.dll"
     VERBATIM)
+if(PPF_MMS_BRIDGE_CUDA_DIR AND EXISTS "${PPF_MMS_BRIDGE_CUDA_DIR}/ppf_mms_bridge.dll")
+    add_custom_command(TARGET stage_mms_bridge POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_MMS_BRIDGE_CUDA_DIR}/ppf_mms_bridge.dll" "${package}/ppf_mms_bridge_cuda.dll"
+        VERBATIM)
+endif()
+if(PPF_CUDA_BACKEND_DLL AND EXISTS "${PPF_CUDA_BACKEND_DLL}")
+    add_custom_command(TARGET stage_mms_bridge POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_CUDA_BACKEND_DLL}" "${package}/libsimbackend_cuda.dll"
+        VERBATIM)
+endif()
+if(PPF_CUDA_RUNTIME_DLL AND EXISTS "${PPF_CUDA_RUNTIME_DLL}")
+    get_filename_component(_cudart_name "${PPF_CUDA_RUNTIME_DLL}" NAME)
+    add_custom_command(TARGET stage_mms_bridge POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PPF_CUDA_RUNTIME_DLL}" "${package}/${_cudart_name}"
+        VERBATIM)
+endif()
 add_dependencies(MmsPPFBone stage_mms_bridge)
 include("${MMS_SDK_DIR}/cmake/embed_manifest.cmake")
 mms_embed_plugin_manifest(MmsPPFBone plugin.json)

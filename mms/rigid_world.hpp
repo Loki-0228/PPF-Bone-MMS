@@ -74,9 +74,7 @@ inline unsigned SubstepsWithinPace(unsigned normalized, unsigned pace, unsigned 
     return std::clamp(std::min(normalized, pace), 1u, maxSubsteps);
 }
 
-// Optional service-1.3 step attributes. The host marks such a step with
-// h.minor >= 1 and a size covering MmsPhysicsStepV1_1; the base fields keep
-// their original meaning (seconds is authored 30 fps timeline time).
+// Step timing and pacing attributes on MmsPhysicsStepV1.
 struct StepTiming {
     float timelineSpeed;
     uint32_t stepRateHz;
@@ -87,17 +85,13 @@ struct StepTiming {
 inline constexpr uint32_t maxTimingRate = 1000;
 
 inline bool ReadStepTiming(const MmsPhysicsStepV1& step, StepTiming& timing) {
-    if (step.h.minor < 1 || step.h.size < sizeof(MmsPhysicsStepV1_1)) return false;
-    const auto& timed = reinterpret_cast<const MmsPhysicsStepV1_1&>(step);
-    // A malformed record keeps the legacy base fields instead of failing the step.
-    if (!std::isfinite(timed.timelineSpeed) || !(timed.timelineSpeed > 0.f)) return false;
-    if (timed.stepRateHz < 1 || timed.stepRateHz > maxTimingRate) return false;
-    if (timed.referenceRateHz < 1 || timed.referenceRateHz > maxTimingRate) return false;
-    // The host frame budget is wall-clock seconds per catch-up pass; zero means
-    // offline simulation and is valid, negative or over one second is malformed.
-    if (!std::isfinite(timed.frameBudgetSeconds) || timed.frameBudgetSeconds < 0.f ||
-        timed.frameBudgetSeconds > 1.f) return false;
-    timing = {timed.timelineSpeed, timed.stepRateHz, timed.referenceRateHz, timed.frameBudgetSeconds};
+    if (step.h.major != 1 || step.h.minor != 0 || step.h.size < sizeof(MmsPhysicsStepV1)) return false;
+    if (!std::isfinite(step.timelineSpeed) || !(step.timelineSpeed > 0.f)) return false;
+    if (step.stepRateHz < 1 || step.stepRateHz > maxTimingRate) return false;
+    if (step.referenceRateHz < 1 || step.referenceRateHz > maxTimingRate) return false;
+    if (!std::isfinite(step.frameBudgetSeconds) || step.frameBudgetSeconds < 0.f ||
+        step.frameBudgetSeconds > 1.f) return false;
+    timing = {step.timelineSpeed, step.stepRateHz, step.referenceRateHz, step.frameBudgetSeconds};
     return true;
 }
 

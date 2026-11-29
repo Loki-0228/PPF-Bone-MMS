@@ -38,7 +38,11 @@ use std::path::Path;
 /// falling back to an empty one would reject every GPU at run time while
 /// pointing at the device rather than at the unreadable manifest.
 fn generate_supported_sm(cuda_dir: &str) {
-    let manifest = Path::new(cuda_dir).join("cuda_arch.txt");
+    println!("cargo:rerun-if-env-changed=PPF_CUDA_ARCH_FILE");
+    let manifest = match std::env::var("PPF_CUDA_ARCH_FILE") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => Path::new(cuda_dir).join("cuda_arch.txt"),
+    };
     println!("cargo:rerun-if-changed={}", manifest.display());
 
     let text = std::fs::read_to_string(&manifest).unwrap_or_else(|e| {
