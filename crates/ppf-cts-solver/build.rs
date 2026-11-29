@@ -4708,6 +4708,7 @@ fn render_kernel_fragments(emit: &str, keep: impl Fn(&str) -> bool) -> Option<St
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.parent().and_then(Path::parent)?;
     let generator = root.join("crates/ppf-cts-compute/seam/kernelgen.py");
+    println!("cargo:rerun-if-changed={}", generator.display());
     let kernels = manifest.join("src/kernels");
     if !generator.exists() || !kernels.is_dir() {
         return None;

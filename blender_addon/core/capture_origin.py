@@ -135,37 +135,58 @@ def sampling_targets(job, fallback):
     return targets
 
 
-@contextmanager
-def sampling_cache_scope(entries):
-    """Hide all captured caches only while synchronously evaluating a tick.
+_sampling_cache_scopes = []
 
-    Restore before yielding to author UI events. Keeping the whole target set
-    hidden preserves dependencies between captured objects during evaluation.
+
+def _restore_cache_scope(saved):
+    errors = []
+    while saved:
+        mod = saved.pop()
+        try:
+            mod.show_viewport = True
+        except ReferenceError:
+            pass  # The original modifier was removed by a callback.
+        except Exception as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+
+
+def restore_sampling_cache_display():
+    """Flush temporary visibility before a reentrant save serializes Blender data."""
+    for saved in reversed(_sampling_cache_scopes):
+        _restore_cache_scope(saved)
+
+
+@contextmanager
+def sampling_cache_scope():
+    """Temporarily bypass solver PC2 playback during a deformation sample.
+
+    Blender can evaluate dependencies outside the capture queue, view layer,
+    or scene, including object references in Geometry Nodes. Its Python
+    depsgraph iterators omit some of those dependencies. Check the original
+    objects in the open file, and touch only enabled PPF output modifiers.
+    Enter after frame_set has evaluated the authored visibility for the sample
+    frame, so restoration returns to that frame's visibility before yielding.
     """
-    from .pc2 import suspend_mesh_cache_display, resume_mesh_cache_display
-    from .uuid_registry import get_object_by_uuid
+    from .pc2 import MODIFIER_NAME
+
     saved = []
-    seen = set()
+    _sampling_cache_scopes.append(saved)
     try:
-        for entry in entries:
-            uid = entry['obj_uuid']
-            if uid in seen:
+        for obj in bpy.data.objects:
+            if obj.type != 'MESH':
                 continue
-            seen.add(uid)
-            obj = get_object_by_uuid(uid)
-            saved.append((obj, suspend_mesh_cache_display(obj)))
+            mod = obj.modifiers.get(MODIFIER_NAME)
+            if (mod is None or mod.type != 'MESH_CACHE' or mod.cache_format != 'PC2'
+                    or not mod.show_viewport):
+                continue
+            mod.show_viewport = False
+            saved.append(mod)
         yield
     finally:
-        errors = []
-        for obj, prior in reversed(saved):
-            try:
-                resume_mesh_cache_display(obj, prior)
-            except ReferenceError:
-                pass  # The original object was removed by a callback.
-            except Exception as exc:
-                errors.append(exc)
-        if errors:
-            raise errors[0]
+        _sampling_cache_scopes.pop()
+        _restore_cache_scope(saved)
 
 
 def owns_capture_job(job, token):

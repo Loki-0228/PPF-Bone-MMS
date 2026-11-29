@@ -5,7 +5,7 @@
 
 use na::{Matrix2xX, Matrix3xX, Matrix4xX};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Serialize, Deserialize)]
 pub struct MeshInfo {
@@ -193,32 +193,34 @@ fn compute_edge(
     // vertex array shared with rod/tet groups, so they can sit
     // arbitrarily far past any packed-integer radix derived from
     // face count alone.
-    let mut hash = HashMap::<(usize, usize), (usize, usize, usize, Option<usize>)>::new();
+    // Row order also determines the order of contributions to the solver.
+    // Keep surface edges in canonical vertex-pair order after the rod prefix.
+    let mut surface_edges = BTreeMap::<(usize, usize), (usize, usize, usize, Option<usize>)>::new();
     for (i, column) in face.column_iter().enumerate() {
         for j in 0..3 {
             let e = (column[j], column[(j + 1) % 3], i, None);
             let key = (e.0.min(e.1), e.0.max(e.1));
-            if let Some(b) = hash.get_mut(&key) {
+            if let Some(b) = surface_edges.get_mut(&key) {
                 // Record the second face exactly once. A non-manifold edge
                 // (>2 incident faces) keeps a deterministic first-two-face
                 // pair instead of silently overwriting the second slot with
-                // an arbitrary later face. The edge stays in the hash so it
+                // an arbitrary later face. The edge stays in the map so it
                 // survives into mesh.edge and the collision BVH, unlike
                 // compute_hinge which can drop non-manifold edges.
                 if b.3.is_none() {
                     b.3 = Some(i);
                 }
             } else {
-                hash.insert(key, e);
+                surface_edges.insert(key, e);
             }
         }
     }
     let mut edge = Vec::new();
     edge.extend(rod.iter());
-    edge.extend(hash.values().flat_map(|e| [e.0, e.1]));
+    edge.extend(surface_edges.values().flat_map(|e| [e.0, e.1]));
     let mut edge_face = Vec::new();
     edge_face.extend(vec![Vec::new(); rod.shape().1]);
-    edge_face.extend(hash.values().map(|e| {
+    edge_face.extend(surface_edges.values().map(|e| {
         if let Some(i) = e.3 {
             vec![e.2, i]
         } else {
@@ -254,15 +256,15 @@ fn compute_hinge(face: &Matrix3xX<usize>) -> (Matrix4xX<usize>, Vec<Vec<usize>>)
              or delete the duplicate faces) before running the solver."
         );
     }
-    let mut hash =
-        HashMap::<(usize, usize), (usize, usize, usize, Option<usize>, usize, Option<usize>)>::new(
+    let mut hinges =
+        BTreeMap::<(usize, usize), (usize, usize, usize, Option<usize>, usize, Option<usize>)>::new(
         );
     let mut excludes = Vec::new();
     for (i, f) in face.column_iter().enumerate() {
         for j in 0..3 {
             let e = (f[j], f[(j + 1) % 3], f[(j + 2) % 3]);
             let key = (e.0.min(e.1), e.0.max(e.1));
-            if let Some(b) = hash.get_mut(&key) {
+            if let Some(b) = hinges.get_mut(&key) {
                 if b.3.is_some() {
                     excludes.push(key);
                 } else {
@@ -270,19 +272,19 @@ fn compute_hinge(face: &Matrix3xX<usize>) -> (Matrix4xX<usize>, Vec<Vec<usize>>)
                     b.5 = Some(i);
                 }
             } else {
-                hash.insert(key, (e.0, e.1, e.2, None, i, None));
+                hinges.insert(key, (e.0, e.1, e.2, None, i, None));
             }
         }
     }
     for key in excludes {
-        hash.remove(&key);
+        hinges.remove(&key);
     }
-    let hinge = hash
+    let hinge = hinges
         .iter()
         .filter_map(|(_, &(i0, i1, i2, op, _, _))| op.map(|i3| [i0, i1, i2, i3]))
         .flatten()
         .collect::<Vec<_>>();
-    let face_neighbors = hash
+    let face_neighbors = hinges
         .iter()
         .filter_map(|(_, &(_, _, _, _, i, op))| op.map(|j| vec![i, j]))
         .collect::<Vec<_>>();
@@ -343,6 +345,25 @@ fn count_interior_verts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_surface_rows_preserve_orientation_and_adjacency() {
+        let face = Matrix3xX::from_column_slice(&[0, 1, 2, 0, 2, 3, 0, 3, 4]);
+        let rod = Matrix2xX::from_column_slice(&[5, 4]);
+        let (edge, neighbors) = compute_edge(&rod, &face);
+        assert_eq!(
+            edge.as_slice(),
+            &[5, 4, 0, 1, 2, 0, 3, 0, 4, 0, 1, 2, 2, 3, 3, 4]
+        );
+        assert_eq!(
+            neighbors,
+            vec![vec![], vec![0], vec![0, 1], vec![1, 2], vec![2], vec![0], vec![1], vec![2]]
+        );
+
+        let (hinge, neighbors) = compute_hinge(&face);
+        assert_eq!(hinge.as_slice(), &[2, 0, 1, 3, 3, 0, 2, 4]);
+        assert_eq!(neighbors, vec![vec![0, 1], vec![1, 2]]);
+    }
 
     #[test]
     fn compute_hinge_valid_quad_has_one_hinge() {

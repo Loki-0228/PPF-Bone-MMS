@@ -12,6 +12,20 @@ const GATHER_REGION: &str = "pcg.joint_h.gather";
 const INDEX_LABEL: AllocLabel = AllocLabel("body_capture.joint_h_indices");
 const VALUE_LABEL: AllocLabel = AllocLabel("body_capture.joint_h_compact");
 
+#[derive(Default)]
+pub(super) struct Scratch {
+    indices: Buffer<u32>,
+    values: Buffer<f32>,
+}
+
+impl Scratch {
+    pub(super) fn free(&mut self, device: &mut impl Device) -> Result<(), Fault> {
+        let values = self.values.free(device);
+        let indices = self.indices.free(device);
+        values.and(indices)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Disabled,
@@ -136,13 +150,14 @@ fn gather(
     padded: usize,
     input: &[u32],
     values: &mut [f32],
+    scratch: &mut Scratch,
+    retain: bool,
 ) -> Result<bool, Fault> {
     let source_triples = padded / LANES;
     if input.iter().any(|&index| index as usize >= source_triples) {
         return Err(bad("joint gather index"));
     }
-    let mut indices = Buffer::<u32>::none();
-    let mut output = Buffer::<f32>::none();
+    let Scratch { indices, values: output } = &mut *scratch;
     let result: Result<bool, Fault> = (|| {
         // Allocation refusal is optional. Failed fill, transfer, launch or free
         // is still a device fault and must never be retried as a padded read.
@@ -170,11 +185,13 @@ fn gather(
         output.read(d, 0, values)?;
         Ok(true)
     })();
-    let output_cleanup = output.free(d);
-    let indices_cleanup = indices.free(d);
+    let cleanup = if retain && matches!(result, Ok(true)) {
+        Ok(())
+    } else {
+        scratch.free(d)
+    };
     let copied = result?;
-    output_cleanup?;
-    indices_cleanup?;
+    cleanup?;
     Ok(copied)
 }
 
@@ -182,6 +199,8 @@ pub(super) fn read_hessian(
     d: &mut impl Device,
     h: Handle,
     counts: &[u32],
+    scratch: &mut Scratch,
+    retain: bool,
 ) -> Result<Option<Vec<f32>>, Fault> {
     let start = trace_enabled().then(Instant::now);
     match mode() {
@@ -220,7 +239,7 @@ pub(super) fn read_hessian(
         return Ok(None);
     }
     values.resize(triples * LANES, 0.0);
-    if !gather(d, h, padded, &input, &mut values)? {
+    if !gather(d, h, padded, &input, &mut values, scratch, retain)? {
         return Ok(None);
     }
     let read_bytes = values.len() * size_of::<f32>();
@@ -289,7 +308,8 @@ mod tests {
         source.size(&mut device, padded.len(), AllocLabel("test.joint_h")).unwrap();
         source.write(&mut device, 0, &padded).unwrap();
         let mut actual = vec![0.0; count * LANES];
-        assert!(gather(&mut device, source.handle(), padded.len(), &input, &mut actual).unwrap());
+        let mut scratch = Scratch::default();
+        assert!(gather(&mut device, source.handle(), padded.len(), &input, &mut actual, &mut scratch, true).unwrap());
         strip_padding(&counts, &mut actual);
         assert_eq!(actual.iter().map(|lane| lane.to_bits()).collect::<Vec<_>>(), expected);
 
@@ -299,6 +319,14 @@ mod tests {
             assert_eq!(joint.ids, &ids[record * WIDTH..record * WIDTH + count as usize]);
             assert_eq!(joint.h.len(), (count * count) as usize);
         }
+
+        let old_allocations = (scratch.indices.handle().off, scratch.values.handle().off);
+        source.write(&mut device, 0, &[17.0; 3]).unwrap();
+        let mut latest = [0.0; 3];
+        assert!(gather(&mut device, source.handle(), padded.len(), &[0], &mut latest, &mut scratch, true).unwrap());
+        assert_eq!((scratch.indices.handle().off, scratch.values.handle().off), old_allocations);
+        assert_eq!(latest, [17.0; 3]);
+        scratch.free(&mut device).unwrap();
         source.free(&mut device).unwrap();
     }
 
@@ -328,7 +356,7 @@ mod tests {
         let mut source = Buffer::<f32>::none();
         source.size(&mut device, PADDED_RECORD, AllocLabel("test.joint_h")).unwrap();
         let mut output = [0.0; LANES];
-        let result = gather(&mut device, source.handle(), PADDED_RECORD, &[(PADDED_RECORD / LANES) as u32], &mut output);
+        let result = gather(&mut device, source.handle(), PADDED_RECORD, &[(PADDED_RECORD / LANES) as u32], &mut output, &mut Scratch::default(), false);
         assert!(result.unwrap_err().to_string().contains("joint gather index"));
         source.free(&mut device).unwrap();
     }

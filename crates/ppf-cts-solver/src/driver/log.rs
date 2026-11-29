@@ -66,13 +66,9 @@
 //! passed to the same `mark`, and why the value's TYPE rather than the function
 //! name selects the printed shape.
 //!
-//! THE LOCK IS RELEASED BEFORE ANY OUTPUT, AND THAT IS A REQUIREMENT RATHER THAN
-//! A STYLE NOTE. `STATE` is a `std::sync::Mutex`, which is not reentrant, and
-//! `message_text` reads `depth` from it. Any emitter that held the guard across
-//! its own print would deadlock the solver on the first channel it wrote. Every
-//! entry point below therefore locks once, copies out what it needs, drops the
-//! guard, and only then touches a file or stdout. Reviewing a change here: no
-//! `STATE.lock()` result may be alive across a `println!` or a file write.
+//! The file streams and stdout use separate locks. `FILES` serializes writes to
+//! a stream (including deadline flushes). Warnings and transcript lines are
+//! emitted after releasing the file lock.
 
 // `mark` is called from `step.rs` and `set_path` from `mod.rs`. The allow covers
 // `path` and `time`, the two accessors this module exports that no caller reads,
@@ -81,40 +77,53 @@
 #![allow(dead_code)]
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The directory the streams are written into, the clock they are stamped with,
-/// and how deeply nested the section printing them is. All three are
-/// process-global for the same reason `SimpleLog`'s are: they describe one run
-/// and one stdout stream.
-///
-/// `depth` is deliberately NOT thread-local. It describes a position in ONE
-/// output stream, not a position in a thread, so two threads emitting at once
-/// with private depths would interleave two different indents into one stream,
-/// which is less legible rather than more. In practice the question does not
-/// arise: `initialize()`, `advance()` and `step::advance` are the only emitters
-/// and all of them are the step thread, while the rayon workers inside a
-/// dispatch do not log. If that ever changes, the mutex serializes the read and
-/// the worst outcome is an indent taken from a concurrent scope, which is
-/// cosmetic and cannot corrupt a stream file.
-// Separate from STATE: writes never hold the state lock.
-static FILES: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
+// One native run owns one output directory, clock and transcript.
+static DEPTH: Mutex<usize> = Mutex::new(0);
+static FILES: LazyLock<Mutex<LogFiles>> = LazyLock::new(|| Mutex::new(LogFiles::default()));
+static FLUSH_READY: Condvar = Condvar::new();
+static FLUSH_WORKER_STARTED: OnceLock<bool> = OnceLock::new();
 const MAX_OPEN_FILES: usize = 64;
+const STREAM_BUFFER_BYTES: usize = 4 * 1024;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
-static STATE: Mutex<LogState> = Mutex::new(LogState {
-    directory: None,
-    time: 0.0,
-    depth: 0,
-});
+type WriteFailure = (PathBuf, io::Error);
 
-struct LogState {
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum StreamKey {
+    Channel(&'static str, Cow<'static, str>),
+    Section(Cow<'static, str>),
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum WriteMode {
+    Reopen,
+    #[default]
+    Immediate,
+    Buffered,
+}
+
+#[derive(Default)]
+struct LogFiles {
     directory: Option<PathBuf>,
+    streams: HashMap<StreamKey, Stream>,
     time: f64,
-    depth: usize,
+    time_prefix: String,
+    line: String,
+    mode: WriteMode,
+    pending_since: Option<Instant>,
+}
+
+struct Stream {
+    path: PathBuf,
+    writer: BufWriter<File>,
 }
 
 /// What a channel records, and how it prints.
@@ -139,7 +148,10 @@ pub enum Marked {
     /// away everything under a millisecond: measured on a small fixture, every
     /// timer row became literally `0`. Recording the fraction costs nothing and
     /// leaves the printed log unchanged.
-    Elapsed { shown_millis: u64, recorded_millis: f64 },
+    Elapsed {
+        shown_millis: u64,
+        recorded_millis: f64,
+    },
     /// Recorded, never printed. A channel that feeds a later analysis rather
     /// than a reader watching the run takes this, so instrumentation can keep
     /// its stream without adding a line to the transcript.
@@ -173,7 +185,9 @@ impl Marked {
     fn recorded(&self) -> f64 {
         match *self {
             Marked::Number(value) | Marked::Quiet(value) => value,
-            Marked::Elapsed { recorded_millis, .. } => recorded_millis,
+            Marked::Elapsed {
+                recorded_millis, ..
+            } => recorded_millis,
         }
     }
 
@@ -203,7 +217,6 @@ impl Marked {
 /// which already hold a built string, call it directly.
 pub fn message_text(text: &str) {
     let depth = current_depth();
-    let mut line = String::with_capacity(text.len() + 3 * depth);
     // THE OUTERMOST SECTION IS FLUSH LEFT, so the indent is (depth - 1) * 3.
     //
     // Nothing in this solver nests a section inside another, so the loop never
@@ -211,6 +224,11 @@ pub fn message_text(text: &str) {
     // maintained rather than dropped: it is what a nested scope would need, and
     // a reader should not have to work out whether an indent was lost or was
     // never produced.
+    if depth <= 1 {
+        println!("{text}");
+        return;
+    }
+    let mut line = String::with_capacity(text.len() + 3 * (depth - 1));
     for _ in 1..depth {
         line.push_str("   ");
     }
@@ -242,8 +260,28 @@ pub(crate) use message;
 /// and the reason, which is strictly more than that line would say about a
 /// directory that is not there.
 pub fn set_path(path: &Path) -> bool {
-    if let Ok(mut files) = FILES.lock() { files.clear(); }
-    if let Err(error) = std::fs::create_dir_all(path) {
+    let created = std::fs::create_dir_all(path);
+    let mode = match std::env::var_os("PPF_LOG_REUSE_HANDLES") {
+        Some(value) if value != "1" => WriteMode::Reopen,
+        _ if created.is_ok()
+            && std::env::var_os("PPF_LOG_BUFFERED").is_some_and(|value| value == "1")
+            && *FLUSH_WORKER_STARTED.get_or_init(start_flush_worker) =>
+        {
+            WriteMode::Buffered
+        }
+        _ => WriteMode::Immediate,
+    };
+    if let Ok(mut files) = FILES.lock() {
+        let errors = files.flush();
+        files.streams.clear();
+        files.directory = created.as_ref().ok().map(|()| path.to_path_buf());
+        files.mode = mode;
+        let time = files.time;
+        files.set_time(time);
+        drop(files);
+        report_failures(errors);
+    }
+    if let Err(error) = created {
         log::warn!(
             "solver driver: cannot create the log directory {}: {error}. The per-step indicator \
              streams will not be written for this run.",
@@ -251,16 +289,13 @@ pub fn set_path(path: &Path) -> bool {
         );
         return false;
     }
-    if let Ok(mut state) = STATE.lock() {
-        state.directory = Some(path.to_path_buf());
-    }
     message!("* data_directory_path path = {}", path.display());
     true
 }
 
 /// The directory the streams go in, or `None` when no path was set.
 pub fn path() -> Option<PathBuf> {
-    STATE.lock().ok().and_then(|state| state.directory.clone())
+    FILES.lock().ok().and_then(|files| files.directory.clone())
 }
 
 /// Stamp the simulation time every subsequent line carries, and announce it.
@@ -268,14 +303,14 @@ pub fn path() -> Option<PathBuf> {
 /// The line is `* time = %g`, C's shortest-of-two-forms conversion, which is
 /// neither of the shapes the rest of this module writes.
 pub fn set_time(time: f64) {
-    if let Ok(mut state) = STATE.lock() {
-        state.time = time;
+    if let Ok(mut files) = FILES.lock() {
+        files.set_time(time);
     }
     message!("* time = {}", c_general(time));
 }
 
 pub fn time() -> f64 {
-    STATE.lock().map(|state| state.time).unwrap_or(0.0)
+    FILES.lock().map(|files| files.time).unwrap_or(0.0)
 }
 
 /// Record one value under `<scope>.<channel>` and, unless it is `Quiet`, print
@@ -298,18 +333,12 @@ pub fn time() -> f64 {
 /// `ppf_cts_core::parsers::extract_pair` does when it harvests the same name out
 /// of this source. No channel in the tree carries a space today; keeping the
 /// rule means a future one cannot name a file and a registry entry differently.
-pub fn mark(scope: &str, channel: &str, value: impl Into<Marked>) {
+pub fn mark(scope: &'static str, channel: &'static str, value: impl Into<Marked>) {
     let marked = value.into();
-    let channel = if channel.contains(' ') {
-        Cow::Owned(channel.replace(' ', "_"))
-    } else {
-        Cow::Borrowed(channel)
-    };
-    if let Some((directory, time)) = sink() {
-        let path = directory.join(format!("{scope}.{channel}.out"));
-        append(&path, &format_line(time, marked.recorded()));
-    }
-    if let Some(text) = marked.printed(&channel) {
+    let channel = normalized_name(channel);
+    let printed = marked.printed(&channel);
+    record(StreamKey::Channel(scope, channel), marked.recorded());
+    if let Some(text) = printed {
         message_text(&text);
     }
 }
@@ -322,15 +351,15 @@ pub fn mark(scope: &str, channel: &str, value: impl Into<Marked>) {
 /// `ppf-cts-server`'s response summary pins as the addon's `time-per-step`
 /// cell.
 pub struct Section {
-    name: String,
+    name: Cow<'static, str>,
     start: Instant,
 }
 
 impl Section {
-    pub fn new(name: &str) -> Self {
-        let name = name.replace(' ', "_");
-        if let Ok(mut state) = STATE.lock() {
-            state.depth += 1;
+    pub fn new(name: &'static str) -> Self {
+        let name = normalized_name(name);
+        if let Ok(mut depth) = DEPTH.lock() {
+            *depth += 1;
         }
         // The header prints AFTER the increment here, and the footer prints
         // BEFORE the decrement in the drop below, so the two sit at the same
@@ -345,103 +374,207 @@ impl Section {
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // Include the cost of publishing the section's channels in its elapsed
+        // time. The total itself is written immediately after it is measured.
+        flush();
         let millis = self.start.elapsed().as_millis() as u64;
-        message_text(&format!("===== {}: {} =====", self.name, tstr(millis)));
-        record_section(&self.name, millis);
-        if let Ok(mut state) = STATE.lock() {
+        let name = &self.name;
+        message_text(&format!("===== {name}: {} =====", tstr(millis)));
+        // This section's stream supplies the dashboard's time-per-step value.
+        // Publish it and all channel rows at each completed or rejected advance.
+        record(StreamKey::Section(name.clone()), millis as f64);
+        if let Ok(mut depth) = DEPTH.lock() {
             // Saturating because a poisoned mutex can leave the matching
             // increment unrecorded, and an underflow in a diagnostic would
             // panic a run that is otherwise healthy.
-            state.depth = state.depth.saturating_sub(1);
+            *depth = depth.saturating_sub(1);
         }
     }
 }
 
-/// Append the section's own total to `<dir>/<name>.out`.
-///
-/// A DIFFERENT FILE SHAPE from a channel's: `<name>.out`, with no channel
-/// segment. `ppf-cts-server`'s summary reads `advance.out` as `time-per-step`,
-/// so this is the file behind that cell.
-fn record_section(name: &str, millis: u64) {
-    let Some((directory, time)) = sink() else {
-        return;
-    };
-    let path = directory.join(format!("{name}.out"));
-    append(&path, &format_line(time, millis as f64));
+fn normalized_name(name: &'static str) -> Cow<'static, str> {
+    if name.contains(' ') {
+        Cow::Owned(name.replace(' ', "_"))
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
-/// The section depth, copied out and the guard dropped before the caller
-/// prints.
+/// The section depth, copied out before touching stdout.
 fn current_depth() -> usize {
-    STATE.lock().map(|state| state.depth).unwrap_or(0)
+    DEPTH.lock().map(|depth| *depth).unwrap_or(0)
 }
 
-/// The directory and the clock a stream line needs, copied out and the guard
-/// dropped before the caller opens anything.
-///
-/// `None` means no path was set, which is the case a run with no output
-/// directory is in.
-fn sink() -> Option<(PathBuf, f64)> {
-    let state = STATE.lock().ok()?;
-    let directory = state.directory.clone()?;
-    Some((directory, state.time))
+fn record(key: StreamKey, value: f64) {
+    let error = match FILES.lock() {
+        Ok(mut files) => files.record(key, value).err(),
+        Err(_) => return,
+    };
+    report_failures(error);
 }
 
-/// Append one already-formatted line, reporting rather than failing.
-fn append(path: &Path, line: &str) {
-    if std::env::var_os("PPF_LOG_REUSE_HANDLES").map_or(true, |v| v == "1") {
-        if let Ok(mut files) = FILES.lock() {
-            if let Some(index) = files.iter().position(|(p, _)| p == path) {
-                if let Err(error) = files[index].1.write_all(line.as_bytes()) {
-                    log::warn!("solver driver: cannot append to {}: {error}", path.display());
-                    files.remove(index);
-                }
-                return;
+impl LogFiles {
+    fn set_time(&mut self, time: f64) {
+        self.time = time;
+        self.time_prefix.clear();
+        let _ = write!(self.time_prefix, "{time:.6} ");
+    }
+
+    fn record(&mut self, key: StreamKey, value: f64) -> Result<(), WriteFailure> {
+        let Some(directory) = &self.directory else {
+            return Ok(());
+        };
+        self.line.clear();
+        self.line.push_str(&self.time_prefix);
+        write_value(&mut self.line, value);
+
+        let buffered = self.mode == WriteMode::Buffered && matches!(&key, StreamKey::Channel(..));
+        let mut eviction_error = None;
+        if let Some(stream) = self.streams.get_mut(&key) {
+            if let Err(error) = stream.writer.write_all(self.line.as_bytes()) {
+                let stream = self.streams.remove(&key).expect("cached stream");
+                return Err((stream.path, error));
             }
-            if files.len() >= MAX_OPEN_FILES { files.remove(0); }
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                Ok(mut file) => {
-                    match file.write_all(line.as_bytes()) {
-                        Ok(()) => files.push((path.to_path_buf(), file)),
-                        Err(error) => log::warn!("solver driver: cannot append to {}: {error}", path.display()),
+        } else {
+            let path = match &key {
+                StreamKey::Section(section) => directory.join(format!("{section}.out")),
+                StreamKey::Channel(scope, channel) => {
+                    directory.join(format!("{scope}.{channel}.out"))
+                }
+            };
+            let file = OpenOptions::new().create(true).append(true).open(&path);
+            let mut file = file.map_err(|error| (path.clone(), error))?;
+            if self.mode == WriteMode::Reopen {
+                return file
+                    .write_all(self.line.as_bytes())
+                    .map_err(|error| (path, error));
+            }
+            if self.streams.len() == MAX_OPEN_FILES {
+                let evicted_key = self
+                    .streams
+                    .keys()
+                    .next()
+                    .expect("full stream cache")
+                    .clone();
+                if let Some(mut evicted) = self.streams.remove(&evicted_key) {
+                    eviction_error = evicted
+                        .writer
+                        .flush()
+                        .err()
+                        .map(|error| (evicted.path, error));
+                }
+            }
+            let capacity = if buffered { STREAM_BUFFER_BYTES } else { 0 };
+            let mut writer = BufWriter::with_capacity(capacity, file);
+            writer
+                .write_all(self.line.as_bytes())
+                .map_err(|error| (path.clone(), error))?;
+            self.streams.insert(key, Stream { path, writer });
+        }
+        if buffered && self.pending_since.is_none() {
+            self.pending_since = Some(Instant::now());
+            FLUSH_READY.notify_one();
+        }
+        eviction_error.map_or(Ok(()), Err)
+    }
+
+    fn flush(&mut self) -> Vec<WriteFailure> {
+        let mut errors = Vec::new();
+        if self.pending_since.take().is_some() {
+            self.streams.retain(|_, stream| {
+                if !stream.writer.buffer().is_empty() {
+                    if let Err(error) = stream.writer.flush() {
+                        errors.push((stream.path.clone(), error));
+                        return false;
                     }
                 }
-                Err(error) => log::warn!("solver driver: cannot open {}: {error}", path.display()),
-            }
-            return;
+                true
+            });
+        }
+        errors
+    }
+}
+
+fn report_failures(errors: impl IntoIterator<Item = WriteFailure>) {
+    for (path, error) in errors {
+        log::warn!("solver driver: cannot write to {}: {error}", path.display());
+    }
+}
+
+/// Publish pending rows to running readers before a lifecycle boundary.
+/// The default immediate mode has no pending rows.
+pub fn flush() {
+    let errors = match FILES.lock() {
+        Ok(mut files) => files.flush(),
+        Err(_) => return,
+    };
+    report_failures(errors);
+}
+
+/// A panic hook must be able to run while the current thread owns FILES.
+pub fn try_flush() {
+    let errors = match FILES.try_lock() {
+        Ok(mut files) => files.flush(),
+        Err(_) => return,
+    };
+    report_failures(errors);
+}
+
+fn start_flush_worker() -> bool {
+    match std::thread::Builder::new()
+        .name("ppf-metric-flush".into())
+        .spawn(flush_worker)
+    {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!(
+                "solver driver: cannot start metric flusher: {error}; using immediate writes"
+            );
+            false
         }
     }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        Ok(mut file) => {
-            if let Err(error) = file.write_all(line.as_bytes()) {
-                log::warn!("solver driver: cannot append to {}: {error}", path.display());
+}
+
+fn flush_worker() {
+    while let Ok(files) = FILES.lock() {
+        let Ok(mut files) = FLUSH_READY.wait_while(files, |files| files.pending_since.is_none())
+        else {
+            return;
+        };
+        let Some(since) = files.pending_since else {
+            continue;
+        };
+        let remaining = FLUSH_INTERVAL.saturating_sub(since.elapsed());
+        if !remaining.is_zero() {
+            // Recheck the current deadline after notifications and spurious
+            // wakeups. Section completion may have published the old batch.
+            if FLUSH_READY.wait_timeout(files, remaining).is_err() {
+                return;
             }
+            continue;
         }
-        Err(error) => {
-            log::warn!("solver driver: cannot open {}: {error}", path.display());
-        }
+        let errors = files.flush();
+        drop(files);
+        report_failures(errors);
     }
 }
 
 /// One stream line, in the C spelling every reader of these files parses.
+#[cfg(test)]
 fn format_line(time: f64, value: f64) -> String {
     let mut line = format!("{time:.6} ");
-    // A WHOLE NUMBER TAKES THE INTEGER FORM and everything else takes the
-    // exponential form. A non-finite value has no whole part, so it takes the
-    // exponential branch
-    // and is written rather than silently dropped: a NaN in an indicator stream
-    // is the most interesting line in the file.
+    write_value(&mut line, value);
+    line
+}
+
+fn write_value(line: &mut String, value: f64) {
+    // Whole numbers take the integer form. Keep non-finite values visible.
     if value.is_finite() && value.fract() == 0.0 {
         let _ = write!(line, "{}", value as i32);
     } else {
         line.push_str(&c_exponential(value, 6));
     }
     line.push('\n');
-    line
 }
 
 /// An elapsed duration in words, the bounds `tstr` in
@@ -572,6 +705,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completed_batch_publishes_ordered_rows_and_failed_streams_can_reopen() {
+        let root = std::env::temp_dir().join(format!("ppf_log_stream_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut files = LogFiles {
+            directory: Some(root.clone()),
+            mode: WriteMode::Buffered,
+            ..LogFiles::default()
+        };
+        let key = StreamKey::Channel("advance", Cow::Borrowed("iter"));
+        let output = root.join("advance.iter.out");
+        // Simulate an unavailable output file, and then release it.
+        std::fs::create_dir(&output).unwrap();
+        files.set_time(0.5);
+        assert!(files.record(key.clone(), 99.0).is_err());
+        std::fs::remove_dir(&output).unwrap();
+        files.record(key.clone(), 1.5).unwrap();
+        files.set_time(1.0);
+        files.record(key.clone(), 25.0).unwrap();
+        assert!(std::fs::read(&output).unwrap().is_empty());
+        assert!(files.flush().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "0.500000 1.500000e+00\n1.000000 25\n"
+        );
+
+        for i in 0..MAX_OPEN_FILES + 6 {
+            let name = Cow::Owned(format!("sample_{i}"));
+            files
+                .record(StreamKey::Channel("eviction", name), 0.0)
+                .unwrap();
+        }
+        assert_eq!(files.streams.len(), MAX_OPEN_FILES);
+        assert!(files.flush().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("eviction.sample_0.out")).unwrap(),
+            "1.000000 0\n"
+        );
+        files.streams.clear();
+        files.mode = WriteMode::Immediate;
+        files.record(key, 26.0).unwrap();
+        assert!(std::fs::read_to_string(output)
+            .unwrap()
+            .ends_with("1.000000 26\n"));
+        drop(files);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_whole_number_takes_the_integer_form() {
         // The integer form, `%f %d`: no exponent on a whole value.
         assert_eq!(format_line(0.5, 12.0), "0.500000 12\n");
@@ -671,7 +852,10 @@ mod tests {
         );
         // And the recorded fraction reaches the file in the exponential form,
         // because it is not a whole number.
-        assert_eq!(format_line(0.5, marked.recorded()), "0.500000 7.900000e+00\n");
+        assert_eq!(
+            format_line(0.5, marked.recorded()),
+            "0.500000 7.900000e+00\n"
+        );
     }
 
     #[test]
@@ -709,28 +893,3 @@ mod tests {
         );
     }
 }
-#[cfg(test)]
-mod reuse_handle_tests {
- use super::*;
- #[test]
- fn live_format_reset_error_bound_and_timing() {
-  let root=std::env::temp_dir().join(format!("ppf_log_reuse_{}",std::process::id()));
-  std::fs::create_dir_all(&root).unwrap();
-  let baseline=root.join("baseline.out"); let cached=root.join("cached.out");
-  let lines:Vec<_>=(0..10000).map(|i|format_line(i as f64*0.01, (i as f64)*0.123)).collect();
-  std::env::set_var("PPF_LOG_REUSE_HANDLES","0"); let t=Instant::now(); for l in &lines { append(&baseline,l); } let old=t.elapsed();
-  std::env::remove_var("PPF_LOG_REUSE_HANDLES"); let t=Instant::now(); for l in &lines { append(&cached,l); } let new=t.elapsed();
-  assert_eq!(std::fs::read(&baseline).unwrap(),std::fs::read(&cached).unwrap());
-  append(&cached,"LIVE\n"); assert!(std::fs::read_to_string(&cached).unwrap().ends_with("LIVE\n"));
-  assert_eq!(FILES.lock().unwrap().len(),1);
-  assert!(set_path(&root.join("another"))); assert_eq!(FILES.lock().unwrap().len(),0);
-  append(&root.join("missing").join("cannot.out"),"x\n"); assert_eq!(FILES.lock().unwrap().len(),0);
-  for i in 0..70 {append(&root.join(format!("{i}.out")),"x\n");} assert_eq!(FILES.lock().unwrap().len(),MAX_OPEN_FILES);
-  assert!(set_path(&root)); assert_eq!(FILES.lock().unwrap().len(),0);
-  std::env::remove_var("PPF_LOG_REUSE_HANDLES");
-  println!("10k append no-cache={:?}, cache={:?}",old,new);
-  std::fs::remove_dir_all(root).unwrap();
- }
-}
-
-

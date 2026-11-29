@@ -59,6 +59,9 @@ def candidate_switches(backend, mode):
         raise ValueError(f"unknown backend {backend!r}")
     if mode == "animation":
         switches.append("ANIMATION_BOUNDED_PROGRESS")
+        if backend == "cuda":
+            switches.extend(("INTERSECTION_SKIP_ZERO_OFFSET", "BODY_FULL_SCRATCH_REUSE",
+                             "BODY_FULL_CAPTURE_SCRATCH_REUSE"))
     elif mode != "strict":
         raise ValueError(f"unknown mode {mode!r}")
     options = {"PPF_" + switch: "1" for switch in switches}

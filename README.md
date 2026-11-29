@@ -10,20 +10,20 @@ PPF-Bone 是由 keqingsdog 维护的独立骨骼物理分支与发行版。它�
 
 ### 安装和使用
 
-**当前下载：** Blender 插件 **1.0.68**；Windows x64 求解器 **2026.11.24**。插件和求解器分别发版。
+**当前下载：** Blender 插件 **1.0.69**；Windows x64 求解器 **2026.11.29**。插件和求解器分别发版。
 
-1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.11.24/PPF-Bone-Windows-CPU-CUDA-2026.11.24.zip)，其中包含便携 Python。
-2. 下载 [Blender 插件 1.0.68 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.68/PPF-Bone-Blender-1.0.68.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向上一步解压后的文件夹。
+1. 下载并解压 [Windows x64 求解器 ZIP（CPU / CUDA）](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.11.29/PPF-Bone-Windows-CPU-CUDA-2026.11.29.zip)，其中包含便携 Python。
+2. 下载 [Blender 插件 1.0.69 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.69/PPF-Bone-Blender-1.0.69.zip)。在 Blender 中使用“从磁盘安装”，然后在插件设置中将求解器路径指向上一步解压后的文件夹。
 3. 配置骨骼代理和连接，传输场景并运行模拟，再获取结果和烘焙动画。
 
 本分支发布的预编译求解器仅支持 Windows x64，目前没有 Linux 或 macOS 的预编译求解器。
 
 ### 本次更新
 
-- [Blender 插件 1.0.68](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.68)：新增动画模式开关、独立骨骼动作捕获和清除；骨骼、Static 和 Pin 可共用时间轴采样，传输可复用有效捕获。蒙皮权重拟合新增「厚度偏移」，可给拟合代理增厚。
-- [Windows 求解器 2026.11.24](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.24)：优化骨骼关节求解和碰撞检测。严格模式仍是默认；动画模式在下一次传输后生效，续算沿用会话模式。动画模式的轨迹和耗时可能随场景变化。
+- 修复重新捕获骨骼和 Pin 动画时旧求解回放影响采样的问题。面板的 CG 容差直接传给求解器，动画模式仍按会话保存。[Blender 插件 1.0.69](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.69)
+- 新网格、骨骼和混合模拟共用整体相对 L1 收敛判定。修复了部分多 Pin 与求解缩步问题，CUDA 动画模式复用临时缓冲，并省去可证明无结果的零偏移相交检查。旧存档续算沿用原判定。[Windows 求解器 2026.11.29](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.29)
 
-[下载 2026.11.24 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.24.zip)。
+[下载 2026.11.29 求解器源码](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.29.zip)。
 
 ## English
 
@@ -33,20 +33,20 @@ In Blender, create rigid or soft proxies for individual bones, connect bone chai
 
 ### Installation and use
 
-**Current downloads:** Blender add-on **1.0.68** and Windows x64 solver **2026.11.24**. The add-on and solver have separate releases.
+**Current downloads:** Blender add-on **1.0.69** and Windows x64 solver **2026.11.29**. The add-on and solver have separate releases.
 
-1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.11.24/PPF-Bone-Windows-CPU-CUDA-2026.11.24.zip), which includes portable Python.
-2. Download the [Blender add-on 1.0.68 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.68/PPF-Bone-Blender-1.0.68.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the folder extracted in step 1.
+1. Download and extract the [Windows x64 solver ZIP (CPU / CUDA)](https://github.com/keqingsdog/PPF-Bone/releases/download/solver-2026.11.29/PPF-Bone-Windows-CPU-CUDA-2026.11.29.zip), which includes portable Python.
+2. Download the [Blender add-on 1.0.69 ZIP](https://github.com/keqingsdog/PPF-Bone/releases/download/v1.0.69/PPF-Bone-Blender-1.0.69.zip). In Blender, choose Install from Disk, then point the solver path in the add-on settings to the folder extracted in step 1.
 3. Configure bone proxies and connections, transfer the scene and run the simulation, then fetch the results and bake animation.
 
 Prebuilt solver releases from this fork support Windows x64 only. No prebuilt Linux or macOS solver is provided by this fork.
 
 ### What's new
 
-- [Blender add-on 1.0.68](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.68): Added an Animation Mode toggle and independent bone-motion capture and clearing. Bones, static meshes, and pins can share a timeline pass, and Transfer can reuse valid captures. Skin-weight fitting now includes a Thickness Offset to thicken fitted proxies.
-- [Windows solver 2026.11.24](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.24): Optimized bone-joint solving and collision detection. Strict remains the default. Animation Mode takes effect on the next transfer, and resume keeps the session's mode. Animation Mode can change trajectories and runtime depending on the scene.
+- Recapturing bone and pin animation now samples the source animation independently of cached simulation playback. Transfer preserves the session's animation mode and numerical CG tolerance. [Blender add-on 1.0.69](https://github.com/keqingsdog/PPF-Bone/releases/tag/v1.0.69)
+- New mesh, skeletal and mixed simulations use a single relative L1 convergence criterion. This release fixes several pin and step-retry cases. CUDA Animation Mode reuses solver buffers and skips intersection checks when a zero offset proves they cannot report a hit. Existing checkpoints retain their original convergence policy. [Windows solver 2026.11.29](https://github.com/keqingsdog/PPF-Bone/releases/tag/solver-2026.11.29)
 
-[Download the 2026.11.24 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.24.zip).
+[Download the 2026.11.29 solver source](https://github.com/keqingsdog/PPF-Bone/archive/refs/tags/solver-2026.11.29.zip).
 
 ## License and attribution / 许可与署名
 

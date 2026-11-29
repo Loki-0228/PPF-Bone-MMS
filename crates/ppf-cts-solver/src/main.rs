@@ -24,6 +24,7 @@ mod checkpoint_commit;
 mod checkpoint_history;
 mod checkpoint_state_marker;
 mod checkpoint_sand;
+mod checkpoint_plane_friction;
 mod checkpoint_values;
 mod resume_request;
 mod joint_root_motion_wire;
@@ -412,6 +413,7 @@ fn main() {
     }
     let sim_args = scene.args();
     let mut param = builder::make_param(&sim_args);
+    let retry_request = AdaptiveCgRequest::from_env().unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
     let mixed_pcg = sim_args.pcg_precision != args::PcgPrecision::Fp32;
     if mixed_pcg {
         eprintln!("PCG_PRECISION_UNSUPPORTED: FP16 PCG has been retired; rebuild and run the scene from the beginning with FP32");
@@ -482,12 +484,61 @@ fn main() {
             [joint::JOINT_FILE,joint_root_motion_binding::ROOT_MOTION_FILE,soft_joint::FILE,cross_links::FILE,pmx_joints::FILE,connected_collision_native::CROSS_FILE].iter().any(|p|std::path::Path::new(&program_args.path).join(p).exists());
         let versioned_history=checkpoint_history::read_versioned(std::path::Path::new(&program_args.output),program_args.load,required)
             .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
-        let history=versioned_history.as_ref().map(|h|h.legacy().clone());
+        let history = versioned_history.as_ref().map(|h| h.legacy().clone());
+        let saved_retry = versioned_history.as_ref().map(|h| {
+            use driver::adaptive_controller::AdaptiveCgPolicy::*;
+            if h.pending_intervals().is_some() { Interval } else if h.legacy().adaptive_enabled { Sticky } else { Disabled }
+        });
+        backend.adaptive_cg_policy = Some(retry_request.effective(saved_retry, true, ||
+            cg_intervals_supported(&scene, &dataset, param.playback, prepared_curves.is_some()),
+        ).unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)}));
+        let recursive_mesh_history = versioned_history.as_ref().is_some_and(|h| h.uses_recursive_mesh());
+        if recursive_mesh_history != state_requirement.uses_recursive_mesh() {
+            eprintln!("CHECKPOINT_MESH_PCG_INVALID: State and runtime history disagree about the acceptance policy");
+            std::process::exit(2);
+        }
+        let saved_mesh_policy = if recursive_mesh_history {
+            args::MeshResidualPolicy::UpstreamRecursive
+        } else {
+            args::MeshResidualPolicy::Strict
+        };
+        backend.mesh_residual_policy = if decoded_state.global_pcg {
+            args::MeshResidualPolicy::Native
+        } else if decoded_state.native_pcg {
+            args::MeshResidualPolicy::NativeGrouped
+        } else {
+            mesh_pcg_requested_policy(&program_args).and_then(|request| {
+                restored_mesh_pcg_policy(request, saved_mesh_policy, &scene, &dataset, prepared_curves.is_some())
+            }).unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)})
+        };
         if backend.state.curr_frame!=program_args.load||backend.state.curr_vertex.ncols()!=dataset.vertex.curr.size as usize||backend.state.prev_vertex.ncols()!=dataset.vertex.prev.size as usize||!backend.state.time.is_finite()||backend.state.time<0.||
             !backend.state.prev_dt.is_finite()||backend.state.prev_dt<=0.||
             !backend.state.curr_vertex.iter().chain(backend.state.prev_vertex.iter()).all(|v|v.is_finite()){
             eprintln!("CHECKPOINT_STATE_INVALID: frame/clock/nonfinite accepted history");std::process::exit(2);
         }
+        let plane_history = history.as_ref().filter(|h| h.scene_uuid == checkpoint_plane_friction::HISTORY_ID);
+        let plane_setup = (|| -> Result<_, String> {
+            match (decoded_state.plane.as_deref(), plane_history) {
+                (None, None) => Ok(None),
+                (Some(block), Some(history)) => {
+                    if !checkpoint_plane_friction::resume_allowed()
+                        || !checkpoint_plane_friction::eligible(&scene, &dataset, prepared_curves.is_some())
+                    {
+                        return Err("CHECKPOINT_PLANE_FRICTION_INVALID: checkpoint requires enabled analytic-plane friction and the compatible CPU scene".into());
+                    }
+                    let input_root = std::path::Path::new(&program_args.path);
+                    let input = checkpoint_plane_friction::input_identity(input_root)?;
+                    if history.scene_inputs_sha256 != input {
+                        return Err("CHECKPOINT_PLANE_FRICTION_INVALID: native mesh, plane, or parameter inputs changed".into());
+                    }
+                    let accepted = checkpoint_plane_friction::decode(block, &input, &decoded_state.payload, &backend.state)?;
+                    checkpoint_plane_friction::validate_contacts(&accepted, &dataset, &backend.state)?;
+                    Ok(Some(checkpoint_plane_friction::Session { input, restored: Some(accepted) }))
+                }
+                _ => Err("CHECKPOINT_PLANE_FRICTION_INVALID: missing State block or matching runtime history".into()),
+            }
+        })();
+        backend.plane_friction_checkpoint = plane_setup.unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let request=resume_request::validate(program_args.load,program_args.target_frame,sim_args.frames,sim_args.fps,Some(backend.state.time))
             .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let soft_owned=scene.joint_input.as_ref().map(|i|cross_links::prepare_batch(i,scene.args().world_scaling as f64)).transpose()
@@ -591,6 +642,9 @@ fn main() {
         );
         backend.run(&program_args, &sim_args, dataset, param, scene, installed_curves.as_ref(), prepared_curves.as_ref());
     } else {
+        let fresh_retry_policy = retry_request.effective(None, false, ||
+            cg_interval_scene_supported(&scene, param.playback, prepared_curves.is_some()),
+        ).unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let fresh_continuous = scene.joint_input.as_ref().is_some_and(|input| input.records().joints.iter().any(|j|
             j.wire.enabled && j.wire.angular_control_v1.as_ref().is_some_and(|c| c.coordinate_model == twist_overlay::CONTINUOUS_MODEL)));
         let fresh_overlay = if fresh_continuous {
@@ -612,6 +666,7 @@ fn main() {
         }
         info!("Initializing mesh...");
         let mut backend = backend::Backend::new(scene.make_mesh());
+        backend.adaptive_cg_policy = Some(fresh_retry_policy);
         if let Some(overlay) = fresh_overlay { backend.twist_checkpoint_context = Some(overlay.checkpoint_context(false)); }
         if let Some(validated)=scene.joint_input.as_ref().map(|input|input.records()) {
             if validated.joints.iter().any(|j|j.wire.enabled && j.wire.angular_control_v1.as_ref().is_some_and(|c|c.coordinate_model==material_spin_history::MODEL)) {
@@ -657,6 +712,16 @@ fn main() {
             .transpose().unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
         let installed_curves=cross_links::merge_curves(scene.joint_input.as_ref(),installed_curves,&scene,Some(&dataset))
             .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
+        backend.mesh_residual_policy = args::MeshResidualPolicy::Native;
+        if checkpoint_plane_friction::requested() {
+            if checkpoint_plane_friction::eligible(&scene, &dataset, installed_curves.is_some()) {
+                let input = checkpoint_plane_friction::input_identity(std::path::Path::new(&program_args.path))
+                    .unwrap_or_else(|e|{eprintln!("{e}");std::process::exit(2)});
+                backend.plane_friction_checkpoint = Some(checkpoint_plane_friction::Session { input, restored: None });
+            } else {
+                eprintln!("PPF_PLANE_FRICTION: scene outside the fixed analytic-plane CPU scope");
+            }
+        }
         if prepared_curves.is_some(){scene.export_param_summary(&program_args, &props, &face_area, &tet_volumes);}
         let mut mass_file = OpenOptions::new()
             .create(true)
@@ -859,6 +924,121 @@ fn prune_out_streams(output: &str, load: i32) {
         }
         std::fs::write(&path, kept).unwrap_or(());
     }
+}
+
+struct AdaptiveCgRequest {
+    retry: Option<bool>,
+    interval: Option<bool>,
+}
+
+impl AdaptiveCgRequest {
+    fn from_env() -> Result<Self, String> {
+        fn requested(name: &str) -> Result<Option<bool>, String> {
+            match std::env::var_os(name) {
+                None => Ok(None),
+                Some(value) if value == "0" => Ok(Some(false)),
+                Some(value) if value == "1" => Ok(Some(true)),
+                Some(_) => Err(format!("CG_ADAPTIVE_INVALID: {name} expects 0 or 1")),
+            }
+        }
+        Ok(Self {
+            retry: requested("PPF_ADAPTIVE_CG_RETRY")?,
+            interval: requested("PPF_ADAPTIVE_CG_INTERVAL")?,
+        })
+    }
+
+    fn effective(
+        &self,
+        saved: Option<driver::adaptive_controller::AdaptiveCgPolicy>,
+        resuming: bool,
+        supports_intervals: impl FnOnce() -> bool,
+    ) -> Result<driver::adaptive_controller::AdaptiveCgPolicy, String> {
+        use driver::adaptive_controller::AdaptiveCgPolicy::{Disabled, Interval, Sticky};
+        const UNSUPPORTED: &str = "CG_ADAPTIVE_INTERVAL_UNSUPPORTED: use CPU mesh with fixed timing and no joint, grain, or animation mode";
+        const MISMATCH: &str = "CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: explicit retry settings disagree with the saved policy";
+        if let Some(policy) = saved {
+            let requested_retry = if self.interval == Some(true) { Some(true) } else { self.retry };
+            if requested_retry.is_some_and(|enabled| enabled != policy.enabled())
+                || self.interval.is_some_and(|interval| interval != (policy == Interval))
+            {
+                return Err(MISMATCH.into());
+            }
+            if policy == Interval && !supports_intervals() {
+                return Err(UNSUPPORTED.into());
+            }
+            return Ok(policy);
+        }
+        if self.interval == Some(true) {
+            if resuming {
+                return Err(MISMATCH.into());
+            }
+            return if supports_intervals() { Ok(Interval) } else { Err(UNSUPPORTED.into()) };
+        }
+        if self.retry != Some(true) {
+            return Ok(Disabled);
+        }
+        if !resuming && self.interval.is_none() && supports_intervals() {
+            Ok(Interval)
+        } else {
+            Ok(Sticky)
+        }
+    }
+}
+
+fn cg_intervals_supported(scene: &Scene, dataset: &DataSet, playback: f32, restoring: bool) -> bool {
+    cg_interval_scene_supported(scene, playback, restoring)
+        && dataset.prop.pdrd_body.size == 0
+        && dataset.grain_inv_inertia.as_slice().iter().all(|&value| value == 0.0)
+}
+
+fn cg_interval_scene_supported(scene: &Scene, playback: f32, restoring: bool) -> bool {
+    env!("PPF_BACKEND") == "cpu" && playback == 1.0 && !restoring
+        && scene.supports_local_cg_intervals()
+        && !std::env::var_os("PPF_ANIMATION_FRAME_STEP").is_some_and(|value| value == "1")
+}
+
+fn mesh_pcg_requested_policy(program_args: &ProgramArgs) -> Result<Option<args::MeshResidualPolicy>, String> {
+    use args::MeshResidualPolicy::{Strict, UpstreamRecursive};
+    if let Some(policy) = program_args.mesh_pcg_acceptance {
+        return Ok(Some(policy));
+    }
+    let root = std::path::Path::new(&program_args.path);
+    if let Some(policy) = args::scene_mesh_pcg_acceptance(root)? {
+        return Ok(Some(policy));
+    }
+    match std::env::var_os("PPF_PRIVATE_MESH_RECURSIVE_ACCEPT") {
+        None => Ok(None),
+        Some(value) if value == "0" => Ok(Some(Strict)),
+        Some(value) if value == "1" => Ok(Some(UpstreamRecursive)),
+        Some(_) => Err("MESH_PCG_ACCEPTANCE: PPF_PRIVATE_MESH_RECURSIVE_ACCEPT expects 0 or 1".into()),
+    }
+}
+
+fn restored_mesh_pcg_policy(
+    requested: Option<args::MeshResidualPolicy>,
+    saved: args::MeshResidualPolicy,
+    scene: &Scene,
+    dataset: &DataSet,
+    restoring: bool,
+) -> Result<args::MeshResidualPolicy, String> {
+    use args::MeshResidualPolicy::{Strict, UpstreamRecursive};
+    let desired = requested.unwrap_or(saved);
+    let needs_recursive = desired == UpstreamRecursive || saved == UpstreamRecursive;
+    let effective = if needs_recursive && (scene.joint_input.is_some() || restoring
+        || !driver::mesh_recursive_acceptance_scope(dataset))
+    {
+        if saved == UpstreamRecursive {
+            return Err("CHECKPOINT_MESH_PCG_INVALID: recursive acceptance checkpoint has unsupported mesh scope".into());
+        }
+        eprintln!("MESH_PCG_ACCEPTANCE selected=strict reason=unsupported_recursive_scope");
+        Strict
+    } else {
+        desired
+    };
+    if saved != effective {
+        return Err("CHECKPOINT_MESH_PCG_INVALID: requested acceptance policy differs from checkpoint".into());
+    }
+    Ok(effective)
 }
 
 fn begin_output(program_args:&ProgramArgs) {

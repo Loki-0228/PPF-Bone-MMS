@@ -3367,7 +3367,21 @@ def _shim_cpp_group(entry):
     out.append(f"        const auto seam_call = "
                f"[&](unsigned {entry.lane_name}) -> void {{\n"
                f"{_call(entry, 'args->', indent=12)}"
-               f"        }};\n"
+               f"        }};\n")
+    if (entry.entry_symbol == "operator_apply_dynamic_folded_entry"
+            and entry.lane_name == "lane" and entry.width_name == "threads"
+            and entry.scratch == [("scratch", "float", 96)]):
+        # Each octet's last lane computes its row. Its other lanes only
+        # contribute +0 to the block sums. Retain the first +0 so that lane
+        # zero initializes the accumulators and row writers keep their order.
+        out.append("        if (seam_group_width == 256u || seam_group_width == 32u) {\n"
+                   "            for (unsigned lane = 0; lane < seam_group_width; lane += 8u) {\n"
+                   "                seam_call(lane);\n"
+                   "                seam_call(lane + 7u);\n"
+                   "            }\n"
+                   "            continue;\n"
+                   "        }\n")
+    out.append(
                f"        for (unsigned {entry.lane_name} = 0;\n"
                f"             {entry.lane_name} < seam_group_width; "
                f"++{entry.lane_name}) {{\n"

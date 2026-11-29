@@ -76,12 +76,65 @@
 
 use ppf_cts_compute::{AllocLabel, Buffer, Device, Fault, Handle, ReadbackBuffer};
 use super::lbvh::Tree;
-use crate::data::IntersectionRecord;
+use crate::data::{DataSet, EdgeParam, IntersectionRecord, VertexParam};
 use super::kernels::{
     IntersectScanCollisionMeshArgs, IntersectScanEdgeEdgeArgs, IntersectScanFaceEdgeArgs,
     IntersectScanPointPointArgs, VecFillU32Args,
 };
 use super::scene::{Fatal, FatalResult};
+
+/// The edge-edge and point-point visitors compare a squared distance with
+/// the square of the summed offsets using strict `<`. Positive zero in every
+/// material slot makes the corresponding visitor unable to report a pair.
+/// Keep index admission separate so a material update cannot hide a bad index.
+pub(super) struct ZeroOffsetProof {
+    edge_layout: bool,
+    point_layout: bool,
+    zero_edge_offsets: bool,
+    zero_point_offsets: bool,
+}
+
+impl ZeroOffsetProof {
+    pub(super) fn from_scene(data: &DataSet) -> Self {
+        let vertices = data.vertex.curr.size as usize;
+        let points = data.surface_vert_count as usize;
+        let vertex_props = data.prop.vertex.as_slice();
+        let edge_props = data.prop.edge.as_slice();
+        let edges = data.mesh.mesh.edge.as_slice();
+        let vertex_params = data.param_arrays.vertex.as_slice();
+        let edge_params = data.param_arrays.edge.as_slice();
+        let point_layout = points != 0 && points <= vertices
+            && vertex_props.get(..points).is_some_and(|props| props.iter()
+                .all(|prop| (prop.param_index as usize) < vertex_params.len()));
+        let edge_layout = !edges.is_empty() && edges.len() == data.mesh.mesh.edge.size as usize
+            && edge_props.get(..edges.len()).is_some_and(|props| props.iter().zip(edges)
+                .all(|(prop, edge)| (prop.param_index as usize) < edge_params.len()
+                    && edge.iter().all(|&index| (index as usize) < vertices.min(vertex_props.len()))));
+        Self {
+            edge_layout,
+            point_layout,
+            zero_edge_offsets: edge_params.iter().all(|param| param.offset.to_bits() == 0),
+            zero_point_offsets: vertex_params.iter().all(|param| param.offset.to_bits() == 0),
+        }
+    }
+
+    pub(super) fn invalidate(&mut self, vertices: &[VertexParam], edges: &[EdgeParam]) {
+        if !vertices.is_empty() { self.zero_point_offsets = false; }
+        if !edges.is_empty() { self.zero_edge_offsets = false; }
+    }
+
+    pub(super) fn refresh(&mut self, vertices: &[VertexParam], edges: &[EdgeParam]) {
+        if !vertices.is_empty() {
+            self.zero_point_offsets = vertices.iter().all(|param| param.offset.to_bits() == 0);
+        }
+        if !edges.is_empty() {
+            self.zero_edge_offsets = edges.iter().all(|param| param.offset.to_bits() == 0);
+        }
+    }
+
+    pub(super) fn edges(&self) -> bool { self.edge_layout && self.zero_edge_offsets }
+    pub(super) fn points(&self) -> bool { self.point_layout && self.zero_point_offsets }
+}
 
 /// A position triple, the layout of one `Vec3f`.
 ///
@@ -1599,6 +1652,34 @@ mod tests {
             report.is_clean(),
             "the inter-object allowance did not reach the scan"
         );
+    }
+
+    #[test]
+    fn zero_offset_proof_preserves_uncertain_materials_and_bad_indices() {
+        use crate::cvec::CVec;
+        use crate::data::Vec2u;
+        use crate::driver::test_scene::TestScene;
+
+        let mut scene = TestScene::new(2).with_edges(&[Vec2u::new(0, 1)]);
+        scene.data.surface_vert_count = 2;
+        let vertex = VertexParam::default();
+        let edge = EdgeParam::default();
+        scene.data.param_arrays.vertex = CVec::from(&[vertex][..]);
+        scene.data.param_arrays.edge = CVec::from(&[edge][..]);
+        let mut proof = ZeroOffsetProof::from_scene(&scene.data);
+        assert!(proof.points() && proof.edges());
+        for offset in [1e-10, -0.01, -0.0, f32::NAN, f32::INFINITY] {
+            proof.refresh(&[VertexParam { offset, ..vertex }], &[EdgeParam { offset, ..edge }]);
+            assert!(!proof.points() && !proof.edges(), "uncertain offset {offset}");
+        }
+        proof.refresh(&[vertex], &[]);
+        assert!(proof.points() && !proof.edges());
+
+        scene.vertex_props_mut()[1].param_index = 1;
+        scene.data.prop.edge.as_mut_slice()[0].param_index = 1;
+        let mut proof = ZeroOffsetProof::from_scene(&scene.data);
+        proof.refresh(&[vertex], &[edge]);
+        assert!(!proof.points() && !proof.edges());
     }
 
     #[test]

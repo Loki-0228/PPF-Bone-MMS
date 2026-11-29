@@ -157,6 +157,9 @@ impl ParamManager {
             if key == "pcg-precision" && matches!(val, ParamValue::String(s) if s == "fp32") {
                 continue;
             }
+            if key == "mesh-pcg-acceptance" && matches!(val, ParamValue::String(s) if s.is_empty()) {
+                continue;
+            }
             let key = key.replace('-', "_");
             match val {
                 ParamValue::String(s) => {

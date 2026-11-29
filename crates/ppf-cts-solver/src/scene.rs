@@ -437,6 +437,9 @@ impl Pin {
         if self.unpin_time.is_some() {
             return false;
         }
+        if self.operations.len() > 1 {
+            return self.supports_multi_move_by_prefix(start, end);
+        }
         let [PinOperation::MoveBy { t_start, t_end, transition, .. }] =
             self.operations.as_slice()
         else {
@@ -451,6 +454,49 @@ impl Pin {
             || (start >= *t_start && end <= *t_end && transition == "linear"
                 && self.pull_w <= 0.0 && self.pull_weights.is_none())
     }
+
+    fn supports_multi_move_by_prefix(&self, start: f64, end: f64) -> bool {
+        if !start.is_finite() || !end.is_finite() || start >= end
+            || !self.pull_w.is_finite() || self.pull_w > 0.0
+            || self.pull_weights.is_some()
+        {
+            return false;
+        }
+        let mut moving = false;
+        for op in &self.operations {
+            let PinOperation::MoveBy { t_start, t_end, transition, bezier_handles, .. } = op
+            else {
+                return false;
+            };
+            if !t_start.is_finite() || !t_end.is_finite() || t_start >= t_end
+                || transition != "linear" || bezier_handles.is_some()
+            {
+                return false;
+            }
+            // Future operations do not run. At the exact start of one, the
+            // kinematic flag can change even before its position moves.
+            if end < *t_start {
+                continue;
+            }
+            if start >= *t_end {
+                // The preceding completed translations give a constant
+                // sampled base. Do not apply a rounded translation AFTER a
+                // varying one: that would add a second varying f32 rounding.
+                if moving {
+                    return false;
+                }
+                continue;
+            }
+            // A single moving op, wholly inside one linear piece, is the
+            // same shape as the existing one-op proof. Keep overlapping
+            // moving spans and any crossed endpoint on the host retry path.
+            if moving || start < *t_start || end > *t_end {
+                return false;
+            }
+            moving = true;
+        }
+        true
+    }
 }
 
 /// Every endpoint in this interval has the same pin membership and other
@@ -458,6 +504,10 @@ impl Pin {
 pub(crate) struct AffinePinPrefix<'a>(&'a Scene);
 
 impl AffinePinPrefix<'_> {
+    pub(crate) fn has_multi_operation_pin(&self) -> bool {
+        self.0.pin.iter().any(|pin| pin.operations.len() > 1)
+    }
+
     pub(crate) fn sample_fix(&self, start: f64, end: f64) -> Vec<FixPair> {
         self.0.make_pins(end, start, start).0
     }
@@ -932,6 +982,14 @@ mod discrete_input_clock_tests {
 }
 
 impl Scene {
+    pub(crate) fn supports_local_cg_intervals(&self) -> bool {
+        self.joint_input.is_none()
+            && self.pdrd_body_rows().is_empty()
+            && self.sand_param.is_empty()
+            && !self.has_time_sensitive_inputs()
+            && !self.build_collision_window_table().has_windows
+    }
+
     /// True when an integration retry must resample authored input.
     pub(crate) fn has_time_sensitive_inputs(&self) -> bool {
         self.pin.iter().any(|pin| !pin.operations.is_empty() || pin.unpin_time.is_some())
@@ -4024,6 +4082,73 @@ mod pin_op_tests {
         assert!(!pin.supports_affine_prefix(1.2, 1.8));
         pin.operations.clear();
         assert!(pin.supports_affine_prefix(1.2, 1.8));
+    }
+
+    #[test]
+    fn affine_multi_move_by_prefix_bounds_and_refusals() {
+        let mv = |a, b, transition: &str| PinOperation::MoveBy {
+            delta: Matrix3xX::from_column_slice(&[1.0, -1.0, 0.0]),
+            t_start: a,
+            t_end: b,
+            transition: transition.into(),
+            bezier_handles: None,
+        };
+        let mut pin = Pin {
+            index: vec![0],
+            operations: vec![mv(1.0, 2.0, "linear"), mv(3.0, 4.0, "linear")],
+            unpin_time: None,
+            pull_w: 0.0,
+            pull_weights: None,
+            pin_group_id: String::new(),
+            allow_intersection: false,
+        };
+        for (a, b) in [(0.0, 0.9), (1.0, 2.0), (2.0, 2.9), (3.0, 4.0), (4.0, 5.0)] {
+            assert!(pin.supports_affine_prefix(a, b), "{a}..{b}");
+        }
+        for (a, b) in [(0.9, 1.0), (0.9, 1.1), (1.9, 2.1), (2.9, 3.0), (2.9, 3.1),
+                       (3.9, 4.1), (4.0, 4.0), (4.1, 4.0), (f64::NAN, 4.0)] {
+            assert!(!pin.supports_affine_prefix(a, b), "{a}..{b}");
+        }
+        pin.operations.insert(0, mv(2.5, 4.5, "linear"));
+        // Two varying ops, or a rounded completed translation after a
+        // varying one, leave the old retry unchanged.
+        assert!(!pin.supports_affine_prefix(3.1, 3.8));
+        assert!(!pin.supports_affine_prefix(2.6, 2.8));
+        pin.operations.remove(0);
+        pin.operations[1] = mv(3.0, 4.0, "smooth");
+        assert!(!pin.supports_affine_prefix(3.1, 3.8));
+        pin.operations[1] = spin(1.0);
+        assert!(!pin.supports_affine_prefix(0.0, 0.8));
+        pin.operations[1] = mv(3.0, 4.0, "linear");
+
+        // Confirm the real stack evaluator's sampled prefix, including the
+        // completed non-zero displacement that precedes the moving op.
+        let eval = |time| {
+            pin.operations.iter().fold(
+                (Vector3::new(0.25, -0.125, 0.5), false),
+                |(pos, driven), op| {
+                    let (pos, active) = apply_pin_op(op, pos, 0, time);
+                    (pos, driven || active)
+                },
+            )
+        };
+        let (a, ka) = eval(3.0);
+        let (b, kb) = eval(4.0);
+        assert!(ka && kb);
+        for i in 0..=8 {
+            let f = i as f32 / 8.0;
+            let (p, k) = eval(3.0 + f64::from(f));
+            assert!(k);
+            assert_eq!(p, a * (1.0 - f) + b * f);
+        }
+        pin.pull_w = 1.0;
+        assert!(!pin.supports_affine_prefix(2.1, 2.8));
+        pin.pull_w = 0.0;
+        pin.pull_weights = Some(vec![1.0]);
+        assert!(!pin.supports_affine_prefix(2.1, 2.8));
+        pin.pull_weights = None;
+        pin.unpin_time = Some(4.5);
+        assert!(!pin.supports_affine_prefix(2.1, 2.8));
     }
 
     #[test]

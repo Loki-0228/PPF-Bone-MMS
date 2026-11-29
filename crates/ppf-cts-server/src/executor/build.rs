@@ -1058,7 +1058,7 @@ pub fn solver_build() -> SolverBuild {
         }
     };
     let target = target_dir_for(&tree, std::env::var_os("CARGO_TARGET_DIR").as_deref());
-    let backend = ask_solver_backend(&target, &tree).unwrap_or_else(|reason| {
+    let backend = query_solver(&target, &tree, "--backend").unwrap_or_else(|reason| {
         log::warn!(
             target: "ppf::serve",
             "could not ask the solver under {} which backend it is: {reason}",
@@ -1112,7 +1112,7 @@ const SOLVER_EXE: &str = if cfg!(windows) {
 /// could not be asked, which is why the caller reports it as an empty answer
 /// with a logged reason and the add-on never compares it: the attach check
 /// compares target directories.
-fn ask_solver_backend(target_dir: &Path, tree: &Path) -> Result<String, String> {
+fn query_solver(target_dir: &Path, tree: &Path, query: &str) -> Result<String, String> {
     use std::io::Read;
     let Some(solver) = ["release", "debug"]
         .iter()
@@ -1123,7 +1123,7 @@ fn ask_solver_backend(target_dir: &Path, tree: &Path) -> Result<String, String> 
     };
     let mut command = std::process::Command::new(&solver);
     command
-        .arg("--backend")
+        .arg(query)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1607,7 +1607,7 @@ mod tests {
     #[test]
     fn a_target_dir_with_no_solver_cannot_say_its_backend() {
         let dir = tempfile::tempdir().unwrap();
-        let err = ask_solver_backend(dir.path(), dir.path()).unwrap_err();
+        let err = query_solver(dir.path(), dir.path(), "--backend").unwrap_err();
         assert!(err.contains(SOLVER_EXE), "{err}");
     }
 
@@ -1625,7 +1625,7 @@ mod tests {
             std::fs::write(&solver, format!("#!/bin/sh\necho {word}\n")).unwrap();
             std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(ask_solver_backend(dir.path(), dir.path()).unwrap(), "cpu");
+        assert_eq!(query_solver(dir.path(), dir.path(), "--backend").unwrap(), "cpu");
     }
 
     #[test]

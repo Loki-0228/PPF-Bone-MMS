@@ -152,17 +152,36 @@ pub unsafe fn capture(d:&mut impl Device,op:&Operator,reduction:&mut Reduction<'
 }
 
 pub unsafe fn capture_sparse(d:&mut impl Device,op:&Operator,reduction:&mut Reduction<'_>,joints:joints::View,free:&[usize],plan:Option<HostSparsePlan>)->Result<body_block_projection::SparseBodyMatrix,Fault>{
-    capture_sparse_inner(d, op, reduction, joints, free, plan, true)
+    capture_sparse_inner(d, op, reduction, joints, free, plan, true, None)
+}
+
+/// Keeps the export allocations only. All records and fault outputs are
+/// regenerated from the current frozen joint view on every capture.
+#[derive(Default)]
+pub(super) struct CaptureScratch {
+    material: super::reduced_schwarz::FrozenJointBlocks,
+    legacy: super::legacy_schwarz::LegacyJointBlocks,
+    compact: compact_joint_export::Scratch,
+}
+
+impl CaptureScratch {
+    pub(super) fn free(&mut self, device: &mut impl Device) -> Result<(), Fault> {
+        let legacy = self.legacy.release(device);
+        let material = self.material.release(device);
+        let compact = self.compact.free(device);
+        legacy.and(material).and(compact)
+    }
 }
 
 pub(super) unsafe fn capture_sparse_quiet(d: &mut impl Device, op: &Operator, reduction: &mut Reduction<'_>,
-    joints: joints::View, free: &[usize], plan: HostSparsePlan,
+    joints: joints::View, free: &[usize], plan: HostSparsePlan, scratch: Option<&mut CaptureScratch>,
 ) -> Result<body_block_projection::SparseBodyMatrix, Fault> {
-    capture_sparse_inner(d, op, reduction, joints, free, Some(plan), false)
+    capture_sparse_inner(d, op, reduction, joints, free, Some(plan), false, scratch)
 }
 
 unsafe fn capture_sparse_inner(d: &mut impl Device, op: &Operator, reduction: &mut Reduction<'_>,
     joints: joints::View, free: &[usize], plan: Option<HostSparsePlan>, log_sources: bool,
+    scratch: Option<&mut CaptureScratch>,
 ) -> Result<body_block_projection::SparseBodyMatrix, Fault> {
  let map=&*reduction.map;let rows=map.nrow;if op.rows() as usize!=rows||free.len()%6!=0{return Err(bad("layout"));}let mut fb=try_vec(free.len()/6)?;for c in free.chunks_exact(6){let b=c[0]/6;if c.iter().enumerate().any(|(i,&x)|x!=6*b+i){return Err(bad("partial root"));}fb.push(b);}
  let prot=read::<f32>(d,reduction.staged.prot.handle(),3*rows)?;
@@ -170,11 +189,14 @@ unsafe fn capture_sparse_inner(d: &mut impl Device, op: &Operator, reduction: &m
  let mut blocks=try_vec(plan.map_or(0, |value| value.blocks))?;if let Some(p)=op.fixed_pattern{fixed_csr(d,rows,p,val,&mut blocks)?;}else{csr(d,rows,op.fixed.offset,op.fixed.index,val,op.fixed.transpose_offset,op.fixed.transpose_pair,None,&mut blocks)?;}
  if let Some(a)=op.dynamic{csr(d,rows,a.offset,a.index,a.value,a.transpose_offset,a.transpose_index,Some(a.transpose_value),&mut blocks)?;}
  let diag=read::<f32>(d,op.diagonal,9*rows)?;for r in 0..rows{let mut a=[0.;9];a.copy_from_slice(&diag[9*r..9*r+9]);blocks.push(Block{row:r,col:r,value:a});}
- let mut material=super::reduced_schwarz::FrozenJointBlocks::default();let mut legacy=super::legacy_schwarz::LegacyJointBlocks::default();
+ let retain = scratch.is_some();
+ let mut local_scratch = CaptureScratch::default();
+ let scratch = scratch.unwrap_or(&mut local_scratch);
+ let CaptureScratch { material, legacy, compact } = &mut *scratch;
  let result=(|| -> Result<body_block_projection::SparseBodyMatrix,Fault> {let v=if let Some(s)=joints.soft{material.refresh(d,s)?}else{material.empty(d)?};let v=legacy.refresh(d,joints,v)?;let n=v.records as usize;
  let counts = read::<u32>(d, v.scalar_count, n)?;
  let ids = read::<u32>(d, v.scalar_ids, compact_joint_export::WIDTH * n)?;
- if let Some(h) = compact_joint_export::read_hessian(d, v.local_hessian, &counts)? {
+ if let Some(h) = compact_joint_export::read_hessian(d, v.local_hessian, &counts, compact, retain)? {
      let js = compact_joint_export::views(&counts, &ids, &h)?;
      if log_sources { eprintln!("PPF_TREE_DIRECT_SOURCES rows={} blocks={} joints={} tet_factor={}",rows,blocks.len(),n,op.has_tet_factor()); }
      return body_block_projection::assemble_sparse(&map.vbody,&prot,map.n_bodies,&fb,&blocks,
@@ -185,16 +207,14 @@ unsafe fn capture_sparse_inner(d: &mut impl Device, op: &Operator, reduction: &m
  if log_sources { eprintln!("PPF_TREE_DIRECT_SOURCES rows={} blocks={} joints={} tet_factor={}",rows,blocks.len(),n,op.has_tet_factor()); }
  body_block_projection::assemble_sparse(&map.vbody,&prot,map.n_bodies,&fb,&blocks,map.body_base,&js,plan.map(|value| value.pairs)).map_err(bad)
  })();
- let legacy_cleanup=legacy.release(d);
- let material_cleanup=material.release(d);
+ let cleanup = if retain && result.is_ok() { Ok(()) } else { scratch.free(d) };
  if plan.is_some() {
      // A refused experiment may fall back only after both exporters have
      // released their scratch. Preserve a cleanup fault over the refusal.
-     legacy_cleanup?;
-     material_cleanup?;
+     cleanup?;
      result
  } else {
-     match result {Err(e)=>Err(e),Ok(v)=>{legacy_cleanup?;material_cleanup?;Ok(v)}}
+     match result {Err(e)=>Err(e),Ok(v)=>{cleanup?;Ok(v)}}
  }
 }
 

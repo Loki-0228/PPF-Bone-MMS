@@ -1207,6 +1207,7 @@ pub struct SolverState {
     /// dynamic sparsity, so this driver assembles them outside the
     /// `disable-contact` gate.
     pub analytic: Option<super::collider::Analytic>,
+    pub(super) plane_friction: Option<super::plane_friction::PlaneFriction>,
 
     /// The contact subsystem: the three trees, the candidate staging and the
     /// dynamic Hessian.
@@ -3123,10 +3124,17 @@ impl SolverState {
             buffer.at().copy_from_slice(streamed);
             Ok(buffer.upload(device)?)
         }
+        // A failed upload must not leave the old zero-offset proof eligible.
+        if let Some(proof) = self.contact.as_mut().and_then(|contact| contact.zero_offset_scan.as_mut()) {
+            proof.invalidate(vertices, edges);
+        }
         restage(device, &mut self.param_face, faces, "face")?;
         restage(device, &mut self.param_vertex, vertices, "vertex")?;
         restage(device, &mut self.param_edge, edges, "edge")?;
         restage(device, &mut self.param_hinge, hinges, "hinge")?;
+        if let Some(proof) = self.contact.as_mut().and_then(|contact| contact.zero_offset_scan.as_mut()) {
+            proof.refresh(vertices, edges);
+        }
         Ok(())
     }
 

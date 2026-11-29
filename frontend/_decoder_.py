@@ -1110,6 +1110,10 @@ class ParamDecoder:
         session.param.clear_all()
 
         for k, v in self._data["scene"].items():
+            if k == "mesh-pcg-acceptance":
+                # Older clients sent this field. Only the exported session
+                # can supply it when preserving an existing checkpoint.
+                continue
             if verbose:
                 print(f"  {k}: {v}")
             if k == "inactive-momentum" and v > 0:
@@ -1122,7 +1126,7 @@ class ParamDecoder:
         # Apply dynamic parameters if present
         dyn_param = self._data.get("dyn_param", {})
         for key, entries in dyn_param.items():
-            if len(entries) < 2:
+            if key == "mesh-pcg-acceptance" or len(entries) < 2:
                 continue
             if verbose:
                 print(f"  dyn({key}): {len(entries)} keyframes")

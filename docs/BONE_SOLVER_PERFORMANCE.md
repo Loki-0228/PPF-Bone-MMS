@@ -8,7 +8,7 @@ Windows CPU 与 CUDA 使用同一个源码根。构建入口和依赖见 [构建
 
 | 后端 | 已启用的方法 | 实现入口 |
 | --- | --- | --- |
-| CPU、CUDA | 对合格的纯刚体 FP32 系统，用每体六自由度的完整算子和紧凑块 Cholesky 求解。候选解和精化使用当轮原生算子检查分组真实残差。预算、分解或残差检查失败时继续原生求解。混合 FEM 保留自由网格行。 | `driver/pcg.rs`、`driver/full_body_native.rs`、`driver/compact_full_body_factor.rs` |
+| CPU、CUDA | 对合格的纯刚体 FP32 系统，用每体六自由度的完整算子和紧凑块 Cholesky 求解。候选解和精化使用当轮原生算子重算真实残差。新会话使用全向量相对 L1，旧存档沿用先前的分组判定。预算、分解或残差检查失败时继续原生求解。混合 FEM 保留自由网格行。 | `driver/pcg.rs`、`driver/full_body_native.rs`、`driver/compact_full_body_factor.rs` |
 | CPU、CUDA | 捕获当前矩阵时复用顶点体索引和旋转坐标，按原有次序累加至连续 6×6 块。关节 Hessian 仅导出实际宽度内的项。 | `driver/body_block_projection.rs`、`driver/body_block_compact.rs`、`driver/compact_joint_export.rs` |
 | CUDA | 纯刚体直解按实际接触准入。没有装配接触时，符合约束条件且每个球铰连通分量均有运动根锚定的自由飞行也可尝试。 | `driver/pcg.rs`、`driver/anchored_flight.rs` |
 | CUDA | 对符合条件的设备常驻 PCG 和经典 PCG 乘积使用 CUDA Graph 重放，逐轮执行停止和错误检查。运动根达到原结束条件且接受时钟精确保留根事件端点时直接进入最终修正。 | `driver/pcg.rs`、`driver/step.rs` |
@@ -18,6 +18,10 @@ Windows CPU 与 CUDA 使用同一个源码根。构建入口和依赖见 [构建
 | CPU、CUDA | 对静止或单段仿射平移的硬 Pin，按 CCD 接受的前缀重采样约束，核对姿态、时长与场景时钟。超出适用域使用原有缩步和回滚。 | `backend.rs`、`driver/step.rs`、`driver/affine_pin_prefix_test.rs` |
 
 ## Blender 插件开关
+
+在 Windows CUDA 的动画会话中，启动器额外启用直接解临时缓冲复用、矩阵捕获缓冲复用及零偏移相交检查优化。当轮算子及约束仍参与实际残差验收。零偏移优化只跳过经证明不会报告相交的点–点或边–边检查，CCD、接触装配和面–边检查继续执行。三项的原生条件见 [普通网格求解与续算](EXPERIMENTAL_MESH_SOLVER.md)。
+
+普通 Windows 会话在 Build 时将配方写入启动命令。已生成的旧命令可继续按保存的配置运行。R14 启动器从保存的会话模式读取当前后端配方。
 
 配套的 Blender 1.0.67 插件在求解设置中提供“动画模式”，默认关闭。连接 Windows CPU 或 CUDA 解释器并启动服务后，查询响应中的 `solver_mode_v1: true` 使开关可用。Transfer 在 `Param` 消息顶层传入字符串 `solver_mode`。关闭时为 `strict`，开启时为 `animation`。旧客户端缺省为 `strict`，其他值在构建会话时被拒绝。
 

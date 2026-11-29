@@ -335,7 +335,6 @@ class FixedSession:
         self._export = SessionExport(self)
         self._get = SessionGet(self)
         self._output = SessionOutput(self)
-        self._param = session.param.copy()
         self._default_opts: dict[str, Any] = {
             "flat_shading": False,
             "wireframe": False,
@@ -343,12 +342,15 @@ class FixedSession:
             "stitch": False,
         }
         if self.fixed_scene is not None:
-            if preserve_output and os.name == "nt" and any(frame > 0 for frame in self.get.saved()):
+            keep_checkpoints = preserve_output and any(frame > 0 for frame in self.get.saved())
+            if keep_checkpoints and os.name == "nt":
                 from ._bone_trial_options import validate_preserved_mode
                 validate_preserved_mode(
                     os.path.join(self.info.path, "command.bat"),
                     getattr(self.fixed_scene, "_solver_mode", "strict"),
                 )
+            session.param._preserve_legacy_mesh_policy(self.info.path if keep_checkpoints else None)
+            self._param = session.param.copy()
             self.delete(preserve_output=preserve_output)
             self.fixed_scene.export_fixed(
                 self.info.path, True, preserve_output=preserve_output
@@ -1221,6 +1223,7 @@ class FixedSession:
                 session.step_frame()
         """
         self._require_held("update_params")
+        self._session.param._preserve_legacy_mesh_policy(self.info.path)
         self._session.param.export(self.info.path)
         self._mark_inputs_updated()
         return self

@@ -123,57 +123,54 @@ class JointCapture:
         self._guard()
         self._ranges()
         deadline = time.perf_counter() + budget_ms / 1000
-        with origin.sampling_cache_scope(self._capture_sampling_targets):
-            # Always process at least one row, even if entering the visibility scope
-            # consumes the entire nominal time slice.
-            while True:
-                f = self._pending()
-                if f is None:
-                    break
-                if self.seeded != f:
-                    self.scene.frame_set(f)
-                    self.frame_sets += 1
-                    self.seeded = f
-                    if (self.pose_channels and f == self.bone_sampling.start
-                            and f == self.bone_sampling.job['saved_frame']
-                            and not self.bone_sampling.job['saved_subframe']):
-                        self._restore_pose()
+        while True:
+            f = self._pending()
+            if f is None:
+                break
+            if self.seeded != f:
+                self.scene.frame_set(f)
+                self.frame_sets += 1
+                self.seeded = f
+                if (self.pose_channels and f == self.bone_sampling.start
+                        and f == self.bone_sampling.job['saved_frame']
+                        and not self.bone_sampling.job['saved_subframe']):
+                    self._restore_pose()
+                self._guard()
+            # Same hide-after-frame-set rule as the standalone production path.
+            with origin.sampling_cache_scope():
+                graph = self.context.evaluated_depsgraph_get()
+                self._guard()
+                if self._frame_reader is not None and self._reader_done_frame != f:
+                    self._frame_reader(self.context, graph, f)
                     self._guard()
-                # Same hide-after-frame-set rule as the standalone production path.
-                with origin.sampling_cache_scope(self._capture_sampling_targets):
-                    graph = self.context.evaluated_depsgraph_get()
+                    self._reader_done_frame = f
+                if self.bone_sampling is not None:
+                    self.bone_sampling.sample(self.context, f)
                     self._guard()
-                    if self._frame_reader is not None and self._reader_done_frame != f:
-                        self._frame_reader(self.context, graph, f)
+                expired = False
+                for kind, mod, job, _, rows in self.jobs:
+                    for row in rows:
+                        if row['frames_done'] >= len(row['frames']) or row['frame_start'] + row['frames_done'] != f:
+                            continue
+                        if kind == 'PIN':
+                            pins = mod._resolve_capture_pins(self.scene, rows)
+                            mod._require_capture_range_settings(self.scene, rows, pins)
+                            ok, why = mod._process_one_frame(self.scene, graph, row, f)
+                        else:
+                            origin.require_capture_ranges(self.scene, rows)
+                            ok, why = mod._process_one_frame(self.context, graph, row, f)
                         self._guard()
-                        self._reader_done_frame = f
-                    if self.bone_sampling is not None:
-                        self.bone_sampling.sample(self.context, f)
-                        self._guard()
-                    expired = False
-                    for kind, mod, job, _, rows in self.jobs:
-                        for row in rows:
-                            if row['frames_done'] >= len(row['frames']) or row['frame_start'] + row['frames_done'] != f:
-                                continue
-                            if kind == 'PIN':
-                                pins = mod._resolve_capture_pins(self.scene, rows)
-                                mod._require_capture_range_settings(self.scene, rows, pins)
-                                ok, why = mod._process_one_frame(self.scene, graph, row, f)
-                            else:
-                                origin.require_capture_ranges(self.scene, rows)
-                                ok, why = mod._process_one_frame(self.context, graph, row, f)
-                            self._guard()
-                            if not ok:
-                                raise RuntimeError(why or "Cannot sample deformation")
-                            job['total_frames_processed'] += 1
-                            job['status'] = f"{kind} | {row['obj_name']} | frame {f}"
-                            if time.perf_counter() >= deadline:
-                                expired = True
-                                break
-                        if expired:
+                        if not ok:
+                            raise RuntimeError(why or "Cannot sample deformation")
+                        job['total_frames_processed'] += 1
+                        job['status'] = f"{kind} | {row['obj_name']} | frame {f}"
+                        if time.perf_counter() >= deadline:
+                            expired = True
                             break
-                if expired or time.perf_counter() >= deadline:
-                    break
+                    if expired:
+                        break
+            if expired or time.perf_counter() >= deadline:
+                break
         self._guard()
         self._ranges()
         self.complete = self._pending() is None

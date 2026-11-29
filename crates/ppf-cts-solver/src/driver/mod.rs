@@ -2467,6 +2467,108 @@ mod legacy_schwarz;
 mod reduced_model;
 mod reduced_model_backend;
 mod factor_tet;
+mod plane_friction;
+pub(crate) use plane_friction::{plane_friction_scope, PlaneFrictionHistory};
+
+/// Static part of the ordinary assembled FEM domain, available before resume
+/// trimming. Authored joints and bindings are validated separately.
+pub(crate) fn mesh_recursive_acceptance_scope(data: &DataSet) -> bool {
+    let vertices = data.vertex.curr.size as usize;
+    if !matches!(env!("PPF_BACKEND"), "cpu" | "cuda")
+        || vertices == 0 || data.rod_count != 0
+        || data.pdrd_vert_list.size != 0 || data.prop.pdrd_body.size != 0
+        || data.translation_lock.size != 0 || data.constraint.stitch.size != 0
+        || data.constraint.torque_groups.size != 0
+        || (data.shell_face_count == 0 && data.mesh.mesh.tet.size == 0)
+        || data.shell_face_count > data.mesh.mesh.face.size
+    {
+        return false;
+    }
+
+    let faces = unsafe { scene::slice(&data.mesh.mesh.face) };
+    let tets = unsafe { scene::slice(&data.mesh.mesh.tet) };
+    let inertia = unsafe { scene::slice(&data.grain_inv_inertia) };
+    if inertia.iter().any(|&value| value != 0.0) {
+        return false;
+    }
+    // Particles can have no rolling inertia; require actual FEM membership.
+    let mut covered = vec![false; vertices];
+    let shell_faces = &faces[..data.shell_face_count as usize];
+    let indices = shell_faces.iter().flat_map(|face| face.iter())
+        .chain(tets.iter().flat_map(|tet| tet.iter()));
+    for &i in indices {
+        let Some(member) = covered.get_mut(i as usize) else { return false };
+        *member = true;
+    }
+    !covered.contains(&false)
+}
+
+pub(super) fn mesh_residual_runtime_scope(state: &state::SolverState) -> bool {
+    !state.joints.active() && state.joints.joint_record_count() == 0
+        && !state.joints.has_control() && !state.joints.curves.active() && !state.hard.active()
+        && state.roots.transaction.is_none() && state.fem_roots.runtime.is_none()
+        && state.fem_roots.bindings.is_empty() && state.sizes.grains == 0
+}
+
+pub(crate) fn configure_mesh_residual_policy(policy: crate::args::MeshResidualPolicy) -> FatalResult<()> {
+    use crate::args::MeshResidualPolicy;
+    let scene = require_scene("mesh residual policy configure");
+    let data = unsafe { scene.data() };
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("mesh residual policy: poisoned solver"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("mesh residual policy before initialization"))?;
+    if matches!(policy, MeshResidualPolicy::UpstreamRecursive)
+        && (!mesh_recursive_acceptance_scope(data) || !mesh_residual_runtime_scope(state))
+    {
+        return Err(Fatal::invariant("upstream-recursive residual policy requires an ordinary CPU/CUDA FEM mesh scene"));
+    }
+    state.pcg.residual_policy = policy;
+    ::log::info!("PPF_PCG_MESH_POLICY policy={policy:?}");
+    Ok(())
+}
+
+pub(crate) fn configure_plane_friction(enable: bool) -> FatalResult<()> {
+    let scene = require_scene("plane friction configure");
+    let data = unsafe { scene.data() };
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("plane friction: poisoned solver"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("plane friction before initialization"))?;
+    if !enable {
+        state.plane_friction = None;
+        if let Some(analytic) = &mut state.analytic { analytic.normal_only_floor = false; }
+        return Ok(());
+    }
+    if !plane_friction_scope(data) || state.joints.active() || state.joints.curves.active()
+        || state.hard.active() || state.fem_roots.runtime.is_some() || state.sizes.grains != 0 {
+        return Err(Fatal::invariant("plane friction: unsupported scene scope"));
+    }
+    // The staged collider list is refreshed with host inputs before the
+    // first advance. Initialization and resume use the validated input floor.
+    let [floor] = (unsafe { scene::slice(&data.constraint.floor) }) else { return Err(Fatal::invariant("plane friction: floor state absent")); };
+    let analytic = state.analytic.as_mut().ok_or_else(|| Fatal::invariant("plane friction: analytic driver absent"))?;
+    state.plane_friction = Some(with_device(|device| plane_friction::PlaneFriction::new(device, *floor, data.surface_vert_count as usize))?);
+    analytic.normal_only_floor = true;
+    eprintln!("PPF_PLANE_FRICTION backend=cpu surface_vertices={}", data.surface_vert_count);
+    Ok(())
+}
+
+pub(crate) fn export_plane_friction_history() -> FatalResult<Option<PlaneFrictionHistory>> {
+    let guard = SOLVER.lock().map_err(|_| Fatal::invariant("plane friction: poisoned solver"))?;
+    let state = guard.as_ref().ok_or_else(|| Fatal::invariant("plane friction export before initialization"))?;
+    Ok(state.plane_friction.as_ref().map(|memory| memory.accepted.clone()))
+}
+
+pub(crate) fn import_plane_friction_history(history: PlaneFrictionHistory) -> FatalResult<()> {
+    let scene = require_scene("plane friction restore");
+    let data = unsafe { scene.data() };
+    let mut guard = SOLVER.lock().map_err(|_| Fatal::invariant("plane friction: poisoned solver"))?;
+    let state = guard.as_mut().ok_or_else(|| Fatal::invariant("plane friction restore before initialization"))?;
+    let [floor] = (unsafe { scene::slice(&data.constraint.floor) }) else { return Err(Fatal::invariant("plane friction: floor state absent")); };
+    history.validate(data, floor.up.into()).map_err(Fatal::invariant)?;
+    let memory = state.plane_friction.as_mut().ok_or_else(|| Fatal::invariant("plane friction history requires configured model"))?;
+    let count = history.rows.iter().filter(|row| row.normal_load > 0.0).count();
+    memory.accepted = history;
+    eprintln!("PPF_PLANE_FRICTION_RESTORE contact_rows={count}");
+    Ok(())
+}
 mod reduced_coarse;
 mod reduced_coarse_backend;
 mod coarse_assembly_plan;

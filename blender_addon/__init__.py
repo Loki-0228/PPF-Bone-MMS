@@ -95,11 +95,12 @@ _deferred_timers: list = []
 @persistent
 def _abort_capture_before_save(*_args):
     """Save stable author state rather than a capture job's temporary state."""
+    from .core.capture_origin import abort_before_save, restore_sampling_cache_display
+    restore_sampling_cache_display()
     from .core.encoder import cancel_upload_steps
     cancel_upload_steps()
     from .core.encoder.transfer_bone_stage import cancel as cancel_sliced
     cancel_sliced()
-    from .core.capture_origin import abort_before_save
     from .ui.dynamics.bone_capture import cancel_active
     cancel_active()
     from .ui.dynamics import static_deform_ops, pin_capture_ops

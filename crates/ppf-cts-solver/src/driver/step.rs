@@ -839,12 +839,56 @@ unsafe fn advance_trial<D: Device>(
     param: *mut ParamSet,
     state: &mut SolverState,
     adaptive_retry: bool,
+    allow_swing_retry: bool,
+    prepared: Option<crate::joint_root_motion_state::NativeStep>,
+    c5_committed: &mut bool,
+    newton_candidate: &mut Option<(f32,u32,f32)>,
+    kinematics_shortened: &mut Option<f32>,
+    affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
+) -> FatalResult<StepResult> {
+    let result = advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
+        prepared, c5_committed, newton_candidate, kinematics_shortened, affine_pins, false);
+    if std::mem::take(&mut state.factor_tet.retry_with_factor) {
+        if *c5_committed {
+            return Err(Fatal::invariant("assembled tetra fallback signalled after commit"));
+        }
+        eprintln!("PPF_PRIVATE_TET_FACTOR_FALLBACK time={:.17e}", (*param).time);
+        return advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
+            prepared, c5_committed, newton_candidate, kinematics_shortened, affine_pins, true);
+    }
+    let Some(memory) = state.plane_friction.as_mut() else { return result };
+    if !std::mem::take(&mut memory.retry_with_legacy) {
+        return result;
+    }
+    if *c5_committed {
+        return Err(Fatal::invariant("plane friction fallback signalled after commit"));
+    }
+    // The trial stopped before PCG on this assembly and before any accepted
+    // pose/history write. Restart from accepted positions, rebuilding every
+    // assembly layer with the legacy floor and mesh contact forces.
+    memory.legacy_trial = true;
+    state.analytic.as_mut().expect("configured plane friction has an analytic driver").normal_only_floor = false;
+    eprintln!("PPF_PLANE_FRICTION_FALLBACK dynamic_contact time={:.17e}", (*param).time);
+    let result = advance_trial_impl(device, data, param, state, adaptive_retry, allow_swing_retry,
+        prepared, c5_committed, newton_candidate, kinematics_shortened, affine_pins, false);
+    state.analytic.as_mut().expect("configured plane friction has an analytic driver").normal_only_floor = true;
+    state.plane_friction.as_mut().expect("configured plane friction exists").legacy_trial = false;
+    result
+}
+
+unsafe fn advance_trial_impl<D: Device>(
+    device: &mut D,
+    data: &DataSet,
+    param: *mut ParamSet,
+    state: &mut SolverState,
+    adaptive_retry: bool,
     allow_swing_retry:bool,
     prepared:Option<crate::joint_root_motion_state::NativeStep>,
     c5_committed:&mut bool,
     newton_candidate:&mut Option<(f32,u32,f32)>,
     kinematics_shortened:&mut Option<f32>,
     affine_pins: Option<&crate::scene::AffinePinPrefix<'_>>,
+    retry_factor_only: bool,
 ) -> FatalResult<StepResult> {
     // Name: Time Per Simulation Step
     // Format: list[(time, ms)]
@@ -907,6 +951,13 @@ unsafe fn advance_trial<D: Device>(
     // record need not be `Clone` and a field that arrives later cannot be read
     // by accident from a stale copy.
     let prm = StepParams::snapshot(param);
+    let mesh_residual_policy = if matches!(state.pcg.residual_policy, crate::args::MeshResidualPolicy::UpstreamRecursive)
+        && !super::mesh_residual_runtime_scope(state)
+    {
+        crate::args::MeshResidualPolicy::Strict
+    } else {
+        state.pcg.residual_policy
+    };
     log::set_time(prm.time);
 
     let vertices = state.sizes.vertices;
@@ -928,6 +979,24 @@ unsafe fn advance_trial<D: Device>(
     // every one of them. The count is derived at setup, scanning the rolling
     // inertia once.
     let grains = state.sizes.grains;
+    // FEM joints and control runtimes can be present even with no PDRD
+    // vertices. Select the mesh-only paths after native state installation.
+    let ordinary_mesh = pdrd_bodies == 0
+        && locked_groups == 0
+        && grains == 0
+        && !state.hard.active()
+        && !state.joints.active()
+        && !state.joints.curves.active()
+        && state.fem_roots.runtime.is_none();
+    state.factor_tet.select_mesh_assembly(
+        ordinary_mesh
+            && !retry_factor_only
+            && state.plane_friction.is_none()
+            && state.fix.is_empty()
+            && state.pull.is_empty()
+            && data.constraint.stitch.size == 0
+            && data.constraint.torque_groups.size == 0,
+    );
     // Safety: the scene is live and holds `locked_groups` records.
     let locked_records: &[crate::data::TranslationLock] =
         super::scene::slice(&data.translation_lock);
@@ -1548,7 +1617,11 @@ unsafe fn advance_trial<D: Device>(
                 let shortened = (f64::from(dt) * toi_advanced) as f32;
                 if shortened.is_finite() && shortened > 0.0 {
                     let prefix = affine_pins
-                        .filter(|_| pdrd_bodies == 0 && !prm.disable_pin_dof_removal)
+                        .filter(|pins| {
+                            pdrd_bodies == 0
+                                && !prm.disable_pin_dof_removal
+                                && (ordinary_mesh || !pins.has_multi_operation_pin())
+                        })
                         .and_then(|pins| affine_prefix_clock(root_plan, prm.playback, toi_advanced, shortened)
                             .map(|(end, h)| (pins, end, h)));
                     if let Some((pins, end, h)) = prefix {
@@ -1567,7 +1640,12 @@ unsafe fn advance_trial<D: Device>(
                         dt = h;
                     } else if shortened < dt {
                         // Rebuild all authored inputs and run a fresh sweep.
-                        *kinematics_shortened = Some(shortened);
+                        // At non-unit playback a shorter physical duration can
+                        // divide back to the original scene duration in f32.
+                        *kinematics_shortened = Some(
+                            affine_prefix_retry_duration(shortened, prm.dt, prm.playback)
+                                .ok_or_else(|| Fatal::invariant("kinematics retry has no shorter scene duration"))?,
+                        );
                         result.newton_progress = false;
                         return Ok(result);
                     }
@@ -1891,6 +1969,7 @@ unsafe fn advance_trial<D: Device>(
                 }
                 let SolverState {
                     analytic: analytic_state,
+                    plane_friction,
                     contact: contact_state,
                     force,
                     diagonal,
@@ -1921,6 +2000,14 @@ unsafe fn advance_trial<D: Device>(
                          floor would hold nothing at all",
                     ));
                 };
+                let analytic_floor = if let Some(memory) = plane_friction.as_ref().filter(|m| !m.legacy_trial) {
+                    if !memory.matches_floor(floor.host()) || !ordinary_mesh || !fix.is_empty() {
+                        return Err(Fatal::invariant("plane friction scope changed during simulation"));
+                    }
+                    &memory.frictionless_floor
+                } else {
+                    floor
+                };
                 let mut outcome = analytic.assemble(
                     device,
                     data,
@@ -1931,7 +2018,7 @@ unsafe fn advance_trial<D: Device>(
                     iterate,
                     fix.handle(),
                     sphere,
-                    floor,
+                    analytic_floor,
                     &mut reference,
                     &mut fixed,
                     push,
@@ -1943,6 +2030,14 @@ unsafe fn advance_trial<D: Device>(
                     residual,
                     statistics,
                 );
+                if outcome.is_ok() {
+                    if let Some(memory) = plane_friction.as_mut().filter(|m| !m.legacy_trial) {
+                        outcome = memory.assemble(
+                            device, data, curr, iterate, residual, force.handle(), diagonal.handle(),
+                            (*param).friction_mode, (*param).friction_eps, step == 1,
+                        );
+                    }
+                }
                 if outcome.is_ok() && record_analytic_ledger {
                     let observed=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                         analytic_assembly_ledger.after(device,force.handle(),diagonal.handle())));
@@ -2112,6 +2207,13 @@ unsafe fn advance_trial<D: Device>(
                 .analytic
                 .as_ref()
                 .map_or(0, |analytic| analytic.assembled);
+            if let Some(memory) = state.plane_friction.as_mut().filter(|m| !m.legacy_trial) {
+                if self_contact != 0 || static_contact != 0 {
+                    memory.retry_with_legacy = true;
+                    state.fixed_values = fixed.into_values();
+                    return Err(Fatal::invariant("plane friction trial needs the legacy mixed-contact path"));
+                }
+            }
             // Name: Total Contact Count
             // Format: list[(time, count)]
             // Description:
@@ -2842,7 +2944,7 @@ unsafe fn advance_trial<D: Device>(
                 None
             };
             super::dump_linsys::maybe_dump(device, &operator, force.handle(), eval_x.handle(), vertices)?;
-            pcg::solve(
+            pcg::solve_with_mesh_residual_policy(
                 device,
                 &operator,
                 inverse.span(0, 9 * vertices),
@@ -2852,6 +2954,7 @@ unsafe fn advance_trial<D: Device>(
                 sweep,
                 prm.cg_tol,
                 prm.cg_max_iter,
+                mesh_residual_policy,
             )?
         };
         #[cfg(all(test,feature="cpu"))]
@@ -2939,6 +3042,13 @@ unsafe fn advance_trial<D: Device>(
             pcg::Outcome::Converged | pcg::Outcome::AcceptedAnimation | pcg::Outcome::CurvatureTruncated => {}
             pcg::Outcome::MaxIterations | pcg::Outcome::NoProgress => {
                 let no_progress = matches!(report.outcome, pcg::Outcome::NoProgress);
+                if state.factor_tet.uses_assembled()
+                    && report.relative_residual.is_finite()
+                    && result.ccd_success && result.intersection_free
+                    && result.newton_progress && result.pin_feasible && result.contact_separated
+                {
+                    state.factor_tet.retry_with_factor = true;
+                }
                 // A FAILURE: the cap is reported as `### cg failed` with
                 // `pcg_success = false` and an abandoned step.
                 //
@@ -4370,8 +4480,17 @@ unsafe fn advance_trial<D: Device>(
         let twist_commit=if state.joints.twist_selection().is_some(){Some(state.joints.prepare_twist_commit((*param).time)?)}else{None};
         let material_commit=if state.joints.material_spin_active(){Some(state.joints.prepare_material_spin_commit((*param).time)?)}else{None};
         let fem_material_commit=if state.joints.soft.material_spin_active(){Some(state.joints.soft.prepare_material_spin_commit((*param).time)?)}else{None};
+        let plane_friction_commit = state.plane_friction.as_ref().filter(|m| !m.legacy_trial).map(|memory| {
+            memory.prepare_commit(device, data, state.positions.handle(), state.eval_x.handle(),
+                state.tmp_fixed_values.handle(), (*param).friction_eps)
+        }).transpose()?;
         state.positions_prev.copy_from(device, &state.positions)?;
         state.positions.copy_from(device, &state.eval_x)?;
+        if let (Some(memory), Some(accepted)) = (&mut state.plane_friction, plane_friction_commit) {
+            memory.accepted = accepted;
+        } else if let Some(memory) = state.plane_friction.as_mut().filter(|m| m.legacy_trial) {
+            memory.accepted.rows.fill(Default::default());
+        }
         if let Some(contact) = &mut state.contact {
             contact.reverse_pin_face_edges = reverse_pin_face_edges;
         }
@@ -4621,6 +4740,20 @@ mod tests {
         let retry = super::affine_prefix_retry_duration(physical, scene_h, playback).unwrap();
         assert!(retry <= physical);
         assert!(retry / playback < scene_h);
+    }
+
+    #[test]
+    fn moving_pin_resampling_can_retry_a_nearly_full_ccd_step() {
+        let scene_h = 1.0_f32 / 60.0;
+        let playback = 1.5_f32;
+        let dt = scene_h * playback;
+        let first = f64::from(1.0_f32 / 3.0);
+        let toi = first + (1.0 - first) * f64::from(1.0_f32.next_down());
+        let shortened = (f64::from(dt) * toi) as f32;
+        assert!(shortened < dt);
+        assert_eq!(shortened / playback, scene_h);
+        let retry = super::affine_prefix_retry_duration(shortened, scene_h, playback).unwrap();
+        assert!(retry <= shortened && retry / playback < scene_h);
     }
 
     #[test]

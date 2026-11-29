@@ -146,6 +146,13 @@ def prepare_request(context, response, from_frame, twist_resume_mode=None):
         # validates the exact mode that owns the current checkpoints.
         sealed_mode = response.get('solver_mode')
         tree['solver_mode'] = sealed_mode if sealed_mode in ('strict', 'animation') else 'strict'
+    # Only restore this retired field when reproducing an earlier sealed
+    # parameter packet. The normal encoder never sends it.
+    saved_policy = response.get('sealed_mesh_pcg_acceptance')
+    if saved_policy in ('strict', 'recursive'):
+        tree['scene']['mesh-pcg-acceptance'] = saved_policy
+    elif saved_policy is not None:
+        raise ValueError('RESUME_INPUT_DRIFT: invalid saved mesh PCG policy')
     if twist_resume_mode is not None:
         if twist_resume_mode != TWIST_MODE:raise ValueError('TWIST_RESUME_MODE_INVALID')
         tree=project_sealed_models(tree,response.get('twist_resume_contract'))

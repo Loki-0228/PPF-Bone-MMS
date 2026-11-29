@@ -15,6 +15,18 @@ use crate::config::EngineConfig;
 use ppf_cts_core::state::{Build, ServerState, Solver};
 use ppf_cts_formats::files::{session_data_dir, session_dir, COMMAND_BAT};
 
+fn sealed_mesh_pcg_acceptance(session: &std::path::Path) -> Option<Value> {
+    let text = std::fs::read_to_string(session.join("param.toml")).ok()?;
+    let config: toml::Table = toml::from_str(&text).ok()?;
+    match config.get("param")?.as_table()?.get("mesh_pcg_acceptance") {
+        None => None,
+        Some(value) => match value.as_str()? {
+            mode @ ("strict" | "recursive") => Some(json!(mode)),
+            _ => None,
+        },
+    }
+}
+
 mod scene_info;
  pub(crate) mod resume_request;
 mod shape;
@@ -118,13 +130,14 @@ pub fn build_response(state: &ServerState, config: &EngineConfig) -> Value {
         // present (possibly empty) when a root is set, so the addon's
         // Resume dialog can populate its checkpoint list independently of
         // whether `scene_info.json` exists yet.
-        let saved: Vec<Value> = scene_info::list_saved_state_frames(&state.root)
-            .into_iter()
-            .map(|n| json!(n))
-            .collect();
-        m.insert("saved_states".into(), Value::Array(saved));
-
+        let saved = scene_info::list_saved_state_frames(&state.root);
         let info_path = session_dir(&PathBuf::from(&state.root));
+        if state.build == Build::Built && saved.iter().any(|&frame| frame > 0) {
+            if let Some(mode) = sealed_mesh_pcg_acceptance(&info_path) {
+                m.insert("sealed_mesh_pcg_acceptance".into(), mode);
+            }
+        }
+        m.insert("saved_states".into(), json!(saved));
         if config.solver_mode_v1 && state.build == Build::Built {
             // The same per-session launcher that Run and Resume use owns the
             // mode. In particular R14 includes command.bat in its build seal.

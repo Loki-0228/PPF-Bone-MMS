@@ -719,6 +719,12 @@ pub struct Backend {
     #[serde(skip)]
     pub(crate) resume_sand:Option<Vec<f32>>,
     #[serde(skip)]
+    pub(crate) plane_friction_checkpoint: Option<crate::checkpoint_plane_friction::Session>,
+    #[serde(skip)]
+    pub(crate) mesh_residual_policy: crate::args::MeshResidualPolicy,
+    #[serde(skip)]
+    pub(crate) adaptive_cg_policy: Option<crate::driver::adaptive_controller::AdaptiveCgPolicy>,
+    #[serde(skip)]
     pub(crate) resume_history:Option<crate::checkpoint_history::History>,
     #[serde(skip)]
     pub(crate) resume_twist_payload:Option<crate::checkpoint_history::HistoryPayload>,
@@ -732,6 +738,8 @@ pub struct Backend {
     pub(crate) sealed_initial:Option<Vec<f32>>,
     #[serde(skip)]
     checkpoint_adaptive:Option<crate::driver::adaptive_controller::Controller>,
+    #[serde(skip)]
+    checkpoint_intervals: Option<crate::driver::adaptive_controller::PendingIntervals>,
     #[serde(skip)]
     checkpoint_adaptive_start:f64,
     #[serde(skip)]
@@ -970,7 +978,7 @@ impl Backend {
             "#v = {}, #f = {}, #tet = {}",
             mesh.mesh.mesh.vertex_count, num_face, num_tet
         );
-        Self { state, mesh, connected_collision:None,resume_sand:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
     }
 
     fn fetch_state(&mut self, dataset: &DataSet, param: &ParamSet) {
@@ -1018,6 +1026,8 @@ impl Backend {
         let bytes=std::fs::read(&path_state).expect("checkpoint State read");
         let decoded=crate::checkpoint_state_marker::decode(&bytes).unwrap_or_else(|e|panic!("{e}"));
         if decoded.sand.is_some(){panic!("CHECKPOINT_SAND_INVALID: use validated resume path for grain checkpoint");}
+        if decoded.plane.is_some(){panic!("CHECKPOINT_PLANE_FRICTION_INVALID: use the validated plane checkpoint resume path");}
+        if decoded.requirement.uses_recursive_mesh(){panic!("CHECKPOINT_MESH_PCG_INVALID: use validated mesh PCG resume path");}
         Self::load_state_payload(dirpath,&decoded.payload)
     }
 
@@ -1027,7 +1037,12 @@ impl Backend {
         let path_mesh=format!("{dirpath}/{}",ppf_cts_formats::files::MESHSET);
         let mesh=super::read(&super::read_gz(&path_mesh));
         let state=super::read(payload);
-        Self { state, mesh, connected_collision:None,resume_sand:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+        Self { state, mesh, connected_collision:None,resume_sand:None,plane_friction_checkpoint:None,mesh_residual_policy:Default::default(),adaptive_cg_policy:None,resume_history:None,resume_twist_payload:None,twist_checkpoint_context:None,material_spin_overlay:None,fem_material_spin_overlay:None,sealed_initial:None,checkpoint_adaptive:None,checkpoint_intervals:None,checkpoint_adaptive_start:0.,checkpoint_context:None,checkpoint_filtered:0,checkpoint_accepted:0 }
+    }
+
+    fn cg_retry_policy(&self) -> crate::driver::adaptive_controller::AdaptiveCgPolicy {
+        use crate::driver::adaptive_controller::AdaptiveCgPolicy::{Disabled, Sticky};
+        self.adaptive_cg_policy.unwrap_or_else(|| if adaptive_cg_retry_enabled() { Sticky } else { Disabled })
     }
 
     /// Write `vert_<n>.bin`, `time_per_frame.out`, and
@@ -1685,10 +1700,17 @@ impl Backend {
                 frame:self.state.curr_frame,accepted_time:self.state.time,previous_dt:self.state.prev_dt,
                 sealed_frames:sim_args.frames,fps:sim_args.fps,param_bytes:param_bytes.clone(),scene_uuid:scene_uuid.clone(),scene_inputs_sha256:scene_inputs_sha256.clone(),
                 filtered_links:self.checkpoint_filtered,joint_accepted:self.checkpoint_accepted,
-                adaptive:self.checkpoint_adaptive.clone().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(crate::builder::make_param(sim_args).dt)),adaptive_enabled:adaptive_cg_retry_enabled(),adaptive_start_time:self.checkpoint_adaptive_start,runtime}
+                adaptive:self.checkpoint_adaptive.clone().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(crate::builder::make_param(sim_args).dt)),adaptive_enabled:self.cg_retry_policy().enabled(),adaptive_start_time:self.checkpoint_adaptive_start,runtime}
         });
         let sand_mask=crate::checkpoint_sand::mask(dataset).unwrap_or_else(|e|panic!("{e}"));
         if sand_mask.is_some() && history.is_none(){panic!("CHECKPOINT_SAND_INVALID: accepted history context missing");}
+        assert!(self.plane_friction_checkpoint.is_none() || (history.is_some() && sand_mask.is_none()),
+            "CHECKPOINT_PLANE_FRICTION_INVALID: expected compatible accepted history context");
+        let recursive_mesh = self.mesh_residual_policy == crate::args::MeshResidualPolicy::UpstreamRecursive;
+        let global_pcg = self.mesh_residual_policy == crate::args::MeshResidualPolicy::Native;
+        let native_pcg = global_pcg || self.mesh_residual_policy == crate::args::MeshResidualPolicy::NativeGrouped;
+        assert!(!recursive_mesh || (history.is_some() && sand_mask.is_none()),
+            "CHECKPOINT_MESH_PCG_INVALID: expected compatible accepted history context");
         let transaction=history.map(|history|{
             let payload=if self.material_spin_overlay.is_some()||self.fem_material_spin_overlay.is_some() {
                 let rigid=crate::driver::export_accepted_material_spin().unwrap_or_else(|e|panic!("checkpoint material spin export: {}",e.detail));
@@ -1705,16 +1727,52 @@ impl Backend {
                 let accepted=crate::driver::export_accepted_twist().unwrap_or_else(|e|panic!("checkpoint twist export: {}",e.detail)).expect("CHECKPOINT_TWIST_INVALID: missing accepted history");
                 let principal=ctx.principal();
                 crate::checkpoint_history::HistoryPayload::continuous(history,accepted,ctx.mode.clone(),&ctx.scene,&ctx.joints,&principal,&ctx.sealed_models,&ctx.selected).unwrap_or_else(|e|panic!("{e}"))
+            } else if let Some(pending) = &self.checkpoint_intervals {
+                crate::checkpoint_history::HistoryPayload::Interval(crate::checkpoint_history::IntervalHistory {
+                    legacy: history, pending: pending.clone(),
+                })
             } else {
                 if crate::driver::export_accepted_twist().unwrap_or_else(|e|panic!("checkpoint twist export: {}",e.detail)).is_some() {panic!("CHECKPOINT_TWIST_INVALID: missing trusted mode context");}
                 crate::checkpoint_history::HistoryPayload::V1(history)
+            };
+            let payload = if recursive_mesh {
+                payload.with_recursive_mesh().unwrap_or_else(|e| panic!("{e}"))
+            } else {
+                payload
             };
             let mut history_bytes=payload.encode().expect("checkpoint history serialize");
             // Grain states are encoded once after their spin block and layout
             // are ready; avoid compressing the same large State twice.
             let plastic=self.checkpoint_plastic_bytes(dataset);let output=Path::new(&program_args.output);
             let mut state_bytes=if sand_mask.is_none() {
-                crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_state(&self.state,true).expect("checkpoint State serialize"),plastic.as_deref()).expect("plastic binding")
+                let encoded = if let Some(session) = &self.plane_friction_checkpoint {
+                    let accepted = crate::driver::export_plane_friction_history()
+                        .unwrap_or_else(|e| panic!("{}", e.detail))
+                        .expect("CHECKPOINT_PLANE_FRICTION_INVALID: accepted history missing");
+                    crate::checkpoint_plane_friction::validate_contacts(&accepted, dataset, &self.state)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    let state = bincode::serialize(&self.state).expect("checkpoint State serialize");
+                    let block = crate::checkpoint_plane_friction::encode(&session.input, &state, &self.state, accepted)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    let encoded = if recursive_mesh {
+                        crate::checkpoint_state_marker::encode_plane_recursive_mesh_state(&state, &block)
+                    } else {
+                        crate::checkpoint_state_marker::encode_plane_state_policy(&state, &block, native_pcg, global_pcg)
+                    };
+                    encoded.unwrap_or_else(|e| panic!("{e}"))
+                } else if recursive_mesh {
+                    crate::checkpoint_state_marker::encode_recursive_mesh_state(&self.state)
+                        .expect("recursive mesh checkpoint State serialize")
+                } else if global_pcg {
+                    crate::checkpoint_state_marker::encode_global_pcg_state(&self.state, true)
+                        .expect("global PCG checkpoint State serialize")
+                } else if native_pcg {
+                    crate::checkpoint_state_marker::encode_native_pcg_state(&self.state, true)
+                        .expect("native PCG checkpoint State serialize")
+                } else {
+                    crate::checkpoint_state_marker::encode_state(&self.state,true).expect("checkpoint State serialize")
+                };
+                crate::checkpoint_state_marker::bind_plastic(&encoded, plastic.as_deref()).expect("plastic binding")
             } else { Vec::new() };
             if sand_mask.is_none() && output.join(files::state_filename(self.state.curr_frame)).exists(){
                 let old=crate::checkpoint_history::read_versioned(output,self.state.curr_frame,true).unwrap_or_else(|e|panic!("{e}")).expect("required history");
@@ -1748,6 +1806,9 @@ impl Backend {
                 let existing=std::fs::read(&path).expect("existing State read");
                 let old_state=crate::checkpoint_state_marker::decode(&existing).unwrap_or_else(|e|panic!("{e}"));
                 if old_state.sand.is_none() {
+                    if old_state.native_pcg != native_pcg || old_state.global_pcg != global_pcg {
+                        panic!("CHECKPOINT_FRAME_IMMUTABLE: legacy grain checkpoint has a different mesh PCG policy");
+                    }
                     let current=bincode::serialize(&self.state).expect("accepted State serialize");
                     if old_state.payload!=current {panic!("CHECKPOINT_FRAME_IMMUTABLE: legacy grain checkpoint has changed; cannot overwrite");}
                     let old_history=crate::checkpoint_history::read_versioned(output,self.state.curr_frame,false)
@@ -1787,7 +1848,7 @@ impl Backend {
                 let n=mask.len().checked_mul(3).expect("CHECKPOINT_SAND_INVALID: size overflow");
                 let omega=crate::driver::export_sand_checkpoint(n).unwrap_or_else(|e|panic!("{}",e.detail));
                 let sand=crate::checkpoint_sand::encode(output,&self.state,mask,&omega).unwrap_or_else(|e|panic!("{e}"));
-                state_bytes=crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_sand_state(&self.state,&sand).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
+                state_bytes=crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_sand_state_policy(&self.state,&sand,native_pcg,global_pcg).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
                 let old=crate::checkpoint_history::read_versioned(output,self.state.curr_frame,true).unwrap_or_else(|e|panic!("{e}")).expect("required history");
                 let migration=match (&payload,&old) {
                     (crate::checkpoint_history::HistoryPayload::V2(next),crate::checkpoint_history::HistoryPayload::V1(prev)) =>
@@ -1868,7 +1929,7 @@ impl Backend {
                 let n=mask.len().checked_mul(3).expect("CHECKPOINT_SAND_INVALID: size overflow");
                 let omega=crate::driver::export_sand_checkpoint(n).unwrap_or_else(|e|panic!("{}",e.detail));
                 let sand=crate::checkpoint_sand::encode(output,&self.state,mask,&omega).unwrap_or_else(|e|panic!("{e}"));
-                state_bytes=crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_sand_state(&self.state,&sand).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
+                state_bytes=crate::checkpoint_state_marker::bind_plastic(&crate::checkpoint_state_marker::encode_sand_state_policy(&self.state,&sand,native_pcg,global_pcg).unwrap_or_else(|e|panic!("{e}")),plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
             }
             crate::checkpoint_commit::publish(output,self.state.curr_frame,&state_bytes,&history_bytes,plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
             let saved_before_pruning=ppf_cts_core::datamodel::list_saved_states(output);
@@ -1886,7 +1947,13 @@ impl Backend {
             files::state_filename(self.state.curr_frame)
         );
         info!("saving state to {path_state}...");
-        let state=crate::checkpoint_state_marker::encode_state(&self.state,false).expect("checkpoint State serialize");
+        let state = if global_pcg {
+            crate::checkpoint_state_marker::encode_global_pcg_state(&self.state, false)
+        } else if native_pcg {
+            crate::checkpoint_state_marker::encode_native_pcg_state(&self.state, false)
+        } else {
+            crate::checkpoint_state_marker::encode_state(&self.state, false)
+        }.expect("checkpoint State serialize");
         let state=crate::checkpoint_state_marker::bind_plastic(&state,plastic.as_deref()).expect("plastic binding");
         crate::checkpoint_commit::publish_without_history(Path::new(&program_args.output),self.state.curr_frame,&state,plastic.as_deref()).unwrap_or_else(|e|panic!("{e}"));
         super::remove_old_files(&program_args.output,files::PLASTIC_PREFIX,files::PLASTIC_SUFFIX,sim_args.keep_states,self.state.curr_frame);
@@ -1977,6 +2044,7 @@ impl Backend {
         let frame = self.state.curr_frame;
         let held_path = output.join(files::HELD);
         let save_path = output.join(files::SAVE_AND_QUIT);
+        crate::driver::log::flush();
         std::fs::write(&held_path, format!("{frame}\n")).unwrap_or_else(|err| {
             panic!("cannot write {}: {err}", held_path.display())
         });
@@ -2007,7 +2075,13 @@ impl Backend {
         }
         let updated = output.join(files::INPUTS_UPDATED);
         if updated.exists() && !save_path.exists() {
+            assert!(self.plane_friction_checkpoint.is_none(),
+                "CHECKPOINT_PLANE_FRICTION_INVALID: live input edits require a fresh run");
             scene.reload_dyn_param(&program_args.path);
+            assert!(
+                self.cg_retry_policy() != crate::driver::adaptive_controller::AdaptiveCgPolicy::Interval || scene.supports_local_cg_intervals(),
+                "CG_ADAPTIVE_INTERVAL_UNSUPPORTED: input update requires dynamic timing"
+            );
             match crate::force_field::load(&program_args.path, dataset.vertex.curr.size as usize) {
                 Ok(Some(field)) => {
                     info!("held run takes an updated {}", field.describe());
@@ -2040,6 +2114,14 @@ impl Backend {
         restoring: Option<&crate::restoring_native::Installed>,
         restoring_seal: Option<&crate::restoring_curve::PreparedCurves>,
     ) {
+        let adaptive_cg_policy = self.cg_retry_policy();
+        if adaptive_cg_policy == crate::driver::adaptive_controller::AdaptiveCgPolicy::Interval {
+            self.checkpoint_intervals = Some(match self.resume_twist_payload.as_ref().and_then(|h| h.pending_intervals()) {
+                Some(pending) => pending.clone(),
+                _ if program_args.load == 0 => Default::default(),
+                _ => panic!("CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: missing interval checkpoint"),
+            });
+        }
         let initialize_finish_path = std::path::Path::new(program_args.output.as_str())
             .join(ppf_cts_formats::files::INITIALIZE_FINISH);
         let finished_path = std::path::Path::new(program_args.output.as_str())
@@ -2079,7 +2161,9 @@ impl Backend {
         let resuming=program_args.load>0;
         if !resuming||self.resume_history.is_some()||joint_owned.is_some()||restoring_seal.is_some()
             || crate::checkpoint_sand::mask(&dataset).unwrap_or_else(|e|panic!("{e}")).is_some() {
-            let (uuid,identity)=joint_owned.as_ref().map(|o|(o.scene_uuid.clone(),o.scene_inputs_sha256.clone()))
+            let (uuid,identity)=self.plane_friction_checkpoint.as_ref().map(|session|
+                (crate::checkpoint_plane_friction::HISTORY_ID.to_owned(), session.input.clone()))
+                .or_else(||joint_owned.as_ref().map(|o|(o.scene_uuid.clone(),o.scene_inputs_sha256.clone())))
                 .or_else(||restoring_seal.map(|p|(p.snapshot.context.scene_uuid.clone(),p.snapshot.context.scene_inputs_sha256.clone())))
                 .unwrap_or_default();
             self.checkpoint_context=Some((uuid,identity,std::fs::read(Path::new(&program_args.path).join("param.toml")).expect("sealed parameters")));
@@ -2104,6 +2188,12 @@ impl Backend {
         }
         let mut collision_windows_enabled=false;
         if unsafe { initialize(&dataset, &param) } {
+            if let Some(session) = &mut self.plane_friction_checkpoint {
+                crate::driver::configure_plane_friction(true).unwrap_or_else(|e| panic!("{}", e.detail));
+                if let Some(accepted) = session.restored.take() {
+                    crate::driver::import_plane_friction_history(accepted).unwrap_or_else(|e| panic!("{}", e.detail));
+                }
+            }
             if sim_args.pcg_precision != crate::args::PcgPrecision::Fp32 {
                 crate::driver::enable_mixed_pcg(sim_args.pcg_precision)
                     .unwrap_or_else(|fatal| panic!("{}", fatal.detail));
@@ -2212,6 +2302,8 @@ impl Backend {
                     crate::driver::activate_twist_selection(ctx.mask.clone()).unwrap_or_else(|e|panic!("checkpoint twist activation: {}",e.detail));
                 }
             }
+            crate::driver::configure_mesh_residual_policy(self.mesh_residual_policy)
+                .unwrap_or_else(|e| panic!("{}", e.detail));
             // Destructive tail cleanup is deferred until both static preflight
             // and this real import/readback gate have succeeded.
             if resuming {crate::prune_output_prefix(program_args);}
@@ -2367,6 +2459,7 @@ impl Backend {
             crate::gpu_clock::Sampler::new()
         };
         let mut adaptive_controller = self.checkpoint_adaptive.take().unwrap_or_else(||crate::driver::adaptive_controller::Controller::new(param.dt));
+        let mut adaptive_intervals = self.checkpoint_intervals.clone();
         self.checkpoint_adaptive=Some(adaptive_controller.clone());
         self.checkpoint_adaptive_start=self.resume_history.as_ref().map_or(0.,|h|h.adaptive_start_time);
         let requested_frames=program_args.target_frame.unwrap_or(sim_args.frames);
@@ -2588,7 +2681,7 @@ impl Backend {
             // make_constraint, interp_rest_shape, and advance all use the same,
             // freshly-interpolated param.dt; otherwise a dt keyframe would land
             // one step late, targeting pins/rest at the previous step's dt.
-            let adaptive_retry = adaptive_cg_retry_enabled();
+            let adaptive_retry = adaptive_cg_policy.enabled();
             let host_fem_retry = soft_owned.as_ref().is_some_and(|o|!o.records.is_empty());
             let host_material_retry = self.material_spin_overlay.is_some();
             // Only an installed, selected continuous scene can opt into the
@@ -2603,7 +2696,8 @@ impl Backend {
             let cg_limit = param.cg_max_iter;
             let cg_tolerance = param.cg_tol;
             let retry_run = crate::driver::adaptive_controller::logical_step(
-                adaptive_retry, host_fem_retry||host_material_retry||animation_requested, &mut adaptive_controller, &mut param,
+                adaptive_retry, host_fem_retry||host_material_retry||animation_requested, &mut adaptive_controller,
+                adaptive_intervals.as_mut(), &mut param,
                 logical_start_time, &adaptive_configuration, cg_limit, cg_tolerance,
                 |param| scene.update_param(sim_args, logical_start_time, param),
                 |param, selection| {
@@ -2840,6 +2934,7 @@ impl Backend {
             let t_prev = self.state.time;
             self.state.time = result.time;
             self.checkpoint_adaptive=Some(adaptive_controller.clone());
+            self.checkpoint_intervals.clone_from(&adaptive_intervals);
             self.checkpoint_adaptive_start=logical_start_time;
             if let Some(owned)=joint_owned.as_ref() {
                 let _receipt_phase = crate::driver::phase::start("solver.host_native_step_receipt");
@@ -3406,7 +3501,7 @@ mod collision_checkpoint_save_tests {
                 _=>crate::checkpoint_layout::record(&dir),
             }
             let before=fs::read(&path).unwrap();let marker_before=fs::read(&marker).ok();
-            let args=ProgramArgs{twist_resume_mode:None,path:source.to_string_lossy().into_owned(),output:dir.to_string_lossy().into_owned(),load:0,require_collision_filter_v1:false,require_pcg_precision_v1:false,require_restoring_curves_v1:false,restoring_curves_mass_query:None,target_frame:None,resume_capability_json:false,async_output:false};
+            let args=ProgramArgs{twist_resume_mode:None,path:source.to_string_lossy().into_owned(),output:dir.to_string_lossy().into_owned(),load:0,require_collision_filter_v1:false,require_pcg_precision_v1:false,require_restoring_curves_v1:false,restoring_curves_mass_query:None,target_frame:None,resume_capability_json:false,async_output:false,mesh_pcg_acceptance:None};
             let mut param=crate::builder::make_param(&config.param);
             param.time=backend.state.time;
             let result=catch_unwind(AssertUnwindSafe(||backend.save_state(&args,&config.param,&dataset,&param)));
