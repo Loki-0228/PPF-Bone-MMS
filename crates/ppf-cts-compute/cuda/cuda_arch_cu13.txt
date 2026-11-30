@@ -1,0 +1,9 @@
+; Sparse modern CUDA 13.x architecture manifest (Turing sm_75 through Blackwell sm_120).
+; CUDA 13 dropped sm_61 (Pascal); use cuda_arch.txt with CUDA 12.x for legacy sm_61 support.
+floor 75
+cubin 75
+cubin 86
+cubin 89
+cubin 90
+cubin 100
+cubin 120
