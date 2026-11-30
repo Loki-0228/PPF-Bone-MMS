@@ -1759,7 +1759,7 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         self._param_payload = None
         self._stage_next_tick = 0.0
         has_bones = _has_bone_checkpoint_authoring(context)
-        self._checkpoint = has_bones and bool(com.saved_state_frames())
+        self._checkpoint = has_bones and self._has_current_checkpoints()
         self._stage_timer_interval = None
         if self._checkpoint:
             stages = [
@@ -1781,6 +1781,11 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         return {"RUNNING_MODAL"}
 
     @staticmethod
+    def _has_current_checkpoints():
+        return (any(f > 0 for f in com.saved_state_frames())
+                and com.info.response.get("resume_block_reason") != "CHECKPOINTS_FROM_PREVIOUS_BUILD")
+
+    @staticmethod
     def _remote_generation():
         from ..core.facade import engine
         remote = engine.state
@@ -1796,7 +1801,7 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
                 or is_running(com.info.response)
                 or self._remote_generation() != self._source_generation):
             raise StageAbort(iface_("Remote solver state changed before parameter update; start again"), "WARNING")
-        checkpoint = bool(com.saved_state_frames()) and _has_bone_checkpoint_authoring(context)
+        checkpoint = self._has_current_checkpoints() and _has_bone_checkpoint_authoring(context)
         if checkpoint != self._checkpoint:
             raise StageAbort(iface_("Checkpoint availability changed before parameter update; start again"), "WARNING")
 
@@ -1809,17 +1814,29 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         self._require_current_inputs(context)
         if _latest_nonzero_checkpoint() != self._checkpoint_frame:
             raise StageAbort(iface_("Latest checkpoint changed before parameter validation; start again"), "WARNING")
-        from ..core.resume_horizon import prepare_request
+        target = int(get_addon_data(context.scene).state.frame_count) - 1
+        sealed = com.info.response.get("sealed_target_frame")
+        # Resume validation requires a target after the checkpoint. A normal
+        # update at a completed horizon must still be able to create a build.
+        if target <= self._checkpoint_frame or (type(sealed) is int and target <= sealed):
+            self._stage_parameters(context)
+            return
+        from ..core.resume_horizon import prepare_request, ResumeParameterDrift
         try:
             target_frame = prepare_request(context, com.info.response, self._checkpoint_frame)
         except (Cbor2NotInstalledError, ValueError) as exc:
+            if isinstance(exc, ResumeParameterDrift):
+                # This is a new parameter generation, not a same-seal resume.
+                # Keep the geometry guard above and use the ordinary Build path.
+                self._stage_parameters(context)
+                return
             com.set_error(str(exc))
             raise StageAbort(str(exc)) from exc
         if target_frame is None:
-            raise StageAbort(
-                iface_("CHECKPOINT_PARAMETERS_IMMUTABLE: no horizon extension; "
-                       "use Resume without Update Params, or Transfer/Run a fresh generation")
-            )
+            self._require_current_inputs(context)
+            self._mode = "local-finished"
+            self.report({"INFO"}, iface_("Parameters are unchanged. The current simulation result is kept."))
+            return
         self._require_current_inputs(context)
         self._mode = "local-finished"
         self.report({"INFO"}, iface_(

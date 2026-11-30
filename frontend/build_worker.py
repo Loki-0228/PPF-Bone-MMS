@@ -645,7 +645,7 @@ def main(argv: list[str]) -> int:
                     # between "free" and "in contact" and the user saw the
                     # kite locally wrinkle "for no reason."
                     app._mesh_manager.set_cache_dir(cache_root)
-            app.populate().make(preserve_output=preserve_output)
+            app.populate().make(preserve_output=preserve_output, _fresh_remote_build=True)
         # Forward static build metadata the response builder needs to
         # publish solver progress (frame / total_frames). Pulled from
         # the FixedSession's resolved param set so static + dyn merges

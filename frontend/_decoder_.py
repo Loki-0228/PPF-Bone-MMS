@@ -382,7 +382,7 @@ class BlenderApp:
         )
         return self
 
-    def make(self, preserve_output: bool = False) -> "BlenderApp":
+    def make(self, preserve_output: bool = False, *, _fresh_remote_build: bool = False) -> "BlenderApp":
         """Apply ``param.pickle`` to the populated scene and build a runnable session.
 
         Applies per-object parameters, pin configuration, cross-stitch
@@ -507,7 +507,7 @@ class BlenderApp:
         # through them instead of sitting parked at "Applying session
         # parameters..." for the entire export/serialize phase.
         self._report_progress(0.96, "Exporting solver input...")
-        self._fixed_session = self._session.build(preserve_output=preserve_output)
+        self._fixed_session = self._session.build(preserve_output=preserve_output, _fresh_remote_build=_fresh_remote_build)
         if bone_receipt is not None:
             from ._blender_bones_ import write_receipt
             self._blender_bone_bindings = write_receipt(self._fixed_session, bone_receipt)

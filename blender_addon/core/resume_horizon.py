@@ -9,6 +9,9 @@ MATERIAL_SPIN_MODEL='material_spin_path_v3'
 LEGACY_MODEL='parent_local_swing_twist_x_v1'
 MODEL_FIELDS=('angular_control_v1','angular_soft_limits_v1','angular_drives_v1')
 
+class ResumeParameterDrift(ValueError):
+    """The complete live author parameters differ from the sealed packet."""
+
 def validate_contract(response, contract, project_name):
     if not isinstance(response, dict) or not isinstance(contract, dict) or not project_name:
         raise ValueError('TWIST_RESUME_CAPABILITY_UNAVAILABLE')
@@ -174,4 +177,4 @@ def prepare_request(context, response, from_frame, twist_resume_mode=None):
             tree['restoring_curves_v1']=pre_mmd_default[0]
         if _matches_sealed_param(tree, seal_hash, dumps_envelope, allow_legacy):
             return target if target>sealed else None
-    raise ValueError('RESUME_INPUT_DRIFT: only horizon and identical constant root tail are allowed; do not Update Params/Build for same-seal resume')
+    raise ResumeParameterDrift('RESUME_INPUT_DRIFT: only horizon and identical constant root tail are allowed; do not Update Params/Build for same-seal resume')

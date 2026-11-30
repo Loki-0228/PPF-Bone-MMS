@@ -106,16 +106,18 @@ def validate_author(author, bindings):
 def capability(contract, *, directional=False, collision_pairs=False):
     """An explicit new request must be accepted by the frozen native product."""
     from ._build_contract_ import verify_build_contract
-    from ._r14_product_profile import solver_child_env
+    from ._r14_product_profile import solver_child_env, build_feature_probe
     verify_build_contract(contract)
     profile = contract.profile
     env = solver_child_env(profile, os.environ)
     try:
-        result = subprocess.run(
-            [str(contract.exe_path), "--cross-links-capability-json"],
-            cwd=profile.runtime_dir, env=env, capture_output=True, timeout=30,
-            check=True)
-        document = json.loads(result.stdout)
+        def probe(env):
+            result = subprocess.run(
+                [str(contract.exe_path), "--cross-links-capability-json"],
+                cwd=profile.runtime_dir, env=env, capture_output=True, timeout=30,
+                check=True)
+            return json.loads(result.stdout)
+        document = build_feature_probe(profile, '--cross-links-capability-json', env, probe)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError("BONE_CROSS_LINK_CAPABILITY_UNAVAILABLE: select a matching "
                          "solver with cross_links_v1 and Build again") from exc

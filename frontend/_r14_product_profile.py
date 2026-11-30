@@ -266,6 +266,26 @@ from copy import deepcopy
 import json
 
 _build_probe_cache = ContextVar('build_probe_cache', default=None)
+_build_feature_probes = ContextVar('build_feature_probes', default=None)
+
+
+def build_feature_probe(profile, flag, env, probe):
+    """Reuse a native capability document only inside the current build."""
+    cache = _build_feature_probes.get()
+    if cache is None:
+        return probe(env)
+    def identity(value):
+        return json.dumps(value, sort_keys=True, default=str)
+    key = (profile, flag)
+    current = identity(env)
+    if key in cache:
+        frozen, document, _ = cache[key]
+        if current != frozen:
+            raise ValueError('BUILD_FEATURE_CAPABILITY_SNAPSHOT_CHANGED')
+        return deepcopy(document)
+    document = probe(env)
+    cache[key] = (current, deepcopy(document), probe)
+    return document
 
 
 @contextmanager
@@ -275,16 +295,23 @@ def build_probe_session(root):
         raise RuntimeError('nested build probe session')
     cache = {}
     token = _build_probe_cache.set(cache)
+    feature_cache = {}
+    feature_token = _build_feature_probes.set(feature_cache)
     try:
         yield
         # Disable reuse for the final real probe. A changed capability or
         # identity must reject the build, never update its frozen snapshot.
         _build_probe_cache.set(None)
+        _build_feature_probes.set(None)
         try:
             for profile, (key, actual) in cache.items():
                 end_key, end_actual = _local_capabilities_uncached(profile)
                 if end_key != key or end_actual != actual:
                     raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+            for (profile, flag), (key, actual, probe) in feature_cache.items():
+                end_env = solver_child_env(profile, os.environ)
+                if json.dumps(end_env, sort_keys=True, default=str) != key or probe(end_env) != actual:
+                    raise ValueError('BUILD_FEATURE_CAPABILITY_SNAPSHOT_CHANGED')
         except BaseException as validation_error:
             # make() may have sealed these receipts before the final probe.
             # Invalidate this failed build without touching prior solver output.
@@ -297,6 +324,7 @@ def build_probe_session(root):
                     ) from validation_error
             raise
     finally:
+        _build_feature_probes.reset(feature_token)
         _build_probe_cache.reset(token)
 
 

@@ -305,7 +305,7 @@ class FixedSession:
             fixed_session.export.animation().zip()
     """
 
-    def __init__(self, session: "Session", preserve_output: bool = False):
+    def __init__(self, session: "Session", preserve_output: bool = False, *, _fresh_remote_build: bool = False):
         """Initialize the FixedSession from a parent Session.
 
         Deletes any prior on-disk session directory, exports the fixed
@@ -352,7 +352,9 @@ class FixedSession:
             session.param._preserve_legacy_mesh_policy(self.info.path if keep_checkpoints else None)
             self._param = session.param.copy()
             from ._pmx_joints_ import seal_policy as seal_pmx_policy
-            seal_pmx_policy(self.fixed_scene, self._param, self._build_contract, self.info.path, preserve_output)
+            seal_pmx_policy(self.fixed_scene, self._param, self._build_contract, self.info.path, preserve_output,
+                            fresh_remote_build=_fresh_remote_build and preserve_output,
+                            keep_checkpoints=keep_checkpoints)
             self.delete(preserve_output=preserve_output)
             self.fixed_scene.export_fixed(
                 self.info.path, True, preserve_output=preserve_output
@@ -1850,7 +1852,7 @@ class Session:
         self._fixed_scene = scene
         return self
 
-    def build(self, preserve_output: bool = False) -> FixedSession:
+    def build(self, preserve_output: bool = False, *, _fresh_remote_build: bool = False) -> FixedSession:
         """Build and persist a :class:`FixedSession` from this session.
 
         Pickles the built session into its directory and creates a symlink
@@ -1873,7 +1875,7 @@ class Session:
                 fixed_session = session.build()
                 fixed_session.start(blocking=True)
         """
-        self._fixed_session = FixedSession(self, preserve_output=preserve_output)
+        self._fixed_session = FixedSession(self, preserve_output=preserve_output, _fresh_remote_build=_fresh_remote_build)
         symlink_name = _rust.session_build_symlink_name(
             self._app_name,
             self._name,

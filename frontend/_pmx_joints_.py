@@ -81,16 +81,18 @@ def validate_author(rows, bindings):
 
 
 def capability(contract):
-    from ._r14_product_profile import solver_child_env
+    from ._r14_product_profile import solver_child_env, build_feature_probe
 
     profile = contract.profile
     message = 'PMX_JOINT_CAPABILITY_UNAVAILABLE: select a solver that supports pmx_joints_v1 and Build again'
     try:
-        result = subprocess.run(
-            [str(contract.exe_path), '--pmx-joints-capability-json'],
-            cwd=profile.runtime_dir, env=solver_child_env(profile, os.environ),
-            capture_output=True, timeout=30, check=True)
-        document = json.loads(result.stdout)
+        def probe(env):
+            result = subprocess.run(
+                [str(contract.exe_path), '--pmx-joints-capability-json'],
+                cwd=profile.runtime_dir, env=env,
+                capture_output=True, timeout=30, check=True)
+            return json.loads(result.stdout)
+        document = build_feature_probe(profile, '--pmx-joints-capability-json', solver_child_env(profile, os.environ), probe)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError(message) from exc
     expected = {'kind': KIND + '.capability', 'version': 1, 'required_feature': FEATURE,
@@ -146,7 +148,7 @@ def require_wire_presence(path, features):
     return present
 
 
-def seal_policy(fixed, param, contract, path, preserve_output):
+def seal_policy(fixed, param, contract, path, preserve_output, fresh_remote_build=False, keep_checkpoints=False):
     payload = getattr(fixed, '_pmx_joints_payload', None)
     if payload is not None:
         from pathlib import Path
@@ -184,9 +186,15 @@ def seal_policy(fixed, param, contract, path, preserve_output):
                         or type(policy['omega_dt']) not in (int, float) or not 0.01 <= policy['omega_dt'] <= 1024
                         or type(policy['reference_dt_seconds']) not in (int, float)
                         or not 1e-6 <= policy['reference_dt_seconds'] <= 1
-                        or not 1e-6 <= dt <= 1 or abs(policy['reference_dt_seconds'] - dt) > 1e-6 * abs(dt)
+                        or not 1e-6 <= dt <= 1
+                        or (not fresh_remote_build and abs(policy['reference_dt_seconds'] - dt) > 1e-6 * abs(dt))
                         or scale != 1):
                     raise ValueError('PMX_PRESERVED_POLICY_INCOMPATIBLE: selected solver or current parameters cannot resume this policy')
+                if fresh_remote_build:
+                    if (keep_checkpoints and abs(policy['reference_dt_seconds'] - dt) > 1e-6 * abs(dt)
+                            and not (output_path / 'checkpoints-retained-for-previous-build').is_file()):
+                        raise ValueError('PMX_PRESERVED_SESSION_UNVERIFIED: retained checkpoint marker required')
+                    policy = dict(policy, reference_dt_seconds=dt)
         else:
             policy = None
             if 1 in versions and 1e-6 <= dt <= 1 and scale == 1:
