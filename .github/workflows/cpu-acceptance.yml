@@ -135,7 +135,8 @@ jobs:
       - name: The recorded host baseline and the flags the compiler received
         run: |
           set -euo pipefail
-          mapfile -t OUTPUTS < <(find target/cpu/release/build -name output -type f \
+          # Cargo 1.100 moved build script output from output to run/stdout.
+          mapfile -t OUTPUTS < <(find target/cpu/release/build -type f \( -name output -o -name stdout \) \
             -exec grep -l '^cargo:rustc-env=PPF_HOST_BASELINE_BUILT=' {} +)
           [ "${#OUTPUTS[@]}" -eq 1 ] || { echo "ERROR: expected one solver build output, found ${#OUTPUTS[@]}"; exit 1; }
           OUT="${OUTPUTS[0]}"
