@@ -407,12 +407,26 @@ fn record_backend(backend: Backend) {
         Backend::Rocm => "rocm",
     };
     println!("cargo:rustc-env=PPF_BACKEND={name}");
-    // OUT_DIR is `<target>/<profile>/build/<pkg>-<hash>/out`, so the profile
-    // directory the artifacts land in is three ancestors up.
+    // Cargo 1.100 nests the build unit as build/<pkg>/<hash>/out; older
+    // versions use build/<pkg>-<hash>/out. Locate the enclosing build
+    // directory using the package component rather than a fixed depth.
     let out = env::var("OUT_DIR").expect("OUT_DIR");
-    let Some(profile_dir) = Path::new(&out).ancestors().nth(3) else {
-        return;
-    };
+    let out_path = Path::new(&out);
+    let package = env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME");
+    let package_prefix = format!("{package}-");
+    let package_dir = out_path
+        .ancestors()
+        .find(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == package || name.starts_with(&package_prefix))
+                && dir.parent().and_then(Path::file_name).is_some_and(|name| name == "build")
+        })
+        .expect("unsupported Cargo OUT_DIR layout: cannot locate package build directory");
+    let profile_dir = package_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("Cargo build directory has no profile directory");
     let marker = profile_dir.join(".ppf-backend");
     if let Ok(previous) = std::fs::read_to_string(&marker) {
         let previous = previous.trim().to_string();
@@ -433,7 +447,7 @@ fn record_backend(backend: Backend) {
             );
         }
     }
-    let _ = std::fs::write(&marker, name);
+    std::fs::write(&marker, name).expect("failed to write backend marker");
 }
 
 fn select_backend() -> Backend {

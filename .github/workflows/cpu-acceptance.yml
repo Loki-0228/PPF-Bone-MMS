@@ -112,13 +112,31 @@ jobs:
           set -euo pipefail
           CARGO_TARGET_DIR=target/cpu cargo build --release --features cpu
 
+      - name: Start frontend with the freshly built CPU backend
+        env:
+          CARGO_TARGET_DIR: target/cpu
+        run: |
+          python - <<'PY'
+          import os
+          import frontend
+
+          backend, directory = frontend._resolve("release")
+          expected = os.path.abspath("target/cpu/release")
+          assert backend == "cpu", backend
+          assert os.path.abspath(directory) == expected, directory
+          probe = frontend.probe_backend("cpu")
+          assert probe.backend == "cpu" and probe.usable, probe
+          print("Frontend detected and started the CPU solver:", probe)
+          PY
+
       # ITEM 2. The build script prints the baseline it recorded as a rustc-env
       # line, and cc prints every compiler invocation into the same output file,
       # so both halves are read off the one build that produced the binary.
       - name: The recorded host baseline and the flags the compiler received
         run: |
           set -euo pipefail
-          mapfile -t OUTPUTS < <(grep -l 'PPF_HOST_BASELINE_BUILT' target/cpu/release/build/ppf-cts-solver-*/output)
+          mapfile -t OUTPUTS < <(find target/cpu/release/build -name output -type f \
+            -exec grep -l '^cargo:rustc-env=PPF_HOST_BASELINE_BUILT=' {} +)
           [ "${#OUTPUTS[@]}" -eq 1 ] || { echo "ERROR: expected one solver build output, found ${#OUTPUTS[@]}"; exit 1; }
           OUT="${OUTPUTS[0]}"
           BUILT="$(sed -n 's/^cargo:rustc-env=PPF_HOST_BASELINE_BUILT=//p' "$OUT")"
