@@ -25,6 +25,7 @@ mod checkpoint_commit;
 mod checkpoint_history;
 mod checkpoint_state_marker;
 mod checkpoint_sand;
+mod checkpoint_plane_friction;
 mod checkpoint_values;
 mod resume_request;
 pub mod joint_root_motion_wire;

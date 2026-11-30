@@ -155,6 +155,7 @@ pub fn init(output_dir: &str, launch_id: String, resumable_initial: bool, lock: 
 /// (idempotent: a clean run leaves the code 0 and a terminal record
 /// already present, so this is a no-op then).
 extern "C" fn atexit_fatal_hook() {
+    crate::driver::log::flush();
     let code = unsafe { fatal_code() };
     if code != 0 {
         let kind = crash_kind_from_error_code(code).unwrap_or(CrashKind::UnknownAbrupt);
@@ -203,6 +204,9 @@ fn init_failure_outcome(code: u8, detail: Option<String>) -> (CrashKind, String)
 /// Update the live progress record in place (no fsync; cheap per frame).
 /// No-op once a terminal outcome has been written.
 pub fn progress(phase: Phase, frame: i32, sim_time: f64) {
+    if matches!(&phase, Phase::Saving) {
+        crate::driver::log::flush();
+    }
     write_at(phase, None, Some((frame, sim_time)));
 }
 
@@ -216,6 +220,7 @@ pub fn note_saved() {
 
 /// Stamp a terminal outcome durably (idempotent, first-writer-wins).
 pub fn terminal(outcome: Outcome) {
+    crate::driver::log::flush();
     write(Phase::Ended, Some(outcome));
 }
 
@@ -288,7 +293,11 @@ fn install_panic_hook() {
         // specific sub-kind first, and write_terminal is first-writer-
         // wins, so this only fires for panics with no prior terminal
         // record (e.g. an unexpected host panic).
-        terminal_crash(CrashKind::Panic, info.to_string());
+        crate::driver::log::try_flush();
+        write(Phase::Ended, Some(Outcome::Crashed {
+            sub_kind: CrashKind::Panic,
+            detail: info.to_string(),
+        }));
         prev(info);
     }));
 }

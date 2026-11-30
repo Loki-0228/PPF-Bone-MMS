@@ -101,66 +101,67 @@ def tick(context, module, *, budget_ms=40):
     else:
         origin.require_capture_ranges(scene, entries)
     deadline = time.perf_counter() + budget_ms / 1000
-    with origin.sampling_cache_scope(origin.sampling_targets(job, entries)):
-        while time.perf_counter() < deadline:
-            if job.get("aborted"):
-                return False, True, str(job.get("error", ""))
-            frame = _pending_frame(entries)
-            if frame is None:
-                break
-            # Only an integer timeline stamp survives a timer yield, never an
-            # evaluated object/depsgraph. Reacquire the current graph below.
-            seeded = job["_frame_batch_seeded"]
-            if seeded is not None and (scene.frame_current != seeded or scene.frame_subframe):
+    origin.sampling_targets(job, entries)
+    while time.perf_counter() < deadline:
+        if job.get("aborted"):
+            return False, True, str(job.get("error", ""))
+        frame = _pending_frame(entries)
+        if frame is None:
+            break
+        # Only an integer timeline stamp survives a timer yield, never an
+        # evaluated object/depsgraph. Reacquire the current graph below.
+        seeded = job["_frame_batch_seeded"]
+        if seeded is not None and (scene.frame_current != seeded or scene.frame_subframe):
+            raise RuntimeError(iface_("Capture sampling frame changed; capture cancelled"))
+        if seeded != frame:
+            scene.frame_set(frame)
+            _require_supported(context, job, token, layer, world_stamp, callbacks)
+            if scene.frame_current != frame or scene.frame_subframe:
                 raise RuntimeError(iface_("Capture sampling frame changed; capture cancelled"))
-            if seeded != frame:
-                scene.frame_set(frame)
+            job["_frame_batch_seeded"] = frame
+        origin.sampling_targets(job, entries)
+        with origin.sampling_cache_scope():
+            depsgraph = context.evaluated_depsgraph_get()
+            _require_supported(context, job, token, layer, world_stamp, callbacks)
+            if scene.frame_current != frame or scene.frame_subframe:
+                raise RuntimeError(iface_("Capture sampling frame changed; capture cancelled"))
+            # Keep Blender's same-frame source and guard the entire pending
+            # queue. Check deadline before each row, not after an entire frame.
+            for row in entries:
+                if (row["frames_done"] >= row["frames"].shape[0]
+                        or row["frame_start"] + row["frames_done"] != frame):
+                    continue
+                if job.get("aborted"):
+                    return False, True, str(job.get("error", ""))
+                origin.sampling_targets(job, entries)
+                if is_pin:
+                    pins = module._resolve_capture_pins(scene, entries)
+                    module._require_capture_range_settings(scene, entries, pins)
+                    ok, why = module._process_one_frame(scene, depsgraph, row, frame)
+                else:
+                    origin.require_capture_ranges(scene, entries)
+                    ok, why = module._process_one_frame(context, depsgraph, row, frame)
                 _require_supported(context, job, token, layer, world_stamp, callbacks)
                 if scene.frame_current != frame or scene.frame_subframe:
                     raise RuntimeError(iface_("Capture sampling frame changed; capture cancelled"))
-                job["_frame_batch_seeded"] = frame
-            with origin.sampling_cache_scope(origin.sampling_targets(job, entries)):
-                depsgraph = context.evaluated_depsgraph_get()
-                _require_supported(context, job, token, layer, world_stamp, callbacks)
-                if scene.frame_current != frame or scene.frame_subframe:
-                    raise RuntimeError(iface_("Capture sampling frame changed; capture cancelled"))
-                # Keep Blender's same-frame source and guard the entire pending
-                # queue. Check deadline before each row, not after an entire frame.
-                for row in entries:
-                    if (row["frames_done"] >= row["frames"].shape[0]
-                            or row["frame_start"] + row["frames_done"] != frame):
-                        continue
-                    if job.get("aborted"):
-                        return False, True, str(job.get("error", ""))
-                    origin.sampling_targets(job, entries)
-                    if is_pin:
-                        pins = module._resolve_capture_pins(scene, entries)
-                        module._require_capture_range_settings(scene, entries, pins)
-                        ok, why = module._process_one_frame(scene, depsgraph, row, frame)
-                    else:
-                        origin.require_capture_ranges(scene, entries)
-                        ok, why = module._process_one_frame(context, depsgraph, row, frame)
-                    _require_supported(context, job, token, layer, world_stamp, callbacks)
-                    if scene.frame_current != frame or scene.frame_subframe:
-                        raise RuntimeError(iface_("Capture sampling frame changed; capture cancelled"))
-                    if not ok:
-                        job["aborted"] = True
-                        job["error"] = why
-                        return False, True, why
-                    job["total_frames_processed"] += 1
-                    if is_pin:
-                        status = iface_("Capturing pin '{pin}' on '{object}' [{done}/{total}] ({source})")
-                        job["status"] = status.format(
-                            pin=row["vg_name"], object=row["obj_name"], done=row["frames_done"],
-                            total=row["frames"].shape[0], source=row["range_source"],
-                        )
-                    else:
-                        job["status"] = iface_("Capturing {name} [{done}/{total}] ({source})").format(
-                            name=row["obj_name"], done=row["frames_done"],
-                            total=row["frames"].shape[0], source=row["range_source"],
-                        )
-                    if time.perf_counter() >= deadline:
-                        break
+                if not ok:
+                    job["aborted"] = True
+                    job["error"] = why
+                    return False, True, why
+                job["total_frames_processed"] += 1
+                if is_pin:
+                    status = iface_("Capturing pin '{pin}' on '{object}' [{done}/{total}] ({source})")
+                    job["status"] = status.format(
+                        pin=row["vg_name"], object=row["obj_name"], done=row["frames_done"],
+                        total=row["frames"].shape[0], source=row["range_source"],
+                    )
+                else:
+                    job["status"] = iface_("Capturing {name} [{done}/{total}] ({source})").format(
+                        name=row["obj_name"], done=row["frames_done"],
+                        total=row["frames"].shape[0], source=row["range_source"],
+                    )
+                if time.perf_counter() >= deadline:
+                    break
     if is_pin:
         module._require_capture_range_settings(scene, entries)
     else:

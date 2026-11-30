@@ -391,18 +391,6 @@ def _staged_encode_active() -> bool:
     return encode_progress.is_active()
 
 
-def _selected_solver_mode(context):
-    if com._runner.current_mode_response().get("solver_mode_v1") is True:
-        return "animation" if get_addon_data(context.scene).state.animation_mode else "strict"
-    return None
-
-
-def _solver_mode_changed(context):
-    sealed = com._runner.current_mode_response().get("solver_mode")
-    selected = _selected_solver_mode(context)
-    return selected is not None and sealed in ("strict", "animation") and selected != sealed
-
-
 def _check_project_name_sync(context) -> str:
     """Detect project-name drift between UI and the active connection.
 
@@ -954,7 +942,6 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._mode = "pipeline"
         self._payload = {}
         self._transfer_frame = (context.scene.frame_current, context.scene.frame_subframe)
-        self._transfer_solver_mode = _selected_solver_mode(context)
         self._bone_stage = None
         self._upload_steps = None
         self._captured_bone_motion = None
@@ -1015,8 +1002,6 @@ class SOLVER_OT_Transfer(AsyncOperator):
         from ..core.async_op import STAGE_PENDING
         from ..core.encoder import _capture_binding_stamp, _require_capture_binding_stamp
         from ..core.capture_provenance import observe_transfer_capture_files
-        if _selected_solver_mode(context) != self._transfer_solver_mode:
-            raise StageAbort(iface_("Transfer again to change the session mode"), "WARNING")
         if self._upload_capture_stamp is None:
             self._upload_capture_stamp = _capture_binding_stamp(context.scene)
         try:
@@ -1031,6 +1016,9 @@ class SOLVER_OT_Transfer(AsyncOperator):
                     if prepared is None:
                         return STAGE_PENDING
             _require_capture_binding_stamp(context.scene, self._upload_capture_stamp)
+            motion = self._captured_bone_motion
+            if motion is not None:
+                self._captured_bone_motion = motion.publish_if_complete(context)
             data, param, data_hash, param_hash = prepared
 
         except (Cbor2NotInstalledError, ValueError) as e:
@@ -1057,6 +1045,8 @@ class SOLVER_OT_Transfer(AsyncOperator):
             if frame != self._transfer_frame:
                 raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
             self._captured_bone_motion = captured_bone_motion.for_transfer(context)
+            if self._captured_bone_motion is None and _scene_has_enabled_bone_dynamics(context.scene):
+                self._captured_bone_motion = captured_bone_motion.TransferCaptureWatch()
             self._upload_steps = begin_upload_steps(context, bone_motion=self._captured_bone_motion)
         if not upload_steps_active(self._upload_steps):
             raise StageAbort(iface_("Transfer was cancelled before a scene change"), "INFO")
@@ -1098,8 +1088,6 @@ class SOLVER_OT_Transfer(AsyncOperator):
         # the wire does not get recorded as transferred and its stale-topology
         # warning still fires.
         from ..core.async_op import _origin_cancel_message
-        if _selected_solver_mode(context) != self._transfer_solver_mode:
-            raise StageAbort(iface_("Transfer again to change the session mode"), "WARNING")
         if self._origin_changed(context):
             raise StageAbort(_origin_cancel_message(self), 'WARNING')
         if (context.scene.frame_current, context.scene.frame_subframe) != self._transfer_frame:
@@ -1190,6 +1178,11 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._payload = {}
         self._upload_capture_stamp = None
         self._upload_capture_files = {}
+        from ..core.encoder.captured_bone_motion import TransferCaptureWatch
+        motion = getattr(self, "_captured_bone_motion", None)
+        if isinstance(motion, TransferCaptureWatch):
+            motion.close()
+            self._captured_bone_motion = None
         stage = getattr(self, "_bone_stage", None)
         if stage is not None:
             stage.close()
@@ -1285,8 +1278,6 @@ class SOLVER_OT_Run(AsyncOperator):
         return {"RUNNING_MODAL"}
 
     def _stage_check_geometry(self, context):
-        if _solver_mode_changed(context):
-            raise StageAbort(iface_("Transfer again to change the session mode"), "WARNING")
         try:
             stop_for_edit(context)
         except TimelineBusyError as exc:
@@ -1341,8 +1332,6 @@ class SOLVER_OT_Run(AsyncOperator):
             )
 
     def _stage_start_run(self, context):
-        if _solver_mode_changed(context):
-            raise StageAbort(iface_("Transfer again to change the session mode"), "WARNING")
         try:
             stop_for_edit(context)
         except TimelineBusyError as exc:
@@ -1761,9 +1750,6 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         if not self._remote_root:
             self.report({"ERROR"}, iface_("Not connected; cannot send parameters"))
             return {"CANCELLED"}
-        if _solver_mode_changed(context):
-            self.report({"WARNING"}, iface_("Transfer again to change the session mode"))
-            return {"CANCELLED"}
 
         self._stage_communicator = com
         self._mode = "local"
@@ -1773,7 +1759,7 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         self._param_payload = None
         self._stage_next_tick = 0.0
         has_bones = _has_bone_checkpoint_authoring(context)
-        self._checkpoint = has_bones and bool(com.saved_state_frames())
+        self._checkpoint = has_bones and self._has_current_checkpoints()
         self._stage_timer_interval = None
         if self._checkpoint:
             stages = [
@@ -1795,6 +1781,11 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         return {"RUNNING_MODAL"}
 
     @staticmethod
+    def _has_current_checkpoints():
+        return (any(f > 0 for f in com.saved_state_frames())
+                and com.info.response.get("resume_block_reason") != "CHECKPOINTS_FROM_PREVIOUS_BUILD")
+
+    @staticmethod
     def _remote_generation():
         from ..core.facade import engine
         remote = engine.state
@@ -1802,8 +1793,6 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
                 com.info.response.get("sealed_target_frame"))
 
     def _require_current_inputs(self, context, *, check_frame=True):
-        if _solver_mode_changed(context):
-            raise StageAbort(iface_("Transfer again to change the session mode"), "WARNING")
         if self._origin_changed(context):
             raise StageAbort(iface_("Scene, project or connection changed before parameter update"), "WARNING")
         if check_frame and (context.scene.frame_current, context.scene.frame_subframe) != self._source_frame:
@@ -1812,7 +1801,7 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
                 or is_running(com.info.response)
                 or self._remote_generation() != self._source_generation):
             raise StageAbort(iface_("Remote solver state changed before parameter update; start again"), "WARNING")
-        checkpoint = bool(com.saved_state_frames()) and _has_bone_checkpoint_authoring(context)
+        checkpoint = self._has_current_checkpoints() and _has_bone_checkpoint_authoring(context)
         if checkpoint != self._checkpoint:
             raise StageAbort(iface_("Checkpoint availability changed before parameter update; start again"), "WARNING")
 
@@ -1825,17 +1814,29 @@ class SOLVER_OT_UpdateParams(AsyncOperator):
         self._require_current_inputs(context)
         if _latest_nonzero_checkpoint() != self._checkpoint_frame:
             raise StageAbort(iface_("Latest checkpoint changed before parameter validation; start again"), "WARNING")
-        from ..core.resume_horizon import prepare_request
+        target = int(get_addon_data(context.scene).state.frame_count) - 1
+        sealed = com.info.response.get("sealed_target_frame")
+        # Resume validation requires a target after the checkpoint. A normal
+        # update at a completed horizon must still be able to create a build.
+        if target <= self._checkpoint_frame or (type(sealed) is int and target <= sealed):
+            self._stage_parameters(context)
+            return
+        from ..core.resume_horizon import prepare_request, ResumeParameterDrift
         try:
             target_frame = prepare_request(context, com.info.response, self._checkpoint_frame)
         except (Cbor2NotInstalledError, ValueError) as exc:
+            if isinstance(exc, ResumeParameterDrift):
+                # This is a new parameter generation, not a same-seal resume.
+                # Keep the geometry guard above and use the ordinary Build path.
+                self._stage_parameters(context)
+                return
             com.set_error(str(exc))
             raise StageAbort(str(exc)) from exc
         if target_frame is None:
-            raise StageAbort(
-                iface_("CHECKPOINT_PARAMETERS_IMMUTABLE: no horizon extension; "
-                       "use Resume without Update Params, or Transfer/Run a fresh generation")
-            )
+            self._require_current_inputs(context)
+            self._mode = "local-finished"
+            self.report({"INFO"}, iface_("Parameters are unchanged. The current simulation result is kept."))
+            return
         self._require_current_inputs(context)
         self._mode = "local-finished"
         self.report({"INFO"}, iface_(

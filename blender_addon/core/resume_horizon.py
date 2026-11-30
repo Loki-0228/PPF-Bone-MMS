@@ -9,6 +9,9 @@ MATERIAL_SPIN_MODEL='material_spin_path_v3'
 LEGACY_MODEL='parent_local_swing_twist_x_v1'
 MODEL_FIELDS=('angular_control_v1','angular_soft_limits_v1','angular_drives_v1')
 
+class ResumeParameterDrift(ValueError):
+    """The complete live author parameters differ from the sealed packet."""
+
 def validate_contract(response, contract, project_name):
     if not isinstance(response, dict) or not isinstance(contract, dict) or not project_name:
         raise ValueError('TWIST_RESUME_CAPABILITY_UNAVAILABLE')
@@ -80,6 +83,9 @@ def _matches_sealed_param(tree, sealed_hash, dumps_envelope, allow_legacy_policy
     def matches(value):
         if digest(value) == sealed_hash:
             return True
+        if 'solver_mode' not in value:
+            legacy = dict(value, solver_mode='strict')
+            return digest(legacy) == sealed_hash
         if value.get('solver_mode') == 'strict':
             # Older clients sealed the default strict mode without a field.
             legacy = {key: item for key, item in value.items() if key != 'solver_mode'}
@@ -141,11 +147,17 @@ def prepare_request(context, response, from_frame, twist_resume_mode=None):
     producer_preflight(context,commit=False)
     pre_mmd_default=[]
     tree=_build_param_dict(context,pre_mmd_default=pre_mmd_default)
-    if 'solver_mode' in tree:
-        # A changed panel selection applies to the next Transfer. Resume
-        # validates the exact mode that owns the current checkpoints.
-        sealed_mode = response.get('solver_mode')
-        tree['solver_mode'] = sealed_mode if sealed_mode in ('strict', 'animation') else 'strict'
+    if 'solver_mode' in response and response['solver_mode'] != 'strict':
+        raise ValueError('RESUME_INPUT_DRIFT: retired or invalid solver mode cannot be resumed')
+    if response.get('solver_mode') == 'strict':
+        tree['solver_mode'] = 'strict'
+    # Only restore this retired field when reproducing an earlier sealed
+    # parameter packet. The normal encoder never sends it.
+    saved_policy = response.get('sealed_mesh_pcg_acceptance')
+    if saved_policy in ('strict', 'recursive'):
+        tree['scene']['mesh-pcg-acceptance'] = saved_policy
+    elif saved_policy is not None:
+        raise ValueError('RESUME_INPUT_DRIFT: invalid saved mesh PCG policy')
     if twist_resume_mode is not None:
         if twist_resume_mode != TWIST_MODE:raise ValueError('TWIST_RESUME_MODE_INVALID')
         tree=project_sealed_models(tree,response.get('twist_resume_contract'))
@@ -165,4 +177,4 @@ def prepare_request(context, response, from_frame, twist_resume_mode=None):
             tree['restoring_curves_v1']=pre_mmd_default[0]
         if _matches_sealed_param(tree, seal_hash, dumps_envelope, allow_legacy):
             return target if target>sealed else None
-    raise ValueError('RESUME_INPUT_DRIFT: only horizon and identical constant root tail are allowed; do not Update Params/Build for same-seal resume')
+    raise ResumeParameterDrift('RESUME_INPUT_DRIFT: only horizon and identical constant root tail are allowed; do not Update Params/Build for same-seal resume')

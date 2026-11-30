@@ -488,11 +488,9 @@ mat3_transpose_mul(const float *matrix,
 // otherwise, which no other backend's compiler would have told us.
 enum : unsigned { SPMV_ROW_LANES = 8 };
 
-// THE COOPERATIVE HALF, under rule (1-LANE). It is a twin rather than the only
-// body because `compute::shuffle_down` has no single-thread meaning and
-// `seam_host.h` deliberately leaves it undefined, so a serial target cannot
-// compile this one and gets the walk below instead.
-[[seam::device_fn]] inline void operator_apply_dynamic_folded(
+// The device lanes split each row across eight threads. The host twin below
+// uses the same eight partial sums in ascending order for each row.
+[[seam::device_fn]] [[seam::cooperative]] inline void operator_apply_dynamic_folded(
     const unsigned *dyn_index,
     const float *dyn_value,
     const unsigned *dyn_offset,
@@ -577,6 +575,87 @@ enum : unsigned { SPMV_ROW_LANES = 8 };
     if (compute::is_block_writer(lane, threads)) {
         curvature_total[block] = curvature_folded;
         absolute_total[block] = absolute_folded;
+    }
+}
+
+[[seam::device_fn]] [[seam::serial]] inline void operator_apply_dynamic_folded(
+    const unsigned *dyn_index,
+    const float *dyn_value,
+    const unsigned *dyn_offset,
+    const unsigned *dyn_reference_index,
+    const unsigned *dyn_reference_value,
+    const unsigned *dyn_reference_offset,
+    const float *dyn_global_value,
+    const unsigned *index,
+    const unsigned *offset,
+    const float *value,
+    const unsigned *transpose_pair,
+    const unsigned *transpose_offset,
+    const float *diagonal, float diagonal_shift,
+    const float *x, float *result,
+    float *scratch,
+    float *curvature_total,
+    float *absolute_total, unsigned rows, unsigned lane,
+    unsigned threads, unsigned block) {
+
+    const unsigned row = (block * threads + lane) / SPMV_ROW_LANES;
+    const unsigned row_lane = lane % SPMV_ROW_LANES;
+    float signed_sum = 0.0f;
+    float magnitude = 0.0f;
+    if (row < rows && compute::is_lane_writer(row_lane, SPMV_ROW_LANES)) {
+        compute::lane4 c0, c1, c2;
+        const unsigned db=dyn_offset[row], de=dyn_offset[row+1];
+        const unsigned rb=dyn_reference_offset[row], re=dyn_reference_offset[row+1];
+        const unsigned fb=offset[row], fe=offset[row+1];
+        const unsigned tb=transpose_offset[row], te=transpose_offset[row+1];
+        compute::lane4_block_columns(diagonal+9*row,c0,c1,c2);
+        auto diag=compute::lane4_block_product(c0,c1,c2,x+3*row);
+        if (diagonal_shift) {
+            diag=diag+compute::lane4_splat(diagonal_shift)*compute::lane4_load3(x+3*row);
+        }
+        auto row_sum = compute::lane4_splat(0.0f);
+        auto abssum = compute::lane4_splat(0.0f);
+        for (unsigned l=0; l<SPMV_ROW_LANES; ++l) {
+            auto dp=compute::lane4_splat(0.0f);
+            auto fp=compute::lane4_splat(0.0f);
+            auto mag=compute::lane4_splat(0.0f);
+            for (unsigned at=db+l; at<de; at+=SPMV_ROW_LANES) {
+                compute::lane4_block_columns(dyn_value+9*at, c0, c1, c2);
+                const auto term=compute::lane4_block_product(c0, c1, c2, x+3*dyn_index[at]);
+                dp=dp+term; mag=mag+compute::lane4_abs(term);
+            }
+            for (unsigned at=rb+l; at<re; at+=SPMV_ROW_LANES) {
+                compute::lane4_block_columns_transposed(dyn_global_value+9*dyn_reference_value[at], c0, c1, c2);
+                const auto term=compute::lane4_block_product(c0, c1, c2, x+3*dyn_reference_index[at]);
+                dp=dp+term; mag=mag+compute::lane4_abs(term);
+            }
+            for (unsigned at=fb+l; at<fe; at+=SPMV_ROW_LANES) {
+                compute::lane4_block_columns(value+9*at, c0, c1, c2);
+                const auto term=compute::lane4_block_product(c0, c1, c2, x+3*index[at]);
+                fp=fp+term; mag=mag+compute::lane4_abs(term);
+            }
+            for (unsigned at=tb+l; at<te; at+=SPMV_ROW_LANES) {
+                compute::lane4_block_columns_transposed(value+9*transpose_pair[2*at+1], c0, c1, c2);
+                const auto term=compute::lane4_block_product(c0, c1, c2, x+3*transpose_pair[2*at]);
+                fp=fp+term; mag=mag+compute::lane4_abs(term);
+            }
+            const auto part=dp+fp;
+            if (l==0) {
+                row_sum=part+diag; abssum=mag+compute::lane4_abs(diag);
+            } else {
+                row_sum=row_sum+part; abssum=abssum+mag;
+            }
+        }
+        Vec3f sum3, abs3;
+        for (unsigned k=0; k<3; ++k) { sum3[k]=row_sum[k]; abs3[k]=abssum[k]; }
+        map<Vec3f>(result+3*row)=sum3;
+        spmv_row_bound(sum3,abs3,x,row,signed_sum,magnitude);
+    }
+    const float curvature_folded=compute::block_sum(signed_sum,scratch,lane,threads);
+    const float absolute_folded=compute::block_sum(magnitude,scratch+32,lane,threads);
+    if (compute::is_block_writer(lane,threads)) {
+        curvature_total[block]=curvature_folded;
+        absolute_total[block]=absolute_folded;
     }
 }
 

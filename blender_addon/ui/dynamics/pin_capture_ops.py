@@ -470,12 +470,12 @@ def _tick_job(context, *, budget_ms: int = 40) -> bool:
     # A failed explicit Stop must not let the timer consume the RAM buffer.
     if _capture_job.get("stop_save_failed"):
         return True
-    from ...core.capture_origin import require_origin, sampling_cache_scope, sampling_targets
+    from ...core.capture_origin import require_origin, sampling_targets
     require_origin(_capture_job, context)
     _require_capture_range_settings(context.scene, _capture_job["entries"])
     token = _capture_job.get("token")
-    with sampling_cache_scope(sampling_targets(_capture_job, _capture_job["entries"])):
-        more = _tick_sampling(context, budget_ms=budget_ms, token=token)
+    sampling_targets(_capture_job, _capture_job["entries"])
+    more = _tick_sampling(context, budget_ms=budget_ms, token=token)
     _require_capture_range_settings(context.scene, _capture_job["entries"])
     return more
 
@@ -507,11 +507,9 @@ def _tick_sampling(context, *, budget_ms: int = 40, token=None) -> bool:
         require_origin(_capture_job, context)
         pins = _resolve_capture_pins(scene, entries)
         _require_capture_range_settings(scene, entries, pins)
-        # frame_set re-evaluates cache visibility F-curves, including those
-        # on dependency objects. Hide the whole batch again after that update,
-        # without muting or rewriting any author's animation channels.
         from ...core.capture_origin import sampling_cache_scope, sampling_targets
-        with sampling_cache_scope(sampling_targets(_capture_job, entries)):
+        sampling_targets(_capture_job, entries)
+        with sampling_cache_scope():
             depsgraph = context.evaluated_depsgraph_get()
             require_capture_token(_capture_job, token)
             require_origin(_capture_job, context)

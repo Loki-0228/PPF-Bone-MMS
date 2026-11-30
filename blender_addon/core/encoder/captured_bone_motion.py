@@ -122,6 +122,36 @@ class CaptureWatch:
             _watch = None
 
 
+class TransferCaptureWatch(CaptureWatch):
+    """Stage a normal Transfer's first automatic bone sample for reuse."""
+    def __init__(self):
+        super().__init__()
+        self.proof = None
+        self.document = None
+
+    def consume(self, context, state, plan):
+        self.require_current()
+        if plan is not None:
+            from .transfer_bone_stage import _signature
+            self.proof = _signature(plan, state, include_scale_sources=False)
+        return None
+
+    def record(self, document):
+        self.require_current()
+        self.document = document
+
+    def publish_if_complete(self, context):
+        self.require_current()
+        if self.proof is None or self.document is None:
+            self.close()
+            return None
+        proof, document = self.proof, self.document
+        self.close()
+        publish(context, proof, document)
+        _captured.used = True
+        return _captured
+
+
 class CapturedBoneMotion:
     def __init__(self, context, proof, document):
         from .transfer_bone_stage import _callback_token
@@ -136,6 +166,8 @@ class CapturedBoneMotion:
         self.document = document
         self.valid = True
         self.used = False
+        self.pending_proof = None
+        self.pending_document = None
         self.dependencies, self.unknown = _motion_dependencies(self.scene)
         self.timing = _timing(self.scene)
 
@@ -152,12 +184,33 @@ class CapturedBoneMotion:
         from ..bone_author_follow import transfer_author_geometry_changed
         from .transfer_bone_stage import _signature
 
-        if (self.valid and not self.used and _evaluating is self and plan is not None
+        if not self.valid:
+            raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
+        if (not self.used and _evaluating is self and plan is not None
                 and not transfer_author_geometry_changed()
                 and _signature(plan, state, include_scale_sources=False) == self.proof):
             self.used = True
             return self.document
+        if self.valid and _evaluating is self and plan is not None:
+            self.pending_proof = _signature(plan, state, include_scale_sources=False)
         return None
+
+    def record(self, document):
+        if not self.valid:
+            raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
+        if self.pending_proof is not None:
+            self.pending_document = document
+
+    def publish_if_complete(self, context):
+        if not self.valid:
+            raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
+        if self.pending_document is None:
+            return self
+        if not self.matches_origin(context):
+            raise ValueError(iface_("Bone motion source changed during Transfer; start Transfer again"))
+        publish(context, self.pending_proof, self.pending_document)
+        _captured.used = True
+        return _captured
 
     def require_upload_ready(self, context):
         if self.used and not self.matches_origin(context):
@@ -178,6 +231,8 @@ def publish(context, proof, document):
 def for_transfer(context):
     if _captured is not None and _captured.matches_origin(context):
         _captured.used = False
+        _captured.pending_proof = None
+        _captured.pending_document = None
         return _captured
     return None
 

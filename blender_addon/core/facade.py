@@ -577,7 +577,7 @@ class CommunicatorFacade:
         retiring = self._runner.reload_retiring
         response = dict(self._runner._response_cache.last_response)
         mode = self._runner.current_mode_response()
-        for key in ("solver_mode_v1", "solver_mode"):
+        for key in ("solver_mode_v1", "solver_mode", "sealed_mesh_pcg_acceptance"):
             response.pop(key, None)
             if key in mode:
                 response[key] = mode[key]

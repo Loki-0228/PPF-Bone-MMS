@@ -76,6 +76,8 @@
 
 #[path = "no_progress.rs"]
 mod no_progress;
+#[path = "pcg_refinement.rs"]
+mod pcg_refinement;
 
 #[path = "runtime_auto_policy.rs"]
 pub(super) mod runtime_auto_policy;
@@ -345,6 +347,20 @@ mod cause_slot {
     /// beside `BREAK_ITER`, which reads it.
     pub const ITERATION: usize = 4;
     pub const COUNT: usize = 5;
+}
+
+fn write_resident_iteration(
+    device: &mut impl Device,
+    cause: &mut ReadbackBuffer<i32>,
+    iteration: i32,
+) -> Result<(), Fault> {
+    // Transfers use the allocation base. The kernel view at ITERATION is
+    // valid for a dispatch, but does not name a separate live allocation.
+    device.write(
+        cause.handle(),
+        cause_slot::ITERATION * std::mem::size_of::<i32>(),
+        &iteration.to_ne_bytes(),
+    )
 }
 
 /// Floats the fold needs for its intermediate levels, folding `count` values.
@@ -1042,6 +1058,7 @@ pub fn block_jacobi_failure(
 /// `initialize()`.
 #[derive(Default)]
 pub struct Workspace {
+    pub(super) residual_policy: crate::args::MeshResidualPolicy,
     ap: Buffer<f32>,
     /// THE RESIDUAL CARRIES A MIRROR, because the convergence test reads its
     /// L1 norm on the host once per iteration. That host dependency is not new:
@@ -1225,6 +1242,107 @@ pub fn solve<D: Device>(
     b: ppf_cts_compute::Handle,
     x: ppf_cts_compute::Handle,
     work: &mut Workspace,
+    schwarz: Option<&mut super::schwarz::State>,
+    tolerance: f32,
+    max_iterations: u32,
+) -> Result<Report, Fault> {
+    solve_with_mesh_residual_policy(device, op, inverse_diagonal, b, x, work, schwarz,
+        tolerance, max_iterations, work.residual_policy)
+}
+
+// A sticky cause reports the first bad dispatch, but the current iterate may
+// span a later dispatch from that batch. Without a snapshot at the latch, do
+// not use the weaker gate for a claim the native residual cannot corroborate.
+fn mesh_recursive_only_accept(recursive: f32, native: f32, seed_norm: f32,
+    tolerance: f32, cause: i32) -> bool
+{
+    cause == PCG_BREAK_NONE && seed_norm.is_finite() && seed_norm > 0.0
+        && recursive.is_finite() && recursive >= 0.0 && recursive < tolerance
+        && native.is_finite() && native >= tolerance
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_recursive_only_gate_preserves_failure_checks() {
+    let accepts = |recursive, native, seed, cause| {
+        mesh_recursive_only_accept(recursive, native, seed, 1e-4, cause)
+    };
+    assert!(accepts(8e-5, 2e-4, 1.0, PCG_BREAK_NONE));
+    assert!(!accepts(2e-4, 2e-4, 1.0, PCG_BREAK_NONE));
+    assert!(!accepts(8e-5, 9e-5, 1.0, PCG_BREAK_NONE));
+    assert!(!accepts(-8e-5, 2e-4, 1.0, PCG_BREAK_NONE));
+    assert!(!accepts(f32::NAN, 2e-4, 1.0, PCG_BREAK_NONE));
+    assert!(!accepts(8e-5, f32::INFINITY, 1.0, PCG_BREAK_NONE));
+    assert!(!accepts(8e-5, 2e-4, 0.0, PCG_BREAK_NONE));
+    for cause in [PCG_BREAK_PAP, PCG_BREAK_RZ, PCG_BREAK_NOISE] {
+        assert!(!accepts(8e-5, 2e-4, 1.0, cause));
+    }
+}
+
+// The original projected PCG checks the recurrence before checking the cap.
+// A separate product still measures the actual canonicalized iterate.
+fn accepts_iterative_candidate(
+    recursive: f32,
+    measured: f32,
+    tolerance: f32,
+    upstream: bool,
+) -> bool {
+    if upstream {
+        recursive.is_finite() && recursive < tolerance && measured.is_finite()
+    } else {
+        measured.is_finite() && measured < tolerance
+    }
+}
+
+fn accept_projected_pcg_candidate(
+    marker: &str,
+    iteration: u32,
+    recursive: f32,
+    measured: f32,
+    tolerance: f32,
+    upstream: bool,
+) -> bool {
+    let accepted = accepts_iterative_candidate(recursive, measured, tolerance, upstream);
+    if accepted && measured >= tolerance {
+        ::log::info!(
+            "{} policy=upstream-recursive gate=recursive_only iteration={} recursive={:.9e} true={:.9e} tolerance={:.9e}",
+            marker, iteration, recursive, measured, tolerance
+        );
+    }
+    accepted
+}
+
+#[cfg(test)]
+#[test]
+fn projected_pcg_uses_the_recursive_stop_and_preserves_numeric_failures() {
+    let tolerance = 1e-4;
+    let initial = [10_000.0, 1.0, 0.0];
+    let recursive = super::pdrd::worst_relative_residual(&[0.5, 8e-5, 0.0], &initial, 10_001.0);
+    let measured = super::pdrd::worst_relative_residual(&[0.5, 8e-3, 0.0], &initial, 10_001.0);
+    assert_eq!(recursive, 8e-5);
+    assert_eq!(measured, 8e-3);
+    assert!(accepts_iterative_candidate(recursive, measured, tolerance, true));
+    assert!(!accepts_iterative_candidate(recursive, measured, tolerance, false));
+    // A refresh may have an accurate iterate before the recurrence crosses.
+    assert!(!accepts_iterative_candidate(measured, recursive, tolerance, true));
+    assert!(accepts_iterative_candidate(measured, recursive, tolerance, false));
+    assert!(!accepts_iterative_candidate(tolerance, 8e-3, tolerance, true));
+    assert!(!accepts_iterative_candidate(f32::NAN, 8e-3, tolerance, true));
+    assert!(!accepts_iterative_candidate(f32::NAN, 0.0, tolerance, true));
+    assert!(!accepts_iterative_candidate(tolerance, 0.0, tolerance, true));
+    assert!(!accepts_iterative_candidate(8e-5, f32::INFINITY, tolerance, true));
+    assert!(!accepts_iterative_candidate(8e-5, f32::NAN, tolerance, true));
+    assert!(accepts_iterative_candidate(8e-5, 9e-5, tolerance, false));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_with_mesh_residual_policy<D: Device>(
+    device: &mut D,
+    op: &Operator,
+    inverse_diagonal: ppf_cts_compute::Handle,
+    b: ppf_cts_compute::Handle,
+    x: ppf_cts_compute::Handle,
+    work: &mut Workspace,
     // THE PRECONDITIONER, when it is not the block-diagonal one.
     //
     // `None` is block-Jacobi, the default, and stays the fast path: one
@@ -1235,6 +1353,7 @@ pub fn solve<D: Device>(
     mut schwarz: Option<&mut super::schwarz::State>,
     tolerance: f32,
     max_iterations: u32,
+    policy: crate::args::MeshResidualPolicy,
 ) -> Result<Report, Fault> {
     let rows = op.rows();
     let n = 3 * rows as usize;
@@ -1369,6 +1488,16 @@ pub fn solve<D: Device>(
     // values. Without that latch this would silently drop a `pAp <= 0`.
     const RESID_CHECK_STRIDE: u32 = 4;
     const NEAR_TOL_FACTOR: f32 = 8.0;
+    let backend = device.info().backend;
+    let upstream = matches!(policy, crate::args::MeshResidualPolicy::UpstreamRecursive)
+        && matches!(backend, "host" | "cuda");
+    let native = matches!(policy,
+        crate::args::MeshResidualPolicy::Native | crate::args::MeshResidualPolicy::NativeGrouped);
+    let refine_enabled = !native && !upstream && schwarz.is_none() && !op.has_tet_factor()
+        && device.info().backend == "host"
+        && std::env::var_os("PPF_PCG_CPU_REFINE").is_some_and(|value| value == "1");
+    let mut next_refinement = 0u32;
+    let mut refinements = 0u32;
     let mut stride = RESID_CHECK_STRIDE;
     // CLEAR THE LATCH BEFORE THE LOOP. The workspace is allocated once and
     // reused by every solve, and the latch is sticky BY DESIGN, so without this
@@ -1714,7 +1843,19 @@ pub fn solve<D: Device>(
                     return Err(error);
                 }
             };
-            if residual < tolerance {
+            // Upstream accepts a converged recurrence before inspecting the
+            // sticky breakdown latch. Older checkpoints used a different order.
+            let accepted = if native {
+                accepts_iterative_candidate(recursive_residual, residual, tolerance, true)
+            } else {
+                residual < tolerance || (upstream && mesh_recursive_only_accept(
+                    recursive_residual, residual, err0, tolerance, alpha_cause))
+            };
+            if accepted {
+                if residual >= tolerance {
+                    ::log::info!("PPF_PCG_MESH_ACCEPT policy=upstream-recursive gate=recursive_only iteration={} recursive={:.9e} true={:.9e} tolerance={:.9e}",
+                        iteration, recursive_residual, residual, tolerance);
+                }
                 finished = Some(Report {
                     outcome: Outcome::Converged,
                     iterations: iteration,
@@ -1748,6 +1889,8 @@ pub fn solve<D: Device>(
                 // The previous iterate's `r^T M^-1 r` was non-positive, so beta
                 // could not be formed.
                 PCG_BREAK_RZ => Outcome::NonSpdPreconditioner,
+                // A round-off truncation can only return a finite direction.
+                PCG_BREAK_NOISE if native && !residual.is_finite() => Outcome::MaxIterations,
                 // Unresolvable above the round-off of its own sum. Steihaug:
                 // the direction so far is still a descent direction.
                 //
@@ -1775,6 +1918,64 @@ pub fn solve<D: Device>(
             break;
         }
         if true_residual_rejected {
+            // Spend at most three bounded attempts, spaced by classical work.
+            // This branch follows the native breakdown verdict and never runs on
+            // merely recursive convergence or an unverified cap exit.
+            let remaining = max_iterations - iteration;
+            if refine_enabled && refinements < 3 && iteration >= next_refinement
+                && remaining >= 8 && residual.is_finite() && err0 > 0.0 && err0.is_finite()
+                && iteration <= i32::MAX as u32 - pcg_refinement::MAX_ITERATIONS
+            {
+                let started = std::time::Instant::now();
+                refinements += 1;
+                let refinement = pcg_refinement::try_refine(device, op, inverse_diagonal, b, x,
+                    remaining.min(pcg_refinement::MAX_ITERATIONS), f64::from(tolerance) * f64::from(err0),
+                    |device, trial| {
+                        // The candidate uses dead z; the original x and true r
+                        // survive a rejected trial. Native folding keeps err0.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(trial.as_ptr().cast::<u8>(), std::mem::size_of_val(trial))
+                        };
+                        device.write(z_h, 0, bytes)?;
+                        device.run("pcg.refine.true_residual", |encoder| unsafe {
+                            op.encode_apply(encoder, z_h, ap_h, absolute_h, curvature_h)?;
+                            encode_combine_raw(encoder, b, ap_h, ap_h, 1.0, -1.0, n)?;
+                            encode_fold(encoder, ap_h, n, fold, err_slot, true)
+                        })?;
+                        scalar.download(device)?;
+                        let score = scalar.host()[slot::ERR] / err0;
+                        if score < tolerance {
+                            device.copy(x, 0, z_h, 0, n * 4)?;
+                            Ok(Some(score))
+                        } else {
+                            Ok(None)
+                        }
+                    });
+                let (used, accepted) = match refinement {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if let Some(recorded) = region.take() { device.release(recorded); }
+                        return Err(error);
+                    }
+                };
+                iteration += used;
+                next_refinement = iteration.saturating_add(128);
+                ::log::info!("pcg cpu refinement: iteration={} steps={} accepted={} native={:.9e} ms={:.3}",
+                    iteration, used, accepted.is_some(), accepted.unwrap_or(residual),
+                    started.elapsed().as_secs_f64() * 1000.0);
+                if let Some(score) = accepted {
+                    finished = Some(Report {
+                        outcome: Outcome::Converged, iterations: iteration, relative_residual: score,
+                    });
+                    break;
+                }
+                if used != 0 {
+                    if let Err(error) = write_resident_iteration(device, cause, iteration as i32) {
+                        if let Some(recorded) = region.take() { device.release(recorded); }
+                        return Err(error);
+                    }
+                }
+            }
             if iteration >= max_iterations || !residual.is_finite() {
                 finished = Some(Report {
                     outcome: Outcome::MaxIterations,
@@ -2156,6 +2357,23 @@ mod tests {
     use crate::driver::launch::host_device;
     use crate::driver::spmv;
 
+    #[test]
+    fn failed_cpu_refinement_charges_only_the_resident_iteration_counter() {
+        let mut device = host_device();
+        let mut cause = ReadbackBuffer::<i32>::none();
+        cause.size(&mut device, cause_slot::COUNT, AllocLabel("pcg.refinement.counter")).unwrap();
+        let initial = [7, 11, 13, 17, 181];
+        cause.seed(&mut device, &initial).unwrap();
+
+        let charged = initial[cause_slot::ITERATION] + pcg_refinement::MAX_ITERATIONS as i32;
+        write_resident_iteration(&mut device, &mut cause, charged).unwrap();
+        cause.download(&mut device).unwrap();
+
+        let mut expected = initial;
+        expected[cause_slot::ITERATION] = charged;
+        assert_eq!(cause.host(), &expected);
+        cause.free(&mut device).unwrap();
+    }
 
     #[test]
     fn ordered_tail_root_dot_keeps_native_projection_and_fold_bits() {
@@ -2273,6 +2491,77 @@ mod tests {
         let mut inverse_column = [0.0; 9];
         x.read(&mut device, 0, &mut inverse_column).unwrap();
         assert_eq!(inverse_column, seed);
+    }
+
+    #[test]
+    fn projected_norm_folds_every_dof_and_drives_the_resident_stop() {
+        let mut device = host_device();
+        let label = AllocLabel("test.pcg.projected_norm");
+        let body_base = FOLD_WIDTH + 2;
+        let bodies = 2;
+        let dim = body_base + 6 * bodies;
+        let mut residual = Buffer::<f32>::none();
+        let mut scratch = Buffer::<f32>::none();
+        let mut norms = ReadbackBuffer::<f32>::none();
+        let mut slots = ReadbackBuffer::<f32>::none();
+        residual.size(&mut device, dim, label).unwrap();
+        scratch.size(&mut device, fold_scratch_len(dim), label).unwrap();
+        norms.size(&mut device, 1 + bodies, label).unwrap();
+        slots.size(&mut device, 7, label).unwrap();
+        let mut values = vec![0.0; dim];
+        values[body_base - 1] = -1.0;
+        values[body_base] = 1024.0;
+        values[dim - 1] = -1.0;
+        let mut initial = [0.0; 1];
+        residual.write(&mut device, 0, &values).unwrap();
+        unsafe {
+            group_l1_device(&mut device, residual.handle(), &mut norms, &scratch,
+                dim, 0, &mut initial).unwrap();
+        }
+        assert_eq!(initial, [1026.0]);
+
+        let tolerance = 0.01;
+        values[body_base] = 0.0;
+        for (tail, expected) in [(-2.0, 3.0), (f32::NAN, f32::INFINITY), (f32::INFINITY, f32::INFINITY)] {
+            values[dim - 1] = tail;
+            residual.write(&mut device, 0, &values).unwrap();
+            let mut current = [0.0];
+            unsafe {
+                group_l1_device(&mut device, residual.handle(), &mut norms, &scratch,
+                    dim, 0, &mut current).unwrap();
+            }
+            let host_ratio = super::super::pdrd::worst_relative_residual(&current, &initial, initial[0]);
+            assert_eq!(host_ratio, expected / initial[0]);
+
+            slots.seed(&mut device, &[initial[0], 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+            let args = super::super::kernels::JointPcgGroupStopBetaArgs {
+                norm: norms.span(0, 1), initial: slots.span(0, 1),
+                initial_all: initial[0], groups: 1, cloth_present: 1,
+                rz_next: slots.span(1, 1), rz_previous: slots.span(2, 1),
+                beta: slots.span(3, 1), relative: slots.span(4, 1), status: slots.span(5, 1),
+                tolerance, iteration: 1, max_iterations: 2, extent: 1, count: 1,
+                seam_arena_count: 0,
+            };
+            unsafe { device.launch("test.pcg.global_stop", &args, 1).unwrap(); }
+            slots.download(&mut device).unwrap();
+            assert_eq!(slots.host()[4], host_ratio);
+            assert_eq!(slots.host()[5], if host_ratio < tolerance { 1.0 } else { 2.0 });
+        }
+
+        values[dim - 1] = -2.0;
+        residual.write(&mut device, 0, &values).unwrap();
+        let mut groups = [0.0; 3];
+        let mut empty = [f32::NAN];
+        unsafe {
+            group_l1_device(&mut device, residual.handle(), &mut norms, &scratch,
+                body_base, bodies, &mut groups).unwrap();
+            group_l1_device(&mut device, residual.handle(), &mut norms, &scratch,
+                0, 0, &mut empty).unwrap();
+        }
+        assert_eq!(groups, [1.0, 0.0, 2.0]);
+        assert_eq!(super::super::pdrd::worst_relative_residual(&groups,
+            &[1.0, 1024.0, 1.0], initial[0]), 2.0);
+        assert_eq!(empty, [0.0]);
     }
 
     #[test]
@@ -4410,6 +4699,8 @@ pub unsafe fn solve_locked<D: Device>(
     tolerance: f32,
     max_iterations: u32,
 ) -> super::scene::FatalResult<Report> {
+    let upstream = matches!(work.residual_policy,
+        crate::args::MeshResidualPolicy::Native | crate::args::MeshResidualPolicy::NativeGrouped);
     let rows = op.rows();
     let n = 3 * rows as usize;
     // `q` IS AN INPUT, already built by the caller's `Projector::prepare`. The
@@ -4552,6 +4843,13 @@ pub unsafe fn solve_locked<D: Device>(
                     .project(device, zsol, 3)?;
                 finish(device, zsol)?;
                 let reresid = residual_of(device, r, err0)?;
+                if upstream && !reresid.is_finite() {
+                    return Ok(Report {
+                        outcome: Outcome::MaxIterations,
+                        iterations: iteration,
+                        relative_residual: reresid,
+                    });
+                }
                 // As on the unlocked path above, and for the same reason: a
                 // truncation that returns success and is never mentioned makes
                 // a step that stopped early read exactly like one that
@@ -4610,7 +4908,14 @@ pub unsafe fn solve_locked<D: Device>(
             })?;
             scalars.download(device)?;
             residual = scalars.host()[slot::ERR] / err0;
-            if residual < tolerance {
+            if accept_projected_pcg_candidate(
+                "PPF_PCG_LOCKED_ACCEPT",
+                iteration,
+                recursive_residual,
+                residual,
+                tolerance,
+                upstream,
+            ) {
                 // x already holds the verified result. Reprojecting zsol or
                 // recombining it here could change its floating-point value.
                 return Ok(Report {
@@ -4759,6 +5064,7 @@ impl FactorIterationDebt {
 pub struct RigidWorkspace {
     full_body_reuse: full_body_native::Reuse,
     full_body_symbolic: full_body_factor::SymbolicCache,
+    full_body_scratch: full_body_native::Scratch,
     full_body_binding_generation: u64,
     body_inverse: Option<super::body_inverse_device::BodyInverseDevice>,
     body_factor: Option<super::body_factor_device::BodyFactorDevice>,
@@ -4804,6 +5110,7 @@ pub struct RigidWorkspace {
     /// block and slots 1.. are the bodies. Only these `1 + bodies` floats cross
     /// the seam; the reduced vector itself stays on the device.
     pub group_norm: ReadbackBuffer<f32>,
+    global_norm: ReadbackBuffer<f32>,
     pub group_initial_device: Buffer<f32>,
     pub group_initial: Vec<f32>,
     pub group_current: Vec<f32>,
@@ -4821,10 +5128,9 @@ impl RigidWorkspace {
     /// Release before replacing the workspace or its device-owned arena.
     pub(crate) fn release_factor_cache<D: Device>(&mut self, device: &mut D) -> Result<(), Fault> {
         self.full_body_symbolic = full_body_factor::SymbolicCache::default();
-        if let Some(mut cached) = self.body_factor_cache.take() {
-            cached.owner.free(device)?;
-        }
-        Ok(())
+        let scratch = self.full_body_scratch.free(device);
+        let factor = self.body_factor_cache.take().map_or(Ok(()), |mut cached| cached.owner.free(device));
+        scratch.and(factor)
     }
     fn begin_warm<D:Device>(&mut self, device:&mut D, dim:usize, mode:u8) -> Result<(Option<WarmKey>,u8),Fault> {
         let prior = self.warm_key.take();
@@ -4886,6 +5192,7 @@ impl RigidWorkspace {
             3 + bodies, // The final slot optionally carries r.z in the same readback.
             ppf_cts_compute::AllocLabel("pdrd.cg.group_norm"),
         )?;
+        self.global_norm.size(device, 3, AllocLabel("pdrd.cg.global_norm"))?;
         self.group_initial_device.size(device, 1+bodies, AllocLabel("pdrd.cg.group_initial"))?;
         self.group_initial = vec![0.0; 1 + bodies];
         self.group_current = vec![0.0; 1 + bodies];
@@ -4900,11 +5207,8 @@ impl RigidWorkspace {
 /// assembled per-vertex Newton operator, restricts the result back, and
 /// projects each body's six DOFs onto its joint and lock subspace.
 ///
-/// THE TOLERANCE IS MEASURED PER DOF GROUP, which is the property this solve
-/// most easily loses and the reason `super::pdrd::worst_relative_residual`
-/// exists. Collapsing it to one norm over the reduced vector lets a heavy body,
-/// whose 6x6 is exactly preconditioned and dies in one step, carry the whole
-/// residual across the tolerance while the cloth is untouched.
+/// Newton uses one projected residual L1 norm over the reduced vector.
+/// Legacy Newton and internal inverse actions retain per-group scales.
 ///
 /// IT IS SEEDED FROM THE CALLER'S GUESS rather than zeroed, and through
 /// `seed_restrict` rather than the force restriction. Every prescribed row of
@@ -4958,22 +5262,9 @@ unsafe fn group_l1_after<D: Device>(
     let cloth_slot = norms.span(0, 1);
     device.run("pcg.rigid.group_l1", |encoder| {
         produce(encoder)?;
-        if body_base > 0 {
-            // Safety: `reduced` and the scratch outlive the call.
-            unsafe { encode_fold(encoder, reduced, body_base, fold, cloth_slot, true) }?;
-        }
-        if bodies > 0 {
-            let body_slot = norms.span(1, bodies);
-            let args = PcgRigidGroupL1Args {
-                reduced,
-                body_base: body_base as u32,
-                norm: body_slot,
-                count: bodies as u32,
-                seam_arena_count: 0,
-            };
-            // Safety: both handles name live allocations for the whole call.
-            unsafe { encoder.elements(&args, bodies as u32) }?;
-        }
+        encode_residual_l1(encoder, reduced, fold, body_base, bodies, cloth_slot, || {
+            norms.span(1, bodies)
+        })?;
         Ok(())
     })?;
     norms.download(device)?;
@@ -4981,6 +5272,35 @@ unsafe fn group_l1_after<D: Device>(
     out[0] = if body_base > 0 { host[0] } else { 0.0 };
     for body in 0..bodies {
         out[1 + body] = host[1 + body];
+    }
+    Ok(())
+}
+
+// With zero body groups, the first slot can fold the entire reduced vector.
+// This uses the same norm and scalar stop kernels as the grouped path.
+unsafe fn encode_residual_l1(
+    encoder: &mut dyn Encoder,
+    reduced: ppf_cts_compute::Handle,
+    fold: &Buffer<f32>,
+    cloth_rows: usize,
+    body_groups: usize,
+    first: ppf_cts_compute::Handle,
+    body_norms: impl FnOnce() -> ppf_cts_compute::Handle,
+) -> Result<(), Fault> {
+    if cloth_rows > 0 {
+        encode_fold(encoder, reduced, cloth_rows, fold, first, true)?;
+    }
+    if body_groups > 0 {
+        encoder.elements(
+            &PcgRigidGroupL1Args {
+                reduced,
+                body_base: cloth_rows as u32,
+                norm: body_norms(),
+                count: body_groups as u32,
+                seam_arena_count: 0,
+            },
+            body_groups as u32,
+        )?;
     }
     Ok(())
 }
@@ -5214,6 +5534,42 @@ unsafe fn solve_rigid_inner<D: Device>(
     let dim = reduction.map.dim;
     let bodies = reduction.map.n_bodies;
     let body_base = reduction.map.body_base;
+    use crate::args::MeshResidualPolicy;
+    let global_l1 = input == RigidSolveInput::NewtonForce
+        && work.residual_policy == MeshResidualPolicy::Native;
+    let (norm_rows, norm_bodies) = if global_l1 { (dim, 0) } else { (body_base, bodies) };
+    let norm_count = 1 + norm_bodies;
+    let norm_mode = if global_l1 { "global-l1" } else { "worst-group-l1" };
+    if global_l1 && fold_scratch_len(dim) > work.fold.len() {
+        work.fold.size(device, fold_scratch_len(dim), AllocLabel("pcg.fold"))?;
+    }
+    macro_rules! norm_buffer {
+        () => { if global_l1 { &mut rigid.global_norm } else { &mut rigid.group_norm } };
+    }
+    macro_rules! measure_reduced_l1 {
+        ($residual:expr, $group:ident) => {
+            group_l1_device(device, $residual, norm_buffer!(), &work.fold,
+                norm_rows, norm_bodies, &mut rigid.$group[..norm_count])?
+        };
+    }
+    macro_rules! relative_l1 {
+        ($group:ident, $err0:expr) => {{
+            let global_initial = [$err0];
+            let initial = if global_l1 { &global_initial[..] } else { &rigid.group_initial[..] };
+            super::pdrd::worst_relative_residual(&rigid.$group[..norm_count], initial, $err0)
+        }};
+    }
+    macro_rules! cold_relative_l1 {
+        ($err0:expr) => {{
+            if global_l1 { 1.0 } else { relative_l1!(group_initial, $err0) }
+        }};
+    }
+    macro_rules! measure_observer_groups {
+        ($residual:expr, $group:ident) => {
+            group_l1_device(device, $residual, &mut rigid.group_norm,
+                &work.fold, body_base, bodies, &mut rigid.$group)?
+        };
+    }
 
     // Stage1 sync coalescing only: do not alter the old scalar recurrence,
     // zero-prp fallback, seeded L1, cap or any positive-PDRD/constraint path.
@@ -5352,6 +5708,20 @@ unsafe fn solve_rigid_inner<D: Device>(
     {
         std::env::var("PPF_RIGID_PCG_FAILURE_CAPTURE_DIR").ok().filter(|v| !v.is_empty())
     } else { None };
+    let true_residual_diagnostics = std::env::var_os("PPF_PCG_TRUE_RESIDUAL_DIAGNOSTICS")
+        .is_some_and(|value| value == "1");
+    let true_residual_capture_dir = std::env::var_os("PPF_PCG_TRUE_RESIDUAL_CAPTURE_DIR");
+    let true_residual_capture_stop = std::env::var_os("PPF_PCG_TRUE_RESIDUAL_CAPTURE_STOP")
+        .is_some_and(|value| value == "1");
+    let scalar_debug_selected=std::env::var("PPF_BODY_SCALAR64_SOLVE").ok().and_then(|v|v.parse::<usize>().ok());
+    let group_debug_selected=std::env::var("PPF_BODY_GROUP_SOLVE").ok().and_then(|v|v.parse::<usize>().ok());
+    let inertial_seed = std::env::var_os("PPF_PCG_INERTIAL_SEED").is_some_and(|v| v == "1");
+    let inertial_probe_mode = if inertial_seed {
+        std::env::var("PPF_PCG_INERTIAL_PROBE").unwrap_or_default()
+    } else { String::new() };
+    let inertial_probe_active = matches!(inertial_probe_mode.as_str(), "1" | "2" | "3");
+    let animation_request = std::env::var("PPF_PCG_ANIMATION_MOTION_TOL").ok()
+        .and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0);
     let failure_handles = RigidFailureHandles {
         r: rigid.r.handle(), z: rigid.z.handle(), p: rigid.p.handle(),
         ap: rigid.rp.handle(), rhs: rigid.f.handle(), x: rigid.xr.handle(),
@@ -5469,8 +5839,8 @@ unsafe fn solve_rigid_inner<D: Device>(
             let product = rigid.rp.handle();
             let residual = rigid.r.handle();
             if auto_tree {
-                group_l1_after(device, residual, &mut rigid.group_norm, &work.fold,
-                    body_base, bodies, &mut rigid.$group, |encoder| {
+                group_l1_after(device, residual, norm_buffer!(), &work.fold,
+                    norm_rows, norm_bodies, &mut rigid.$group[..norm_count], |encoder| {
                         encode_combine_raw(encoder, rhs, product, residual, 1.0, -1.0, dim)?;
                         if let Some(root) = roots { root.encode_project(encoder, residual)?; }
                         Ok(())
@@ -5478,8 +5848,7 @@ unsafe fn solve_rigid_inner<D: Device>(
             } else {
                 combine(device, rhs, product, residual, 1.0, -1.0, dim)?;
                 project_tangent!(residual);
-                group_l1_device(device, residual, &mut rigid.group_norm,
-                    &work.fold, body_base, bodies, &mut rigid.$group)?;
+                measure_reduced_l1!(residual, $group);
             }
         }};
     }
@@ -5538,7 +5907,18 @@ unsafe fn solve_rigid_inner<D: Device>(
     // The seed residual is projected before `err0` is taken from it, for the
     // reason the per-iteration projection below states.
     measure_reference_residual!(group_initial);
-    let err0: f32 = rigid.group_initial.iter().sum();
+    let err0: f32 = if global_l1 {
+        rigid.group_initial[0]
+    } else {
+        rigid.group_initial.iter().sum()
+    };
+    if global_l1 && !err0.is_finite() {
+        return Ok(Report {
+            outcome: Outcome::MaxIterations,
+            iterations: 0,
+            relative_residual: f32::INFINITY,
+        });
+    }
     if err0 == 0.0 {
         rigid.full_body_reuse = full_body_native::Reuse::default();
         if warm_requested { eprintln!("PPF_PCG_WARM_START cold reason=zero_residual"); }
@@ -5549,7 +5929,7 @@ unsafe fn solve_rigid_inner<D: Device>(
         export_rigid_solve_iterate(device, reduction, rigid.xr.handle(), x, rotation_out, input)?;
         if let Some((started, before)) = timing_receipt {
             let after = device.counters();
-            eprintln!("PPF_PCG_TIMING_RECEIPT input={} coalesce_eligible={} coalesced_iterations=0 bodies={} body_projection={} roots={} lock={} schwarz={} outcome=Converged iterations=1 true_residual_checks=0 residual=0 elapsed_ms={:.3} syncs={} dispatches={} readback_requests=unavailable readback_bytes=unavailable",
+            eprintln!("PPF_PCG_TIMING_RECEIPT input={} coalesce_eligible={} coalesced_iterations=0 bodies={} body_projection={} roots={} lock={} schwarz={} outcome=Converged iterations=1 true_residual_checks=0 residual=0 elapsed_ms={:.3} syncs={} dispatches={} readback_requests=unavailable readback_bytes=unavailable norm={norm_mode}",
                 if input == RigidSolveInput::NewtonForce {"newton"} else {"reduced_rhs"},
                 coalesce_mixed,bodies,reduction.map.needs_projection(),roots.is_some(),lock.is_some(),
                 reduction.staged.reduced_schwarz.active(),started.elapsed().as_secs_f64()*1000.0,
@@ -5562,12 +5942,32 @@ unsafe fn solve_rigid_inner<D: Device>(
         });
     }
 
+    // Capture the historical group scales only when an observer needs them.
+    // err0 above remains the sole denominator for a native global solve.
+    let observer_err0 = if global_l1 && (failure_capture_dir.is_some() ||
+        true_residual_diagnostics || true_residual_capture_dir.is_some() ||
+        scalar_debug_selected.is_some() || group_debug_selected.is_some() ||
+        inertial_probe_active || animation_request.is_some())
+    {
+        measure_observer_groups!(rigid.r.handle(), group_initial);
+        rigid.group_initial.iter().sum()
+    } else { err0 };
+    macro_rules! shadow_err0 {
+        () => {{
+            if global_l1 {
+                measure_observer_groups!(rigid.r.handle(), group_initial);
+                rigid.group_initial.iter().sum::<f32>()
+            } else { err0 }
+        }};
+    }
+
     if let Some(selected) = std::env::var("PPF_BODY_FULL_FACTOR_PROBE")
         .ok().and_then(|value| value.parse::<usize>().ok())
     {
         static SOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let solve = SOLVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if solve == selected {
+            let err0 = shadow_err0!();
             if input != RigidSolveInput::NewtonForce || !resident_without_hard
                 || lock.is_some() || reduction.map.needs_projection()
                 || reduction.staged.reduced_schwarz.active()
@@ -5769,15 +6169,26 @@ unsafe fn solve_rigid_inner<D: Device>(
             } else {
                 full_body_factor::SymbolicCache::default()
             };
+            static RETAIN_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let retain_scratch = !audit && *RETAIN_SCRATCH.get_or_init(||
+                (std::env::var_os("PPF_BODY_FULL_SCRATCH_REUSE").map_or(cfg!(cuda_backend), |value| value == "1")));
+            let mut scratch = std::mem::take(&mut rigid.full_body_scratch);
             let result = full_body_native::try_solve(
                 device, op, reduction, joints, roots, rigid, seed_residual, work, err0, tolerance,
-                auto_tree, trace, reuse_domain.map(|domain| (&mut reuse, domain)),
-                compact.then_some(&mut symbolic),
+                global_l1, auto_tree, trace, reuse_domain.map(|domain| (&mut reuse, domain)),
+                compact.then_some(&mut symbolic), &mut scratch, retain_scratch,
             );
+            let cleanup = if retain_scratch && matches!(result, Ok(Some(_))) {
+                rigid.full_body_scratch = scratch;
+                Ok(())
+            } else {
+                scratch.free(device)
+            };
             if keep_symbolic {
                 rigid.full_body_symbolic = symbolic;
             }
             let result = result?;
+            cleanup?;
             if let Some(prior) = prior {
                 for (handle, before) in audit_handles.into_iter().zip(prior) {
                     let after = rigid_failure_read_f32(device, handle, dim)?;
@@ -5794,7 +6205,7 @@ unsafe fn solve_rigid_inner<D: Device>(
                 rigid.full_body_reuse = reuse;
                 if let Some((started, before)) = timing_receipt {
                     let after = device.counters();
-                    eprintln!("PPF_PCG_TIMING_RECEIPT input=newton coalesce_eligible={coalesce_mixed} coalesced_iterations=0 grouped_soft=false bodies={bodies} body_projection=false roots={} lock=false schwarz=false outcome=Converged iterations=0 true_residual_checks={} residual={:.9e} elapsed_ms={:.3} syncs={} dispatches={} readback_requests=unavailable readback_bytes=unavailable",
+                    eprintln!("PPF_PCG_TIMING_RECEIPT input=newton coalesce_eligible={coalesce_mixed} coalesced_iterations=0 grouped_soft=false bodies={bodies} body_projection=false roots={} lock=false schwarz=false outcome=Converged iterations=0 true_residual_checks={} residual={:.9e} elapsed_ms={:.3} syncs={} dispatches={} readback_requests=unavailable readback_bytes=unavailable norm={norm_mode}",
                         roots.is_some(), result.checks, result.score, started.elapsed().as_secs_f64()*1000.0,
                         after.syncs.saturating_sub(before.syncs), after.dispatches.saturating_sub(before.dispatches));
                 }
@@ -5888,6 +6299,7 @@ unsafe fn solve_rigid_inner<D: Device>(
         let solve=COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
         let selected=std::env::var("PPF_REDUCED_OPERATOR_SOLVE").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(1);
         if solve==selected {
+            let err0 = shadow_err0!();
             if input!=RigidSolveInput::NewtonForce || !resident_without_hard || lock.is_some() || reduction.map.needs_projection() || reduction.staged.reduced_schwarz.active() || rigid.body_inverse.is_some() || rigid.body_host_tree.is_some() || rigid.body_factor.is_some() || dim%3!=0 {
                 return Err(Fault::Platform{call:"reduced operator shadow",detail:"unsupported domain; no commit".into()}.into());
             }
@@ -5934,6 +6346,7 @@ unsafe fn solve_rigid_inner<D: Device>(
         let n=SHADOW_COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
         let selected=std::env::var("PPF_TREE_SHADOW_SOLVE").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(1);
         if n==selected {
+            let err0 = shadow_err0!();
             if input!=RigidSolveInput::NewtonForce || lock.is_some() || reduction.map.needs_projection() || reduction.staged.reduced_schwarz.active() || !resident_without_hard {
                 return Err(Fault::Platform{call:"tree shadow diagnostic",detail:"unsupported solve domain; no physical commit".into()}.into());
             }
@@ -6120,10 +6533,9 @@ unsafe fn solve_rigid_inner<D: Device>(
             apply_reduced!(rigid.p.handle(), rigid.rp.handle(), false);
             combine(device, rigid.f.handle(), rigid.rp.handle(), rigid.r.handle(), 1.0, -1.0, dim)?;
             project_tangent!(rigid.r.handle());
-            group_l1_device(device, rigid.r.handle(), &mut rigid.group_norm, &work.fold,
-                body_base, bodies, &mut rigid.group_current)?;
-            warm_verified = super::pdrd::worst_relative_residual(&rigid.group_current, &rigid.group_initial, err0);
-            let cold = super::pdrd::worst_relative_residual(&rigid.group_initial, &rigid.group_initial, err0);
+            measure_reduced_l1!(rigid.r.handle(), group_current);
+            warm_verified = relative_l1!(group_current, err0);
+            let cold = cold_relative_l1!(err0);
             if warm_start_policy::accept(warm_verified,cold) {
                 combine(device, rigid.p.handle(), rigid.p.handle(), rigid.xr.handle(), 1.0, 0.0, dim)?;
                 warm_accepted = true;
@@ -6164,8 +6576,8 @@ unsafe fn solve_rigid_inner<D: Device>(
             apply_reduced!(candidate,rigid.rp.handle(),false);
             combine(device,rigid.f.handle(),rigid.rp.handle(),rigid.r.handle(),1.0,-1.0,dim)?;
             project_tangent!(rigid.r.handle());
-            group_l1_device(device,rigid.r.handle(),&mut rigid.group_norm,&work.fold,body_base,bodies,&mut rigid.group_current)?;
-            warm_verified=super::pdrd::worst_relative_residual(&rigid.group_current,&rigid.group_initial,err0);
+            measure_reduced_l1!(rigid.r.handle(), group_current);
+            warm_verified = relative_l1!(group_current, err0);
             // Delta is the actual rounded candidate minus cold. The difference
             // of current original residuals includes the true affine A*delta.
             combine(device,candidate,rigid.xr.handle(),rigid.rp.handle(),1.0,-1.0,dim)?;
@@ -6194,8 +6606,6 @@ unsafe fn solve_rigid_inner<D: Device>(
     }
 
     static SCALAR_DEBUG_SOLVES:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
-    let scalar_debug_selected=std::env::var("PPF_BODY_SCALAR64_SOLVE").ok().and_then(|v|v.parse::<usize>().ok());
-    let group_debug_selected=std::env::var("PPF_BODY_GROUP_SOLVE").ok().and_then(|v|v.parse::<usize>().ok());
     if scalar_debug_selected.is_some() && group_debug_selected.is_some(){return Err(Fault::Platform{call:"body group diagnostic",detail:"scalar64 and group diagnostic are mutually exclusive".into()}.into());}
     let scalar_debug_id=if (scalar_debug_selected.is_some()||group_debug_selected.is_some()) && rigid.body_inverse.is_some(){Some(SCALAR_DEBUG_SOLVES.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1)}else{None};
     let group_debug=scalar_debug_id.is_some() && scalar_debug_id==group_debug_selected;
@@ -6264,15 +6674,10 @@ unsafe fn solve_rigid_inner<D: Device>(
     let mut rz: f32;
 
     // A recursive residual can drift away from f - A*x in finite precision.
-    // Verify only claimed convergence, against the ORIGINAL projected seed's
-    // group scales. Canonicalize x exactly as finish does, including root
-    // particulars, then apply the affine operator WITHOUT projecting its input.
+    // Verify claimed convergence against the original projected seed's scale.
+    // Canonicalize x exactly as finish does, including root particulars, then
+    // apply the affine operator without projecting its input.
     // The verification must include prescribed affine rows in A*x.
-    let true_residual_diagnostics = std::env::var_os("PPF_PCG_TRUE_RESIDUAL_DIAGNOSTICS")
-        .is_some_and(|value| value == "1");
-    let true_residual_capture_dir = std::env::var_os("PPF_PCG_TRUE_RESIDUAL_CAPTURE_DIR");
-    let true_residual_capture_stop = std::env::var_os("PPF_PCG_TRUE_RESIDUAL_CAPTURE_STOP")
-        .is_some_and(|value| value == "1");
     let mut true_residual_checks = if warm_accepted {1u32} else {0u32};
     let mut inertial_probe2_selected = false;
     let mut inertial_probe3_data: Option<(Vec<f32>,Vec<u32>,Vec<f32>)> = None;
@@ -6317,8 +6722,10 @@ unsafe fn solve_rigid_inner<D: Device>(
                 Some(rigid.group_current.clone())
             } else { None };
             measure_reference_residual!(group_current);
-            let verified = super::pdrd::worst_relative_residual(
-                &rigid.group_current, &rigid.group_initial, err0);
+            let verified = relative_l1!(group_current, err0);
+            if global_l1 && (diagnose || probe2_inputs.is_some() || scalar_debug.is_some()) {
+                measure_observer_groups!(rigid.r.handle(), group_current);
+            }
             if let Some((s0,free_rows,cold_r0))=inertial_probe3_data.as_ref() {
                 let slots:Vec<usize>=free_rows.iter().enumerate().filter_map(|(i,&v)|if v!=0 {Some(i)} else {None}).collect();
                 if dim==0 || dim>1024 || slots.is_empty() {return Err(Fault::Platform{call:"inertial probe3",detail:"unsupported diagnostic extent; intentional no-commit".into()}.into());}
@@ -6349,7 +6756,7 @@ unsafe fn solve_rigid_inner<D: Device>(
                     project_tangent!(rigid.r.handle());
                     group_l1_device(device,rigid.r.handle(),&mut rigid.group_norm,&work.fold,body_base,bodies,&mut rigid.group_current)?;
                     let actual=rigid_failure_read_f32(device,rigid.r.handle(),dim)?;
-                    let score=super::pdrd::worst_relative_residual(&rigid.group_current,&rigid.group_initial,err0);
+                    let score=super::pdrd::worst_relative_residual(&rigid.group_current,&rigid.group_initial,observer_err0);
                     evaluations.push(serde_json::json!({"pass":pass,"candidate":candidate,"actual_gpu_r":actual,"actual_groups":rigid.group_current,"score":score}));
                     if pass==0 {let residual=nalgebra::DVector::<f64>::from_iterator(n,slots.iter().map(|&i|f64::from(actual[i])));
                         let correction=lu.solve(&residual).ok_or_else(||Fault::Platform{call:"inertial probe3",detail:"correction solve failed; intentional no-commit".into()})?;
@@ -6358,7 +6765,7 @@ unsafe fn solve_rigid_inner<D: Device>(
                     }
                 }
                 let faults=super::shadow_tree::fault_snapshot(device,op,joints).map_err(super::scene::Fatal::invariant)?;
-                let doc=serde_json::json!({"kind":"inertial_probe3_fp32_basis_sampled_model","dim":dim,"body_base":body_base,"columns_column_major":columns,"a0":a0,"free_rows":free_rows,"cold_r0":cold_r0,"rhs":rhs,"cold_seed":s0,"current_x":current_x,"recursive_r":recursive,"reference_r":reference_r,"group_initial":rigid.group_initial,"err0":err0,"tolerance":tolerance,"delta_f64":delta.as_slice(),"model_f64_residual_free":model_residual.as_slice(),"model_f64_residual_l2":model_error,"rounded_model_residual_l2":rounded_model_error,"evaluations":evaluations,"faults":faults});
+                let doc=serde_json::json!({"kind":"inertial_probe3_fp32_basis_sampled_model","dim":dim,"body_base":body_base,"columns_column_major":columns,"a0":a0,"free_rows":free_rows,"cold_r0":cold_r0,"rhs":rhs,"cold_seed":s0,"current_x":current_x,"recursive_r":recursive,"reference_r":reference_r,"group_initial":rigid.group_initial,"err0":observer_err0,"tolerance":tolerance,"delta_f64":delta.as_slice(),"model_f64_residual_free":model_residual.as_slice(),"model_f64_residual_l2":model_error,"rounded_model_residual_l2":rounded_model_error,"evaluations":evaluations,"faults":faults});
                 let path=std::env::var("PPF_PCG_INERTIAL_PROBE_OUTPUT").map_err(|_|Fault::Platform{call:"inertial probe3",detail:"missing output path; intentional no-commit".into()})?;
                 use std::io::Write;
                 let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|Fault::Platform{call:"inertial probe3",detail:format!("open output: {e}")})?;
@@ -6382,12 +6789,17 @@ unsafe fn solve_rigid_inner<D: Device>(
                 };
                 let difference=|a:&[f32],b:&[f32]| -> Vec<f32> {a.iter().zip(b).map(|(&x,&y)|x-y).collect()};
                 let faults=super::shadow_tree::fault_snapshot(device,op,joints).map_err(super::scene::Fatal::invariant)?;
-                eprintln!("PPF_INERTIAL_PROBE2 iteration={} cold_groups={:?} err0={:.9e} recursive_groups={:?} ref_groups={:?} krylov_groups={:?} ref_minus_krylov_groups={:?} recursive_minus_ref_groups={:?} xr_canonical_delta_groups={:?} roots={} lock={} body_projection={} grouped_soft={} coalesce={} fused={} arithmetic={} frozen_ball={} frozen_angular={} joint_count={} control_count={} extension_count={} faults={:?}",$iteration,rigid.group_initial,err0,groups(&recursive),ref_groups,krylov_groups,groups(&difference(&r_ref,&r_krylov)),groups(&difference(&recursive,&r_ref)),groups(&difference(&canonical_x,&pre_x)),roots.is_some(),lock.is_some(),reduction.map.needs_projection(),grouped_soft.is_some(),coalesce_mixed,fused_joint_product,arithmetic_active,joints.frozen_ball.is_some(),joints.frozen_angular.is_some(),joints.count,joints.control_count,joints.extension_count,faults);
+                eprintln!("PPF_INERTIAL_PROBE2 iteration={} cold_groups={:?} err0={:.9e} recursive_groups={:?} ref_groups={:?} krylov_groups={:?} ref_minus_krylov_groups={:?} recursive_minus_ref_groups={:?} xr_canonical_delta_groups={:?} roots={} lock={} body_projection={} grouped_soft={} coalesce={} fused={} arithmetic={} frozen_ball={} frozen_angular={} joint_count={} control_count={} extension_count={} faults={:?}",$iteration,rigid.group_initial,observer_err0,groups(&recursive),ref_groups,krylov_groups,groups(&difference(&r_ref,&r_krylov)),groups(&difference(&recursive,&r_ref)),groups(&difference(&canonical_x,&pre_x)),roots.is_some(),lock.is_some(),reduction.map.needs_projection(),grouped_soft.is_some(),coalesce_mixed,fused_joint_product,arithmetic_active,joints.frozen_ball.is_some(),joints.frozen_angular.is_some(),joints.count,joints.control_count,joints.extension_count,faults);
                 return Err(Fault::Platform{call:"inertial probe2",detail:"first convergence claim observed; intentional no-commit stop".into()}.into());
             }
             if diagnose {
-                eprintln!("PCG_TRUE_RESIDUAL_VERIFY check={} iteration={} recursive={:.9e} true={:.9e} tolerance={:.9e} err0={:.9e} grouped_soft={} dim={} body_base={} bodies={} initial={:?} current={:?} affine_product_l1={:?} finish_delta_l1={:?}",
-                    true_residual_checks,$iteration,$recursive,verified,tolerance,err0,
+                let recursive_norm = if group_debug || scalar_debug.is_some() {
+                    "worst-group-l1"
+                } else {
+                    norm_mode
+                };
+                eprintln!("PCG_TRUE_RESIDUAL_VERIFY check={} iteration={} recursive={:.9e} true={:.9e} tolerance={:.9e} err0={:.9e} diagnostic_group_err0={:.9e} norm={} recursive_norm={} grouped_soft={} dim={} body_base={} bodies={} initial={:?} current={:?} affine_product_l1={:?} finish_delta_l1={:?}",
+                    true_residual_checks,$iteration,$recursive,verified,tolerance,err0,observer_err0,norm_mode,recursive_norm,
                     grouped_soft.is_some(),dim,body_base,bodies,rigid.group_initial,
                     rigid.group_current,product_norm,canonicalization);
             }
@@ -6395,7 +6807,7 @@ unsafe fn solve_rigid_inner<D: Device>(
                 let directory = std::path::Path::new(true_residual_capture_dir.as_ref().unwrap());
                 true_residual_capture::capture(device,op,reduction,joints,roots,
                     lock.is_none(),rigid.xr.handle(),rigid.f.handle(),rigid.r.handle(),
-                    &recursive,&pre_finish_x,&rigid.group_initial,err0,$iteration,directory,
+                    &recursive,&pre_finish_x,&rigid.group_initial,observer_err0,$iteration,directory,
                     serde_json::json!({"xr":format!("{:?}",rigid.xr.handle()),"rhs":format!("{:?}",rigid.f.handle()),
                         "r":format!("{:?}",rigid.r.handle()),"z":format!("{:?}",rigid.z.handle()),
                         "p":format!("{:?}",rigid.p.handle()),"rp":format!("{:?}",rigid.rp.handle()),
@@ -6410,7 +6822,7 @@ unsafe fn solve_rigid_inner<D: Device>(
             if let Some((recursive_groups,rhs_groups))=group_inputs {
                 let first=rigid.group_current.clone();
                 if let Some(reference)=rigid.body_group_reference.as_ref(){
-                    body_group_reference(device,reference,rigid.xr.handle(),rigid.f.handle(),rigid.rp.handle(),rigid.r.handle(),body_base,bodies,&rigid.group_initial,err0,joints)?;
+                    body_group_reference(device,reference,rigid.xr.handle(),rigid.f.handle(),rigid.rp.handle(),rigid.r.handle(),body_base,bodies,&rigid.group_initial,observer_err0,joints)?;
                 }else{eprintln!("PPF_BODY_GROUP_REFERENCE unsupported=missing_direct");}
 let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default();
                 let comparison=(|| -> super::scene::FatalResult<(Vec<f32>,Vec<f32>)> {
@@ -6428,12 +6840,12 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 let free_product=product.free(device);let free_residual=residual.free(device);
                 let (second,repeat_delta)=match comparison {Err(e)=>return Err(e),Ok(v)=>{free_product?;free_residual?;v}};
                 let mut worst=0usize;let mut worst_ratio=0f32;
-                for i in 0..first.len(){let scale=if rigid.group_initial[i]>0.{rigid.group_initial[i]}else{err0};let ratio=first[i]/scale;if !ratio.is_finite(){return Err(super::scene::Fatal::invariant("group diagnostic nonfinite"));}if ratio>worst_ratio{worst=i;worst_ratio=ratio;}}
+                for i in 0..first.len(){let scale=if rigid.group_initial[i]>0.{rigid.group_initial[i]}else{observer_err0};let ratio=first[i]/scale;if !ratio.is_finite(){return Err(super::scene::Fatal::invariant("group diagnostic nonfinite"));}if ratio>worst_ratio{worst=i;worst_ratio=ratio;}}
                 let diff:Vec<f64>=first.iter().zip(&second).map(|(&a,&b)|b as f64-a as f64).collect();
                 eprintln!("PPF_BODY_GROUP_COMPARE solve={} iteration={} worst={} worst_ratio={:.9e} worst_initial={:.9e} worst_true={:.9e} initial={:?} recursive={:?} rhs={:?} product={:?} canonical_delta={:?} true_first={:?} true_second={:?} second_minus_first={:?} repeat_delta_l1={:?}",scalar_debug_id.unwrap(),$iteration,worst,worst_ratio,rigid.group_initial[worst],first[worst],rigid.group_initial,recursive_groups,rhs_groups,product_norm,canonicalization,first,second,diff,repeat_delta);
                 return Err(Fault::Platform{call:"body group diagnostic",detail:"first true check; intentional no-commit".into()}.into());
             }
-            if let Some(debug)=scalar_debug.as_ref(){debug.receipt($iteration,$recursive,verified,"truecheck");return Err(Fault::Platform{call:"scalar64 diagnostic",detail:"first true check; intentional no-commit".into()}.into());}
+            if let Some(debug)=scalar_debug.as_ref(){let grouped = super::pdrd::worst_relative_residual(&rigid.group_current, &rigid.group_initial, observer_err0);debug.receipt($iteration,$recursive,grouped,"truecheck");return Err(Fault::Platform{call:"scalar64 diagnostic",detail:"first true check; intentional no-commit".into()}.into());}
             verified
         }};
     }
@@ -6462,6 +6874,20 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
         }};
     }
     let mut completed_iterations = 0u32;
+    // Both native Newton versions use the recursive stop and report the true
+    // residual. Inverse actions for hard Schur columns require true convergence.
+    let upstream = input == RigidSolveInput::NewtonForce
+        && matches!(work.residual_policy, MeshResidualPolicy::Native | MeshResidualPolicy::NativeGrouped);
+    let accept_candidate = |iteration, recursive, measured| {
+        accept_projected_pcg_candidate(
+            "PPF_PCG_REDUCED_ACCEPT",
+            iteration,
+            recursive,
+            measured,
+            tolerance,
+            upstream,
+        )
+    };
 
     // `x = P u` and the rotation export, which every exit below takes.
     macro_rules! finish {
@@ -6500,16 +6926,15 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     rigid.warm_cold_cost = cold_cost;
                 }
             }
-            // THE REDUCED SOLVE'S OWN REPORT. It
-            // names the WORST DOF GROUP's relative residual rather than a norm
-            // over the whole reduced vector, which is the whole point of the
-            // per-group measure: one heavy body's exactly-preconditioned block
-            // is annihilated in a single step, so a global norm crosses the
-            // tolerance while the cloth still carries its full residual.
+            let description = if global_l1 {
+                "global L1 at a relative residual"
+            } else {
+                "worst DOF group at a relative residual"
+            };
             ::log::info!(
-                "reduced PDRD solve took {} iteration(s), worst DOF group at a \
-                 relative residual of {:.9}{}",
+                "reduced PDRD solve took {} iteration(s), {} of {:.9}{}",
                 $iteration,
+                description,
                 $residual,
                 if matches!($outcome, Outcome::CurvatureTruncated) {
                     " (curvature truncated)"
@@ -6519,7 +6944,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             );
             if let Some((started, before)) = timing_receipt {
                 let after = device.counters();
-                eprintln!("PPF_PCG_TIMING_RECEIPT input={} coalesce_eligible={} coalesced_iterations={} grouped_soft={} bodies={} body_projection={} roots={} lock={} schwarz={} outcome={:?} iterations={} true_residual_checks={} residual={:.9e} elapsed_ms={:.3} syncs={} dispatches={} readback_requests=unavailable readback_bytes=unavailable",
+                eprintln!("PPF_PCG_TIMING_RECEIPT input={} coalesce_eligible={} coalesced_iterations={} grouped_soft={} bodies={} body_projection={} roots={} lock={} schwarz={} outcome={:?} iterations={} true_residual_checks={} residual={:.9e} elapsed_ms={:.3} syncs={} dispatches={} readback_requests=unavailable readback_bytes=unavailable norm={norm_mode}",
                     if input == RigidSolveInput::NewtonForce {"newton"} else {"reduced_rhs"},
                     coalesce_mixed,coalesced_iterations,grouped_soft.is_some(),bodies,
                     reduction.map.needs_projection(),roots.is_some(),lock.is_some(),
@@ -6548,7 +6973,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     if warm_accepted && warm_verified < tolerance {
         finish!(Outcome::Converged, 0, warm_verified);
     }
-    if std::env::var_os("PPF_PCG_INERTIAL_SEED").is_some_and(|v| v == "1") {
+    if inertial_seed {
         let eligible = inertial_context.is_some() && warm_mask.is_some()
             && input == RigidSolveInput::NewtonForce && resident_without_hard
             && reduction.staged.pcg_precision == crate::args::PcgPrecision::Fp32
@@ -6565,7 +6990,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
         } else {
             let started=std::time::Instant::now();
             static PROBE_SOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let probe_mode = std::env::var("PPF_PCG_INERTIAL_PROBE").unwrap_or_default();
+            let probe_mode = &inertial_probe_mode;
             let probe = if probe_mode=="1" || probe_mode=="2" || probe_mode=="3" {
                 PROBE_SOLVES.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1
             } else { 0 };
@@ -6613,9 +7038,14 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     apply_reduced!(rigid.z.handle(),rigid.rp.handle(),false);
                     combine(device,rigid.f.handle(),rigid.rp.handle(),rigid.r.handle(),1.,-1.,dim)?;
                     project_tangent!(rigid.r.handle());
-                    group_l1_device(device,rigid.r.handle(),&mut rigid.group_norm,&work.fold,body_base,bodies,&mut rigid.group_current)?;
-                    let score=super::pdrd::worst_relative_residual(&rigid.group_current,&rigid.group_initial,err0);
-                    let cold=super::pdrd::worst_relative_residual(&rigid.group_initial,&rigid.group_initial,err0);
+                    measure_reduced_l1!(rigid.r.handle(), group_current);
+                    let (score, cold) = if global_l1 && (1..=2).contains(&probe) {
+                        measure_observer_groups!(rigid.r.handle(), group_current);
+                        (super::pdrd::worst_relative_residual(&rigid.group_current, &rigid.group_initial, observer_err0),
+                         super::pdrd::worst_relative_residual(&rigid.group_initial, &rigid.group_initial, observer_err0))
+                    } else {
+                        (relative_l1!(group_current, err0), cold_relative_l1!(err0))
+                    };
                     let accepted=score.is_finite() && score<cold;
                     if (1..=2).contains(&probe) { eprintln!("PPF_INERTIAL_PROBE candidate solve={} score={:.9e} groups={:?} accepted={}",probe,score,rigid.group_current,accepted); }
                     if accepted { combine(device,rigid.z.handle(),rigid.z.handle(),rigid.xr.handle(),1.,0.,dim)?; }
@@ -6629,7 +7059,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         apply_reduced!(rigid.xr.handle(),rigid.rp.handle(),false);
                         combine(device,rigid.f.handle(),rigid.rp.handle(),rigid.r.handle(),1.,-1.,dim)?;
                         project_tangent!(rigid.r.handle());
-                        group_l1_device(device,rigid.r.handle(),&mut rigid.group_norm,&work.fold,body_base,bodies,&mut rigid.group_current)?;
+                        measure_observer_groups!(rigid.r.handle(), group_current);
                         let recomputed=rigid_failure_read_f32(device,rigid.r.handle(),dim)?;
                         eprintln!("PPF_INERTIAL_PROBE reject solve={} restore_r_max={:.12e} restore_rp_max={:.12e} recompute_r_max={:.12e} recompute_groups={:?}",probe,restore_r,restore_rp,maxdiff(&recomputed,&cold_r),rigid.group_current);
                         rigid.r.seed(device,&cold_r)?;
@@ -6649,7 +7079,6 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     }
     let animation_start=std::time::Instant::now();
     let factor_origin=rigid.body_factor.is_some();
-    let animation_request=std::env::var("PPF_PCG_ANIMATION_MOTION_TOL").ok().and_then(|s|s.parse::<f64>().ok()).filter(|x|x.is_finite() && *x>0.0);
     let animation_eligible=animation_request.is_some() && inertial_context.is_some() && warm_mask.is_some()
         && input==RigidSolveInput::NewtonForce && resident_without_hard && lock.is_none() && !reduction.map.needs_projection()
         && reduction.staged.pcg_precision==crate::args::PcgPrecision::Fp32 && requested_mode==0 && grouped_soft.is_none()
@@ -6674,8 +7103,11 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 else { eprintln!("PPF_PCG_ANIMATION model_builder_ms={:.3} delta={:.9e} metric=inertial_motion_estimate actual_preconditioner={}",model_started.elapsed().as_secs_f64()*1000.,animation_request.unwrap(),actual_preconditioner); }
             }
             if let Some(model)=animation_model.as_ref().filter(|_| animation_mode_allowed) {
+                if global_l1 {
+                    measure_observer_groups!(rigid.r.handle(), group_current);
+                }
                 let relative:Vec<bool>=rigid.group_current.iter().zip(&rigid.group_initial).map(|(&now,&start)|{
-                    let scale=if start>0.0 {start}else{err0}; let ratio=now/scale; ratio.is_finite() && ratio<tolerance
+                    let scale=if start>0.0 {start}else{observer_err0}; let ratio=now/scale; ratio.is_finite() && ratio<tolerance
                 }).collect();
                 let values=rigid_failure_read_f32(device,rigid.r.handle(),dim)?;
                 let metrics=model.evaluate(&values);
@@ -6703,8 +7135,14 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             no_progress.clear();
             arithmetic_active = false;
             arithmetic_downgrade = Some($reason);
-            let verified = verify_true_residual!($iteration, $recursive);
-            if verified < tolerance {
+            let recursive: Option<f32> = $recursive;
+            let verified = verify_true_residual!($iteration, recursive.unwrap_or(f32::INFINITY));
+            // The curvature check can fail before this iteration updates x or r.
+            // In that case there is no new recursive sample to use.
+            let accepted = recursive.map_or(verified < tolerance, |residual| {
+                accept_candidate($iteration, residual, verified)
+            });
+            if accepted {
                 finish!(Outcome::Converged, $iteration, verified);
             }
             if $iteration >= max_iterations || !verified.is_finite() {
@@ -6715,7 +7153,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
     }
 
     // Experimental mixed-joint resident stride one. A fresh device stop per
-    // solve preserves group-relative scales; speculative z is auxiliary on stop.
+    // solve uses the fixed projected-seed scale; speculative z is auxiliary on stop.
     // Root projection in this path is opt-in until its A/B tests complete.
     let resident_root = roots.is_some()
         && (auto_resident_active || std::env::var_os("PPF_JOINT_RESIDENT_ROOT").is_some_and(|x| x == "1"));
@@ -6763,9 +7201,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
         let mut prefix_continues = true;
         ::log::info!("pcg.joint.resident_stride1 active roots={}", roots.is_some());
         if resident_root { eprintln!("PPF_JOINT_RESIDENT_ROOT active=true batch8=false"); }
-        rigid
-            .group_initial_device
-            .write(device, 0, &rigid.group_initial)?;
+        let global_initial = [err0];
+        let initial = if global_l1 { &global_initial[..] } else { &rigid.group_initial[..] };
+        rigid.group_initial_device.write(device, 0, initial)?;
         let mut seed = [0.0; slot::COUNT];
         seed[slot::RZ0] = rz;
         work.scalar.seed(device, &seed)?;
@@ -6882,26 +7320,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     dim as u32,
                 )?;
                 if let Some(root) = roots { root.encode_project(encoder, residual_h)?; }
-                if body_base > 0 {
-                    encode_fold(
-                        encoder,
-                        residual_h,
-                        body_base,
-                        &work.fold,
-                        rigid.group_norm.span(0, 1),
-                        true,
-                    )?;
-                }
-                encoder.elements(
-                    &PcgRigidGroupL1Args {
-                        reduced: residual_h,
-                        body_base: body_base as u32,
-                        norm: rigid.group_norm.span(1, bodies),
-                        count: bodies as u32,
-                        seam_arena_count: 0,
-                    },
-                    bodies as u32,
-                )?;
+                let first = norm_buffer!().span(0, 1);
+                encode_residual_l1(encoder, residual_h, &work.fold, norm_rows, norm_bodies, first,
+                    || norm_buffer!().span(1, norm_bodies))?;
                 if let Some(ref body)=rigid.body_factor {
                     reduction.encode_precond_cloth_fp32(encoder,inverse_diagonal,residual_h,preconditioned)?;
                     body.encode_apply_with_fault_target(encoder,residual_h,preconditioned,body_base as u32,Some(status),Some(factor_fault))?;
@@ -6913,11 +7334,11 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 encode_fold(encoder, products, terms.rows(), &work.fold, rz_next, false)?;
                 encoder.elements(
                     &super::kernels::JointPcgGroupStopBetaArgs {
-                        norm: rigid.group_norm.span(0, 1 + bodies),
-                        initial: rigid.group_initial_device.handle(),
+                        norm: norm_buffer!().span(0, norm_count),
+                        initial: rigid.group_initial_device.span(0, norm_count),
                         initial_all: err0,
-                        groups: (1 + bodies) as u32,
-                        cloth_present: (body_base > 0) as u32,
+                        groups: norm_count as u32,
+                        cloth_present: (norm_rows > 0) as u32,
                         rz_next,
                         rz_previous,
                         beta,
@@ -7020,12 +7441,13 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             if status == 1.0 {
                 release_stride_graph!();
                 let verified = verify_true_residual!(iteration, residual);
+                let accepted = accept_candidate(iteration, residual, verified);
                 if let Some(trace)=lanczos.as_mut() {
-                    trace.finish(if verified < tolerance {"converged"}
+                    trace.finish(if accepted {"converged"}
                         else if iteration >= max_iterations || !verified.is_finite() {"verification_failed_exit"}
                         else {"true_residual_restart"});
                 }
-                if verified < tolerance {
+                if accepted {
                     finish!(Outcome::Converged, iteration, verified);
                 }
                 if rigid.body_factor.is_some() && animation_decision!() {
@@ -7154,26 +7576,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         },
                         dim as u32,
                     )?;
-                    if body_base > 0 {
-                        encode_fold(
-                            encoder,
-                            residual_h,
-                            body_base,
-                            &work.fold,
-                            rigid.group_norm.span(0, 1),
-                            true,
-                        )?;
-                    }
-                    encoder.elements(
-                        &PcgRigidGroupL1Args {
-                            reduced: residual_h,
-                            body_base: body_base as u32,
-                            norm: rigid.group_norm.span(1, bodies),
-                            count: bodies as u32,
-                            seam_arena_count: 0,
-                        },
-                        bodies as u32,
-                    )?;
+                    let first = norm_buffer!().span(0, 1);
+                    encode_residual_l1(encoder, residual_h, &work.fold, norm_rows, norm_bodies, first,
+                        || norm_buffer!().span(1, norm_bodies))?;
                     if let Some(ref body)=rigid.body_factor {
                         reduction.encode_precond_cloth_fp32(encoder,inverse_diagonal,residual_h,preconditioned)?;
                         let factor_rhs=if inject_step==Some(substep) {inject_rhs.handle()} else {residual_h};
@@ -7195,11 +7600,11 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     encode_fold(encoder, products, terms.rows(), &work.fold, rz_next, false)?;
                     encoder.elements(
                         &super::kernels::JointPcgBatch8StopArgs {
-                            norm: rigid.group_norm.span(0, 1 + bodies),
-                            initial: rigid.group_initial_device.handle(),
+                            norm: norm_buffer!().span(0, norm_count),
+                            initial: rigid.group_initial_device.span(0, norm_count),
                             initial_all: err0,
-                            groups: (1 + bodies) as u32,
-                            cloth_present: (body_base > 0) as u32,
+                            groups: norm_count as u32,
+                            cloth_present: (norm_rows > 0) as u32,
                             rz_next,
                             rz_previous,
                             beta,
@@ -7303,7 +7708,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             } else {
                 if result_kind==1 {finish!(Outcome::MaxIterations,iteration,residual);}
                 let verified = verify_true_residual!(iteration,residual);
-                if verified < tolerance {finish!(Outcome::Converged,iteration,verified);}
+                if accept_candidate(iteration, residual, verified) {
+                    finish!(Outcome::Converged, iteration, verified);
+                }
                 if iteration >= max_iterations || !verified.is_finite() {finish!(Outcome::MaxIterations,iteration,verified);}
                 restart_from_true_residual!(); completed_iterations=iteration;
             }
@@ -7316,7 +7723,9 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
         && joints.soft.map_or(true, |soft| soft.frozen_restoring.is_some());
     if let Some((iteration,recursive))=factor_refresh_pending {
         let verified=verify_true_residual!(iteration,recursive);
-        if verified<tolerance {finish!(Outcome::Converged,iteration,verified);}
+        if accept_candidate(iteration, recursive, verified) {
+            finish!(Outcome::Converged, iteration, verified);
+        }
         if recursive<tolerance && animation_decision!() {finish!(Outcome::AcceptedAnimation,iteration,verified);}
         if !verified.is_finite() || iteration>=max_iterations {finish!(Outcome::MaxIterations,iteration,verified);}
         device.copy(rigid.body_seed_x.handle(),0,rigid.xr.handle(),0,dim*4)?;
@@ -7401,7 +7810,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         terms.encode_fill(encoder,residual_h,preconditioned,dim)?;
                     }
                     let (error_source,error_count)=encode_fold_abs_level(
-                        encoder,residual_h,body_base,&work.fold,error)?;
+                        encoder,residual_h,norm_rows,&work.fold,error)?;
                     encode_fold_dual_stop_stage6(encoder,error_source,error_count,
                         products,terms.rows(),&work.fold,error_count,
                         fold_scratch_len(dim),error,rz_next,err0,rz_previous,
@@ -7457,7 +7866,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             finish!(outcome,iteration,residual);
         }
         let true_residual = verify_true_residual!(iteration,residual);
-        if true_residual < tolerance {
+        if accept_candidate(iteration, residual, true_residual) {
             finish!(Outcome::Converged,iteration,true_residual);
         }
         if iteration >= max_iterations || !true_residual.is_finite() {
@@ -7505,7 +7914,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     encoder.elements(&super::kernels::FemPcgReducedAddIndirectArgs {
                         source:applied,destination:residual_h,coefficient:alpha,
                         sign:-1.0,extent:dim as u32,count:dim as u32,seam_arena_count:0},dim as u32)?;
-                    encode_fold(encoder,residual_h,body_base,&work.fold,error,true)?;
+                    encode_fold(encoder,residual_h,norm_rows,&work.fold,error,true)?;
                     // Pure original arithmetic; on a stopping iteration z/r.z
                     // are auxiliary only. Stop-beta does not consume them and
                     // conditional direction never changes p after a stop.
@@ -7527,7 +7936,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             let status=work.scalar.host()[slot::BETA_NOISE];
             if status==1.0 {
                 let true_residual = verify_true_residual!(iteration,residual);
-                if true_residual < tolerance {
+                if accept_candidate(iteration, residual, true_residual) {
                     finish!(Outcome::Converged,iteration,true_residual);
                 }
                 if iteration >= max_iterations || !true_residual.is_finite() {
@@ -7588,9 +7997,11 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 if !lazy_attempted && lazy_budget > 0 && iteration == lazy_budget + 1 {
                     no_progress.clear();
                     lazy_attempted = true;
-                    let recursive = super::pdrd::worst_relative_residual(&rigid.group_current, &rigid.group_initial, err0);
+                    let recursive = relative_l1!(group_current, err0);
                     let verified = verify_true_residual!(lazy_budget, recursive);
-                    if verified < tolerance { finish!(Outcome::Converged, lazy_budget, verified); }
+                    if accept_candidate(lazy_budget, recursive, verified) {
+                        finish!(Outcome::Converged, lazy_budget, verified);
+                    }
                     if recursive < tolerance && animation_decision!() { finish!(Outcome::AcceptedAnimation, lazy_budget, verified); }
                     if !verified.is_finite() { finish!(Outcome::MaxIterations, lazy_budget, verified); }
                     if let Some((engine,debug,reference)) = prepare_body_tree(device,op,reduction,joints,roots,host_mode,false)? {
@@ -7691,7 +8102,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             // removed rather than an indefinite matrix.
             let alpha = if let Some(debug)=scalar_debug.as_mut(){let p=debug.dot(device,rigid.p.handle(),rigid.rp.handle(),dim)?;(debug.rz / if p!=0. {p}else{1.}) as f32}else{rz / if prp != 0.0 { prp } else { 1.0 }};
             if arithmetic_active && (!prp.is_finite() || prp <= 0.0 || !alpha.is_finite() || alpha <= 0.0) {
-                downgrade_and_restart!("search_curvature", iteration, f32::INFINITY);
+                downgrade_and_restart!("search_curvature", iteration, None);
                 continue;
             }
             // Read-only samples are kept in memory; no file is written on success.
@@ -7708,8 +8119,8 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 let iterate = rigid.xr.handle();
                 let applied = rigid.rp.handle();
                 let residual = rigid.r.handle();
-                group_l1_after(device, residual, &mut rigid.group_norm, &work.fold,
-                    body_base, bodies, &mut rigid.group_current, |encoder| {
+                group_l1_after(device, residual, norm_buffer!(), &work.fold,
+                    norm_rows, norm_bodies, &mut rigid.group_current[..norm_count], |encoder| {
                         encode_add_scaled(encoder, direction, iterate, alpha, dim)?;
                         encode_add_scaled(encoder, applied, residual, -alpha, dim)?;
                         if let Some(root) = roots { root.encode_project(encoder, residual)?; }
@@ -7723,8 +8134,8 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         encode_add_scaled(encoder, rigid.p.handle(), rigid.xr.handle(), alpha, dim)?;
                         encode_add_scaled(encoder, rigid.rp.handle(), rigid.r.handle(), -alpha, dim)?;
                         if grouped_soft.is_some() {
-                            encode_fold(encoder,rigid.r.handle(),body_base,&work.fold,
-                                rigid.group_norm.span(0,1),true)?;
+                            encode_fold(encoder,rigid.r.handle(),norm_rows,&work.fold,
+                                norm_buffer!().span(0,1),true)?;
                         }
                         Ok(())
                     }
@@ -7736,16 +8147,17 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                 project_tangent!(rigid.r.handle());
                 // Safety: every handle names a live allocation for the whole call.
                 if grouped_soft.is_some() {
-                    rigid.group_norm.download(device)?;
-                    rigid.group_current[0]=rigid.group_norm.host()[0];
+                    let norms = norm_buffer!();
+                    norms.download(device)?;
+                    rigid.group_current[0] = norms.host()[0];
                 } else if coalesce_mixed {
                     if timing_receipt.is_some() { coalesced_iterations += 1; }
                     let residual_h = rigid.r.handle();
                     let preconditioned = rigid.z.handle();
-                    let norm_cloth = rigid.group_norm.span(0, 1);
-                    let norm_bodies = rigid.group_norm.span(1, bodies);
-                    let dot_slot = rigid.group_norm.span(1 + bodies, 1);
-                    let cross_slot = rigid.group_norm.span(2 + bodies, 1);
+                    let norms = norm_buffer!();
+                    let first = norms.span(0, 1);
+                    let dot_slot = norms.span(norm_count, 1);
+                    let cross_slot = norms.span(norm_count + 1, 1);
                     let products = terms.product_handle();
                     let arithmetic = arithmetic_active.then_some(record_arithmetic);
                     if arithmetic_active {
@@ -7753,13 +8165,8 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     }
                     device.run("pcg.rigid.group_l1_precond_dot", |encoder| {
                         unsafe {
-                            if body_base > 0 {
-                                encode_fold(encoder, residual_h, body_base, &work.fold, norm_cloth, true)?;
-                            }
-                            encoder.elements(&PcgRigidGroupL1Args {
-                                reduced: residual_h, body_base: body_base as u32,
-                                norm: norm_bodies, count: bodies as u32, seam_arena_count: 0,
-                            }, bodies as u32)?;
+                            encode_residual_l1(encoder, residual_h, &work.fold, norm_rows,
+                                norm_bodies, first, || norms.span(1, norm_bodies))?;
                             reduction.encode_precond_selected(encoder, factor, inverse_diagonal,
                                 residual_h, preconditioned, arithmetic)?;
                             terms.encode_fill(encoder, residual_h, preconditioned, dim)?;
@@ -7771,27 +8178,26 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                             Ok(())
                         }
                     })?;
-                    rigid.group_norm.download(device)?;
-                    let host = rigid.group_norm.host();
-                    rigid.group_current[0] = if body_base > 0 { host[0] } else { 0.0 };
-                    rigid.group_current[1..].copy_from_slice(&host[1..1 + bodies]);
+                    norms.download(device)?;
+                    let host = norms.host();
+                    rigid.group_current[0] = if norm_rows > 0 { host[0] } else { 0.0 };
+                    rigid.group_current[1..norm_count].copy_from_slice(&host[1..norm_count]);
                 } else {
-                    unsafe {
-                        group_l1_device(device,rigid.r.handle(),&mut rigid.group_norm,
-                            &work.fold,body_base,bodies,&mut rigid.group_current)
-                    }?;
+                    measure_reduced_l1!(rigid.r.handle(), group_current);
                 }
             }
-            let mut residual = super::pdrd::worst_relative_residual(
-                &rigid.group_current,
-                &rigid.group_initial,
-                err0,
-            );
+            let mut residual = if global_l1 && (group_debug || scalar_debug.is_some()) {
+                measure_observer_groups!(rigid.r.handle(), group_current);
+                super::pdrd::worst_relative_residual(
+                    &rigid.group_current, &rigid.group_initial, observer_err0)
+            } else {
+                relative_l1!(group_current, err0)
+            };
             if residual < tolerance {
                 release_product_graph!();
                 let recursive_residual = residual;
                 residual = verify_true_residual!(iteration,recursive_residual);
-                if residual < tolerance {
+                if accept_candidate(iteration, recursive_residual, residual) {
                     finish!(Outcome::Converged, iteration, residual);
                 }
                 if iteration >= 1 && animation_decision!() {finish!(Outcome::AcceptedAnimation,iteration,residual);}
@@ -7816,16 +8222,20 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                     continue;
                 }
             } else if arithmetic_active && !residual.is_finite() {
-                downgrade_and_restart!("recursive_residual", iteration, residual);
+                downgrade_and_restart!("recursive_residual", iteration, Some(residual));
                 continue;
             } else if arithmetic_active && iteration >= arithmetic_limit && iteration < max_iterations {
-                downgrade_and_restart!("reserved_fp32_budget", iteration, residual);
+                downgrade_and_restart!("reserved_fp32_budget", iteration, Some(residual));
                 continue;
             }
             if iteration >= max_iterations || !residual.is_finite() {
                 if group_debug {eprintln!("PPF_BODY_GROUP_CAP solve={} iteration={} residual={:.9e}",scalar_debug_id.unwrap(),iteration,residual);return Err(Fault::Platform{call:"body group diagnostic",detail:"cap; intentional no-commit".into()}.into());}
                 if let Some(debug)=scalar_debug.as_ref(){debug.receipt(iteration,residual,f32::NAN,"cap");return Err(Fault::Platform{call:"scalar64 diagnostic",detail:"cap; intentional no-commit".into()}.into());}
                 if let Some(dir) = failure_capture_dir.as_deref() {
+                    let group_observation = if global_l1 {
+                        group_l1_device(device, rigid.r.handle(), &mut rigid.group_norm, &work.fold,
+                            body_base, bodies, &mut rigid.group_current).err()
+                    } else { None };
                     let frozen = match rigid_failure_frozen_system(device, op, reduction, factor,
                         inverse_diagonal, failure_handles, &rigid.zero, b, joints, roots) {
                         Ok(value) => value,
@@ -7837,8 +8247,11 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
                         "outcome":"MaxIterations","iteration":iteration,"max_iterations":max_iterations,
                         "relative_residual_f32":residual,"relative_residual_bits":residual.to_bits(),
                         "tolerance_f32":tolerance,"err0_f32":err0,"err0_bits":err0.to_bits(),
+                        "norm":norm_mode,
+                        "diagnostic_group_err0_f32":observer_err0,
                         "group_initial_f32":rigid_failure_values(&rigid.group_initial),
-                        "group_current_f32":rigid_failure_values(&rigid.group_current),
+                        "group_current_f32":group_observation.is_none().then(|| rigid_failure_values(&rigid.group_current)),
+                        "group_observation_error":group_observation.map(|error| error.to_string()),
                         "previous_beta_f32":failure_previous_beta,
                         "previous_beta_bits":failure_previous_beta.map(f32::to_bits),
                         "physical_start_s":joints.start_time_s,"sample_time_s":joints.sample_time_s,"dt_s":joints.dt,
@@ -7855,8 +8268,8 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             }
 
             let (rz_next, cross) = if coalesce_mixed && grouped_soft.is_none() {
-                let host = rigid.group_norm.host();
-                (host[1 + bodies], arithmetic_active.then(|| host[2 + bodies]))
+                let host = norm_buffer!().host();
+                (host[norm_count], arithmetic_active.then(|| host[norm_count + 1]))
             } else {
                 let packet_root = roots.filter(|root| root.count != 0 && ordered_tail && terms.rows() != 0
                     && rigid.body_factor.is_some() && rigid.body_inverse.is_none()
@@ -7892,7 +8305,7 @@ let mut product=Buffer::<f32>::default();let mut residual=Buffer::<f32>::default
             // choose beta so (z_new + beta*p_old) is A-conjugate to p_old.
             let beta = if let Some(debug)=scalar_debug.as_mut(){let next=debug.dot(device,rigid.r.handle(),rigid.z.handle(),dim)?;let beta=(next/debug.rz) as f32;debug.rz=next;beta}else if let Some(cross) = cross { -cross / prp } else { rz_next / rz };
             if arithmetic_active && (!rz_next.is_finite() || rz_next <= 0.0 || !beta.is_finite()) {
-                downgrade_and_restart!("flexible_direction", iteration, residual);
+                downgrade_and_restart!("flexible_direction", iteration, Some(residual));
                 continue;
             }
             if failure_capture_dir.is_some() { failure_previous_beta = Some(beta); }

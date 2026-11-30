@@ -428,13 +428,13 @@ def _start_job(context, entries: list, *, _joint_owner=None) -> tuple[bool, str]
 
 
 def _tick_job(context, *, budget_ms: int = 40) -> bool:
-    from ...core.capture_origin import require_origin, sampling_cache_scope, sampling_targets
+    from ...core.capture_origin import require_origin, sampling_targets
     require_origin(_capture_job, context)
     from ...core.capture_origin import require_capture_ranges
     require_capture_ranges(context.scene, _capture_job["objects"])
     token = _capture_job.get("token")
-    with sampling_cache_scope(sampling_targets(_capture_job, _capture_job["objects"])):
-        more = _tick_sampling(context, budget_ms=budget_ms, token=token)
+    sampling_targets(_capture_job, _capture_job["objects"])
+    more = _tick_sampling(context, budget_ms=budget_ms, token=token)
     require_capture_ranges(context.scene, _capture_job["objects"])
     return more
 
@@ -462,11 +462,9 @@ def _tick_sampling(context, *, budget_ms: int = 40, token=None) -> bool:
         frame = entry["frame_start"] + entry["frames_done"]
         scene.frame_set(frame)
         require_capture_token(_capture_job, token)
-        # frame_set re-evaluates cache visibility F-curves, including those
-        # on dependency objects. Hide the whole batch again after that update,
-        # without muting or rewriting any author's animation channels.
         from ...core.capture_origin import sampling_cache_scope, sampling_targets
-        with sampling_cache_scope(sampling_targets(_capture_job, objects)):
+        sampling_targets(_capture_job, objects)
+        with sampling_cache_scope():
             depsgraph = context.evaluated_depsgraph_get()
             require_capture_token(_capture_job, token)
             ok, reason = _process_one_frame(context, depsgraph, entry, frame)

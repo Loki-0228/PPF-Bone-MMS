@@ -103,6 +103,8 @@ pub struct SceneParams {
     pub cg_max_iter: i32,
     pub cg_tol: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_pcg_acceptance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pcg_precision: Option<String>,
     pub include_face_mass: bool,
     pub disable_contact: bool,

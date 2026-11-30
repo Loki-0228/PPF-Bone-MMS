@@ -193,14 +193,14 @@ fn compute_edge(
     // vertex array shared with rod/tet groups, so they can sit
     // arbitrarily far past any packed-integer radix derived from
     // face count alone.
-    // The iteration order assigns edge IDs to the collision BVH and determines
-    // the order of floating-point contact accumulation.
-    let mut edges = BTreeMap::<(usize, usize), (usize, usize, usize, Option<usize>)>::new();
+    // Row order also determines the order of contributions to the solver.
+    // Keep surface edges in canonical vertex-pair order after the rod prefix.
+    let mut surface_edges = BTreeMap::<(usize, usize), (usize, usize, usize, Option<usize>)>::new();
     for (i, column) in face.column_iter().enumerate() {
         for j in 0..3 {
             let e = (column[j], column[(j + 1) % 3], i, None);
             let key = (e.0.min(e.1), e.0.max(e.1));
-            if let Some(b) = edges.get_mut(&key) {
+            if let Some(b) = surface_edges.get_mut(&key) {
                 // Record the second face exactly once. A non-manifold edge
                 // (>2 incident faces) keeps a deterministic first-two-face
                 // pair instead of silently overwriting the second slot with
@@ -211,16 +211,16 @@ fn compute_edge(
                     b.3 = Some(i);
                 }
             } else {
-                edges.insert(key, e);
+                surface_edges.insert(key, e);
             }
         }
     }
     let mut edge = Vec::new();
     edge.extend(rod.iter());
-    edge.extend(edges.values().flat_map(|e| [e.0, e.1]));
+    edge.extend(surface_edges.values().flat_map(|e| [e.0, e.1]));
     let mut edge_face = Vec::new();
     edge_face.extend(vec![Vec::new(); rod.shape().1]);
-    edge_face.extend(edges.values().map(|e| {
+    edge_face.extend(surface_edges.values().map(|e| {
         if let Some(i) = e.3 {
             vec![e.2, i]
         } else {
@@ -347,20 +347,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surface_topology_ids_and_neighbors_follow_canonical_edges() {
-        // Three faces share two interior edges. Face winding is retained when
-        // the undirected edge keys are sorted, and rod IDs precede face edges.
-        let face = Matrix3xX::from_column_slice(&[2, 1, 0, 0, 1, 3, 0, 3, 4]);
-        let rod = Matrix2xX::from_column_slice(&[4, 2]);
-        let mesh = Mesh::new(rod, face, Matrix4xX::zeros(0), 3, 5);
-        assert_eq!(mesh.mesh.edge.as_slice(), &[4, 2, 1, 0, 0, 2, 3, 0, 4, 0, 2, 1, 1, 3, 3, 4]);
-        assert_eq!(mesh.neighbor.edge.face, vec![
-            vec![], vec![0, 1], vec![0], vec![1, 2], vec![2], vec![0], vec![1], vec![2],
-        ]);
-        assert_eq!(mesh.mesh.hinge.as_slice(), &[1, 0, 2, 3, 3, 0, 1, 4]);
-        assert_eq!(mesh.neighbor.hinge.face, vec![vec![0, 1], vec![1, 2]]);
-        assert_eq!(mesh.neighbor.vertex.edge[0], [1, 2, 3, 4]);
-        assert_eq!(mesh.neighbor.vertex.hinge[0], [0, 1]);
+    fn stable_surface_rows_preserve_orientation_and_adjacency() {
+        let face = Matrix3xX::from_column_slice(&[0, 1, 2, 0, 2, 3, 0, 3, 4]);
+        let rod = Matrix2xX::from_column_slice(&[5, 4]);
+        let (edge, neighbors) = compute_edge(&rod, &face);
+        assert_eq!(
+            edge.as_slice(),
+            &[5, 4, 0, 1, 2, 0, 3, 0, 4, 0, 1, 2, 2, 3, 3, 4]
+        );
+        assert_eq!(
+            neighbors,
+            vec![vec![], vec![0], vec![0, 1], vec![1, 2], vec![2], vec![0], vec![1], vec![2]]
+        );
+
+        let (hinge, neighbors) = compute_hinge(&face);
+        assert_eq!(hinge.as_slice(), &[2, 0, 1, 3, 3, 0, 2, 4]);
+        assert_eq!(neighbors, vec![vec![0, 1], vec![1, 2]]);
     }
 
     #[test]

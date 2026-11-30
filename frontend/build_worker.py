@@ -598,52 +598,54 @@ def main(argv: list[str]) -> int:
         # clean if the frontend package fails to import.
         from frontend import _debug_runtime_
         from frontend import _r14_product_adapter as r14
-        product = r14.activated_profile()
-        if product is None:
-            _debug_runtime_.install_debug_patches()
-        # Product deployment can use PPF_CTS_DATA_ROOT without enabling rig
-        # monkeypatches that skip hardware checks or replace app constructors.
+        from frontend._r14_product_profile import build_probe_session
+        with build_probe_session(root):
+            product = r14.activated_profile()
+            if product is None:
+                _debug_runtime_.install_debug_patches()
+            # Product deployment can use PPF_CTS_DATA_ROOT without enabling rig
+            # monkeypatches that skip hardware checks or replace app constructors.
 
-        # Imported lazily so ``ERROR`` can still be reported if the
-        # frontend package or its dependencies fail to import.
-        from frontend import BlenderApp
+            # Imported lazily so ``ERROR`` can still be reported if the
+            # frontend package or its dependencies fail to import.
+            from frontend import BlenderApp
 
-        from frontend._build_contract_ import freeze_build_contract, product_selected
-        # Ordinary scenes retain the official no-contract route. Invalid explicit
-        # selections still raise, and real extensions are admitted at decode.
-        build_contract = freeze_build_contract(product) if product is not None or product_selected() else None
-        app = BlenderApp(name, progress_callback=_progress, build_contract=build_contract)
-        # ppf-cts-server stores `data.pickle` and `param.pickle` under
-        # the path the addon supplied (its remote `current_directory`
-        # plus the project name) and passes that path back as `root`.
-        # When that differs from the canonical `<data_dirpath>/<name>`
-        # BlenderApp computed for itself, override `BlenderApp._root`
-        # so the build worker reads from the same location the addon
-        # wrote to. Skip when the test rig already steered us via
-        # `PPF_CTS_DATA_ROOT`.
-        if (product is not None or not os.environ.get("PPF_CTS_DATA_ROOT")) and root != app._root:
-            app._data_dirpath = os.path.dirname(root)
-            app._root = root
-            cache_root = os.path.join(root, ".cash")
-            os.makedirs(cache_root, exist_ok=True)
-            if hasattr(app, "_mesh_manager"):
-                # `set_cache_dir` redirects BOTH `MeshManager._cache_dir`
-                # and its `CreateManager._cache_dir`. The tetra cache path
-                # is derived through `create.tri(...)` off the latter, so
-                # updating only `MeshManager._cache_dir` left the per-project
-                # tet cache pointed at the canonical path
-                # `BlenderApp.__init__` computed via `blender_app_paths`,
-                # while the upload pickles lived next to the project root.
-                # On a fresh project name (or after the canonical cache was
-                # lost), every build re-ran fTetWild from scratch and that's
-                # intrinsically non-deterministic across runs. Two builds of
-                # the same SOLID mesh produced different tet hulls (~1% size
-                # difference); for a SHELL tucked inside the SOLID's
-                # contact-gap zone, that difference flipped the kite
-                # between "free" and "in contact" and the user saw the
-                # kite locally wrinkle "for no reason."
-                app._mesh_manager.set_cache_dir(cache_root)
-        app.populate().make(preserve_output=preserve_output)
+            from frontend._build_contract_ import freeze_build_contract, product_selected
+            # Ordinary scenes retain the official no-contract route. Invalid explicit
+            # selections still raise, and real extensions are admitted at decode.
+            build_contract = freeze_build_contract(product) if product is not None or product_selected() else None
+            app = BlenderApp(name, progress_callback=_progress, build_contract=build_contract)
+            # ppf-cts-server stores `data.pickle` and `param.pickle` under
+            # the path the addon supplied (its remote `current_directory`
+            # plus the project name) and passes that path back as `root`.
+            # When that differs from the canonical `<data_dirpath>/<name>`
+            # BlenderApp computed for itself, override `BlenderApp._root`
+            # so the build worker reads from the same location the addon
+            # wrote to. Skip when the test rig already steered us via
+            # `PPF_CTS_DATA_ROOT`.
+            if (product is not None or not os.environ.get("PPF_CTS_DATA_ROOT")) and root != app._root:
+                app._data_dirpath = os.path.dirname(root)
+                app._root = root
+                cache_root = os.path.join(root, ".cash")
+                os.makedirs(cache_root, exist_ok=True)
+                if hasattr(app, "_mesh_manager"):
+                    # `set_cache_dir` redirects BOTH `MeshManager._cache_dir`
+                    # and its `CreateManager._cache_dir`. The tetra cache path
+                    # is derived through `create.tri(...)` off the latter, so
+                    # updating only `MeshManager._cache_dir` left the per-project
+                    # tet cache pointed at the canonical path
+                    # `BlenderApp.__init__` computed via `blender_app_paths`,
+                    # while the upload pickles lived next to the project root.
+                    # On a fresh project name (or after the canonical cache was
+                    # lost), every build re-ran fTetWild from scratch and that's
+                    # intrinsically non-deterministic across runs. Two builds of
+                    # the same SOLID mesh produced different tet hulls (~1% size
+                    # difference); for a SHELL tucked inside the SOLID's
+                    # contact-gap zone, that difference flipped the kite
+                    # between "free" and "in contact" and the user saw the
+                    # kite locally wrinkle "for no reason."
+                    app._mesh_manager.set_cache_dir(cache_root)
+            app.populate().make(preserve_output=preserve_output, _fresh_remote_build=True)
         # Forward static build metadata the response builder needs to
         # publish solver progress (frame / total_frames). Pulled from
         # the FixedSession's resolved param set so static + dyn merges

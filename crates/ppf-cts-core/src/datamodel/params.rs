@@ -241,6 +241,8 @@ pub fn app_param() -> ParamHolder {
         "PCG solver is regarded as diverged if this is exceeded."));
     m.insert("cg-tol".into(), entry(1e-3f64, "Relative Tolerance for PCG",
         "Relative tolerance for PCG solver termination."));
+    m.insert("mesh-pcg-acceptance".into(), entry("", "Mesh PCG Convergence",
+        "For ordinary meshes: recursive uses the upstream residual test; strict requires the recomputed residual to pass."));
     m.insert("pcg-precision".into(), entry("fp32", "PCG Precision",
         "FP32 by default, or mixed-fp16-nodal-v1 for supported CUDA Block Jacobi."));
     m.insert("ccd-eps".into(), entry(1e-7f64, "ACCD Epsilon",

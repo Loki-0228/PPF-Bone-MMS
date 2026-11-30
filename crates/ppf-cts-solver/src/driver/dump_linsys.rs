@@ -158,6 +158,7 @@ pub fn maybe_dump<D: Device>(
         xw.write_all(&v.to_le_bytes()).expect("write");
     }
     xw.flush().expect("flush");
+    super::log::flush();
     eprintln!("[dump_linsys] wrote {path}: nrow={n} n_offdiag={n_off} (solve #{solve})");
     std::process::exit(0);
 }

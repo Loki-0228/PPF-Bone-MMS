@@ -1408,7 +1408,10 @@ pub fn group_l1(reduced: &[f32], body_base: usize, bodies: usize, out: &mut [f32
     }
 }
 
-/// The WORST group's relative residual.
+/// The worst relative residual across the historical DOF groups.
+///
+/// Native Newton passes a single entry containing the global L1 fold, so
+/// the same relative-residual rule uses its whole projected seed scale.
 ///
 /// A group whose seeded initial residual is exactly zero has no scale of its
 /// own: it starts solved and can only pick up residual through coupling to

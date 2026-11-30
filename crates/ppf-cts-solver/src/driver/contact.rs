@@ -404,6 +404,7 @@ pub struct Contact {
     /// Device-resident for the reason above: the scan walks them by handle.
     scan_edge_query: ppf_cts_compute::Buffer<Aabb>,
     scan_vertex_query: ppf_cts_compute::Buffer<Aabb>,
+    pub(super) zero_offset_scan: Option<intersection::ZeroOffsetProof>,
     /// Centroid scratch for the per-step tree rebuild.
     cx: ReadbackBuffer<f32>,
     cy: ReadbackBuffer<f32>,
@@ -563,6 +564,8 @@ impl Contact {
             point_query_probe: ContactQueryProbe::default(),
             scan_edge_query: ppf_cts_compute::Buffer::none(),
             scan_vertex_query: ppf_cts_compute::Buffer::none(),
+            zero_offset_scan: (std::env::var_os("PPF_INTERSECTION_SKIP_ZERO_OFFSET").map_or(cfg!(cuda_backend), |value| value == "1"))
+                .then(|| intersection::ZeroOffsetProof::from_scene(data)),
             cx: ReadbackBuffer::default(),
             cy: ReadbackBuffer::default(),
             cz: ReadbackBuffer::default(),
@@ -2224,6 +2227,7 @@ impl Contact {
         windows: Windows,
         allow_soft_static_fe: bool,
     ) -> FatalResult<Report> {
+        let (skip_edge_edge, skip_point_point) = self.zero_offset_scan_skips(device, data, mesh, positions, windows);
         let scene = intersection::Scene {
             vert: positions,
             accepted_vert: accepted_positions,
@@ -2267,7 +2271,7 @@ impl Contact {
                 }
             }
         }
-        if self.surface_vertices > 0 {
+        if self.surface_vertices > 0 && !skip_point_point {
             let count = self.surface_vertices;
             let vert = positions;
             let prop = mesh.vertex_prop;
@@ -2312,10 +2316,16 @@ impl Contact {
         let vertex_query = self.scan_vertex_query.handle();
         self.scan
             .scan_face_edge(device, &scene, &mut self.face_tree, edge_query)?;
-        self.scan
-            .scan_edge_edge(device, &scene, &mut self.edge_tree, edge_query)?;
-        self.scan
-            .scan_point_point(device, &scene, &mut self.vertex_tree, vertex_query)?;
+        if skip_edge_edge {
+            let _phase = super::phase::start("intersection.edge_edge.zero_offset_skip");
+        } else {
+            self.scan.scan_edge_edge(device, &scene, &mut self.edge_tree, edge_query)?;
+        }
+        if skip_point_point {
+            let _phase = super::phase::start("intersection.point_point.zero_offset_skip");
+        } else {
+            self.scan.scan_point_point(device, &scene, &mut self.vertex_tree, vertex_query)?;
+        }
         // A DYNAMIC EDGE THROUGH THE STATIC COLLISION MESH. The collider is a
         // rest-pose pool outside the solved namespace, so the pair is
         // inter-object by construction and the dynamic edge alone decides
@@ -2337,6 +2347,51 @@ impl Contact {
         }
         let report = self.scan.finish(device)?;
         Ok(report)
+    }
+
+    fn zero_offset_scan_skips<D: Device>(
+        &self,
+        device: &D,
+        data: &DataSet,
+        mesh: MeshRefs,
+        positions: ppf_cts_compute::Handle,
+        windows: Windows,
+    ) -> (bool, bool) {
+        use super::kernels::id;
+        let Some(proof) = self.zero_offset_scan.as_ref() else { return (false, false); };
+        // These readers are redundant only over the original staged topology
+        // and material extents. Keep the original entry points on unknown
+        // layouts, missing kernels, or an active start-link table.
+        if self.vertices.checked_mul(3) != Some(positions.size as usize)
+            || mesh.vertex_prop.size != data.prop.vertex.size
+            || mesh.start_link.present != 0
+            || mesh.start_link.index.is_none() || mesh.start_link.offset.is_none()
+        {
+            return (false, false);
+        }
+        let tree_ready = |tree: &Tree, count| {
+            generated_ccd_tree_layout(tree, count)
+                && tree.level_offset.last().copied() == Some(tree.node_count)
+                && tree.level_offset.len() <= lbvh::max_query_depth() as usize + 1
+        };
+        let skip_edge_edge = proof.edges()
+            && self.edges.checked_mul(2) == Some(mesh.edge.size as usize)
+            && mesh.edge_prop.size == data.prop.edge.size
+            && mesh.edge_param.size == data.param_arrays.edge.size
+            && tree_ready(&self.edge_tree, self.edges)
+            && !device.missing().contains(&id::INTERSECT_SCAN_EDGE_EDGE);
+        let vertex_query = if windows.vertex.is_some() {
+            id::AABB_VERTEX_SCAN_QUERY_MASKED
+        } else {
+            id::AABB_VERTEX_SCAN_QUERY
+        };
+        let skip_point_point = proof.points()
+            && mesh.vertex_param.size == data.param_arrays.vertex.size
+            && windows.vertex.is_none_or(|mask| !mask.is_none() && mask.size as usize == self.surface_vertices)
+            && tree_ready(&self.vertex_tree, self.surface_vertices)
+            && !device.missing().contains(&vertex_query)
+            && !device.missing().contains(&id::INTERSECT_SCAN_POINT_POINT);
+        (skip_edge_edge, skip_point_point)
     }
 
 }
@@ -3697,6 +3752,53 @@ mod tests {
         data
     }
 
+    #[test]
+    fn zero_offset_scan_tracks_current_grain_params_and_failed_updates() {
+        use crate::driver::state::SolverState;
+
+        let data = scene_of_two_grains(0.001);
+        let mut device = host_device();
+        let mut state = SolverState::default();
+        unsafe {
+            state.allocate(&mut device, &data).unwrap();
+            let mesh = state.refs();
+            let pose = state.positions.handle();
+            let windows = Windows::default();
+            let mut contact = Contact::allocate(&mut device, &data).unwrap();
+            contact.zero_offset_scan = Some(intersection::ZeroOffsetProof::from_scene(&data));
+            contact.rebuild_trees(&mut device, &data, mesh, pose, windows).unwrap();
+            assert_eq!(contact.zero_offset_scan_skips(&device, &data, mesh, pose, windows), (false, true));
+            state.contact = Some(contact);
+
+            let scan = |state: &mut SolverState, device: &mut crate::driver::launch::HostDevice| {
+                let mesh = state.refs();
+                let contact = state.contact.as_mut().unwrap();
+                contact.refresh_leaves(device, &data, mesh, pose, pose, 1.0, windows).unwrap();
+                contact.check_intersection(device, &data, mesh, pose, pose, &[], &[], windows, false).unwrap()
+            };
+            assert!(scan(&mut state, &mut device).is_clean());
+
+            let initial = data.param_arrays.vertex.as_slice()[0];
+            let active = VertexParam { offset: 0.01, ..initial };
+            assert!(state.restage_material_params(&mut device, &[], &[active, active], &[], &[]).is_err());
+            let contact = state.contact.as_ref().unwrap();
+            assert_eq!(contact.zero_offset_scan_skips(&device, &data, mesh, pose, windows), (false, false));
+            assert!(scan(&mut state, &mut device).is_clean());
+
+            state.restage_material_params(&mut device, &[], &[active], &[], &[]).unwrap();
+            let report = scan(&mut state, &mut device);
+            assert_eq!(report.found, 1);
+            assert_eq!(report.records[0].itype, intersection::RECORD_POINT_POINT);
+            state.restage_material_params(&mut device, &[], &[], &[], &[]).unwrap();
+            assert_eq!(scan(&mut state, &mut device).found, 1, "an empty update keeps the live materials");
+
+            state.restage_material_params(&mut device, &[], &[initial], &[], &[]).unwrap();
+            let contact = state.contact.as_ref().unwrap();
+            assert_eq!(contact.zero_offset_scan_skips(&device, &data, mesh, pose, windows), (false, true));
+            assert!(scan(&mut state, &mut device).is_clean());
+        }
+    }
+
     /// Drive the two grains to `end_gap` and run the CCD line search.
     fn sweep_two_grains(gap: f32, end_gap: f32) -> f32 {
         let data = scene_of_two_grains(gap);
@@ -3946,6 +4048,48 @@ mod tests {
         data.fixed_index_table = CVecVec::from(&rows[..]);
         data.transpose_table = CVecVec::from(&transpose[..]);
         data
+    }
+
+    #[test]
+    fn zero_offset_scan_preserves_a_face_edge_crossing() {
+        use crate::cvec::CVec;
+        use crate::data::{EdgeParam, EdgeProp, Vec2u};
+        use crate::driver::state::{position_block, test_mesh_of};
+        use crate::driver::test_scene::position;
+
+        let mut data = scene_over_a_dynamic_face(0.5);
+        let mut vertices = data.vertex.curr.as_slice().to_vec();
+        vertices.push(position(0.0, -0.5, 0.0));
+        data.vertex.curr = CVec::from(vertices.as_slice());
+        data.vertex.prev = CVec::from(vertices.as_slice());
+        let vertex_prop = data.prop.vertex.as_slice()[0];
+        data.prop.vertex = CVec::from(&[vertex_prop; 5][..]);
+        data.surface_vert_count = 5;
+        data.mesh.mesh.edge = CVec::from(&[Vec2u::new(3, 4)][..]);
+        data.prop.edge = CVec::from(&[EdgeProp { mass: 1.0, ..Default::default() }][..]);
+        data.param_arrays.edge = CVec::from(&[EdgeParam { ghat: 0.01, ..Default::default() }][..]);
+        let xyz: Vec<f32> = vertices.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+
+        let mut device = host_device();
+        unsafe {
+            let mut contact = Contact::allocate(&mut device, &data).unwrap();
+            let test_mesh = test_mesh_of(&mut device, &data);
+            let mesh = test_mesh.refs();
+            let points = position_block(&mut device, &xyz, "test.zero_offset.positions");
+            let pose = points.handle();
+            let windows = Windows::default();
+            contact.rebuild_trees(&mut device, &data, mesh, pose, windows).unwrap();
+            contact.zero_offset_scan = None;
+            let ordinary = contact.check_intersection(&mut device, &data, mesh, pose, pose, &[], &[], windows, false).unwrap();
+            contact.zero_offset_scan = Some(intersection::ZeroOffsetProof::from_scene(&data));
+            assert_eq!(contact.zero_offset_scan_skips(&device, &data, mesh, pose, windows), (true, true));
+            let skipped = contact.check_intersection(&mut device, &data, mesh, pose, pose, &[], &[], windows, false).unwrap();
+            assert_eq!(ordinary.found, 1);
+            assert_eq!(skipped.found, ordinary.found);
+            assert_eq!(skipped.records[0].itype, intersection::RECORD_FACE_EDGE);
+            assert_eq!((skipped.records[0].elem0, skipped.records[0].elem1),
+                       (ordinary.records[0].elem0, ordinary.records[0].elem1));
+        }
     }
 
     /// Drive the free vertex from `height` to `end_height` over the triangle.

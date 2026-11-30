@@ -51,6 +51,7 @@ use super::scene::{Fatal, FatalResult};
 
 /// The analytic collider layer's per-run state.
 pub struct Analytic {
+    pub(super) normal_only_floor: bool,
     /// The device fold's levels; see [`super::reduce::DeviceFold`].
     fold: super::reduce::DeviceFold,
     /// How many analytic contacts each surface vertex carries.
@@ -154,6 +155,7 @@ impl Analytic {
             )));
         }
         Ok(Analytic {
+            normal_only_floor: false,
             fold: super::reduce::DeviceFold::default(),
             count: {
                 let mut buffer = Buffer::default();
@@ -281,7 +283,7 @@ impl Analytic {
             row_count: pattern.rows,
             disable_pin_dof_removal: u32::from((*param).disable_pin_dof_removal),
             constraint_tol: (*param).constraint_tol,
-            friction_mode: (*param).friction_mode as u32,
+            friction_mode: if self.normal_only_floor { crate::data::FrictionMode::Min } else { (*param).friction_mode } as u32,
             friction_eps: (*param).friction_eps,
             residual,
             dt: assembly_dt,

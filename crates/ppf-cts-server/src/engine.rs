@@ -243,7 +243,7 @@ impl ServerEngine {
 
     pub(crate) fn dispatch_project_upload(&self, name: &str, root: &str, event: Event) -> Vec<Effect> {
         let mut current = self.inner.state.write();
-        let context = if current.name == name && current.root == root {
+        let mut context = if current.name == name && current.root == root {
             current.clone()
         } else {
             let project_root = std::path::Path::new(root);
@@ -257,7 +257,21 @@ impl ServerEngine {
             Self::select_context(&mut context, name, root);
             context
         };
-        let (next, effects) = transition(context, event);
+        // The upload handler has committed the identity sidecars. Refresh even
+        // for the selected project so a transferred input with no identity
+        // clears the old value rather than retaining a stale in-memory hash.
+        let previous_data = context.data_hash.clone();
+        let previous_param = context.param_hash.clone();
+        context.data_hash = crate::upload::read_data_hash(root);
+        context.param_hash = crate::upload::read_param_hash(root);
+        let identity_changed = context.data_hash != previous_data || context.param_hash != previous_param;
+        let (mut next, effects) = transition(context, event);
+        if identity_changed && next.launch_pending {
+            next.launch_pending = false;
+            next.solver = ppf_cts_core::state::Solver::Idle;
+            next.requested_target_frame = None;
+            next.resume_from_frame = None;
+        }
         *current = next;
         effects
     }
@@ -335,6 +349,33 @@ mod tests {
     use super::*;
     use ppf_cts_core::events::Event;
     use ppf_cts_core::state::{Build, Data};
+
+    #[test]
+    fn upload_same_id_with_cleared_identity_retires_pending_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let engine = ServerEngine::new(EngineConfig::default());
+        engine.set_project_context("p", root);
+        {
+            let mut state = engine.inner.state.write();
+            state.upload_id = "same".into();
+            state.data_hash = "old".into();
+            state.launch_pending = true;
+            state.solver = ppf_cts_core::state::Solver::Running;
+            state.requested_target_frame = Some(12);
+            state.resume_from_frame = Some(3);
+        }
+        engine.dispatch_project_upload("p", root, Event::UploadLanded {
+            upload_id: "same".into(), data_hash: String::new(), param_hash: String::new(),
+            has_data: true, has_param: true,
+        });
+        let state = engine.state();
+        assert_eq!(state.data_hash, "");
+        assert!(!state.launch_pending);
+        assert_eq!(state.solver, ppf_cts_core::state::Solver::Idle);
+        assert_eq!(state.requested_target_frame, None);
+        assert_eq!(state.resume_from_frame, None);
+    }
 
     #[test]
     fn dispatch_advances_state_and_emits_effects() {

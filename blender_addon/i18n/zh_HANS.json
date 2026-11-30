@@ -1,11 +1,4 @@
 {
-  "Waiting for solver mode capability from the current connection": "正在等待当前连接确认求解器动画模式支持情况",
-  "Animation Mode": "动画模式",
-  "Strict Mode": "严格模式",
-  "Current solver does not support Animation Mode": "当前求解器不支持动画模式",
-  "Current session mode: {mode}": "当前会话模式：{mode}",
-  "Transfer again to change the session mode": "重新传输后应用模式更改",
-  "Try fewer substeps in dense contact. Chain, cloth and collision motion may change": "在密集接触时尝试减少子步。同一帧的链尾、布面和碰撞后的运动可能变化",
   "Clear Bone Capture": "清除骨骼捕获",
   "Bone capture requires Object or Pose Mode and an idle solver": "采样骨骼动作需要物体或姿态模式，且求解器必须空闲",
   "Bone motion source changed during capture; start capture again": "捕获期间骨骼动作源已变化，请重新捕获",

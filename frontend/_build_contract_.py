@@ -298,7 +298,10 @@ def validate_requests(contract, param_data):
 def validate_fixed(contract, fixed):
     if getattr(fixed, '_pmx_joints_payload', None) is not None:
         from ._pmx_joints_ import capability as pmx_capability
-        pmx_capability(contract)
+        snapshot = getattr(fixed, '_pmx_capability_snapshot', None)
+        key = (str(contract.exe_path), contract.exe_sha256)
+        if snapshot is None or snapshot[0] != key:
+            fixed._pmx_capability_snapshot = (key, pmx_capability(contract))
     if getattr(fixed, '_cross_links_payload', None) is not None:
         from ._cross_links_ import capability
         capability(contract, directional=any('tension_enabled' in row for row in fixed._cross_links_payload['links']))

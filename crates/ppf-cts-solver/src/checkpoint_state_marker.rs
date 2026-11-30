@@ -6,7 +6,19 @@ use flate2::{Compression,GzBuilder};
 use flate2::bufread::GzDecoder;
 
 pub const MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_V1";
+const RECURSIVE_MESH_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_MESH_RECURSIVE_V1";
+const PLANE_RECURSIVE_MESH_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_PLANE_MESH_RECURSIVE_V1";
 const OUR_PREFIX: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED";
+// Keep the State and runtime history payload formats unchanged. Older readers
+// reject these comments rather than silently resuming with a legacy PCG test.
+const NATIVE_PCG_STATE_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_NATIVE_PCG_UNBOUND_V1";
+const NATIVE_PCG_HISTORY_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_NATIVE_PCG_V1";
+const NATIVE_PCG_SAND_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_SAND_NATIVE_PCG_V1";
+const NATIVE_PCG_PLANE_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_PLANE_NATIVE_PCG_V1";
+const GLOBAL_STATE_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_NATIVE_PCG_UNBOUND_V2";
+const GLOBAL_HISTORY_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_NATIVE_PCG_V2";
+const GLOBAL_SAND_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_SAND_NATIVE_PCG_V2";
+const GLOBAL_PLANE_MARKER: &[u8] = b"PPF_RUNTIME_HISTORY_REQUIRED_PLANE_NATIVE_PCG_V2";
 const PLASTIC_MARKER: &[u8] = b"PPF_PLASTIC_BOUND_V1";
 const PLASTIC_MAGIC: &[u8] = b"PPFPLS01";
 // No new hard State-size policy: the existing loader is unbounded.
@@ -18,9 +30,25 @@ pub enum HistoryRequirement {
     LegacyUnmarkedAmbiguous,
     RequiredV1,
     RequiredSandV1,
+    RequiredPlaneV1,
+    RequiredRecursiveMeshV1,
+    RequiredPlaneRecursiveMeshV1,
+}
+impl HistoryRequirement {
+    pub(crate) fn uses_recursive_mesh(self) -> bool {
+        matches!(self, Self::RequiredRecursiveMeshV1 | Self::RequiredPlaneRecursiveMeshV1)
+    }
 }
 #[derive(Debug,PartialEq,Eq)]
-pub struct DecodedState { pub requirement: HistoryRequirement, pub payload: Vec<u8>, pub(crate) sand: Option<Vec<u8>>, pub(crate) plastic_binding: Option<Option<(u64,String)>> }
+pub struct DecodedState {
+    pub requirement: HistoryRequirement,
+    pub native_pcg: bool,
+    pub global_pcg: bool,
+    pub payload: Vec<u8>,
+    pub(crate) sand: Option<Vec<u8>>,
+    pub(crate) plane: Option<Vec<u8>>,
+    pub(crate) plastic_binding: Option<Option<(u64,String)>>,
+}
 
 /// Full gzip validation includes header, payload, CRC and length; never inspect
 /// a comment alone and call a corrupt/truncated state readable. Single member
@@ -36,12 +64,26 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool)->Result<Decod
     let mut decoder=GzDecoder::new(bytes);
     let comment=decoder.header().and_then(|h|h.comment()).map(|b|b.to_vec());
     let bound=comment.as_deref()==Some(PLASTIC_MARKER);
-    let requirement=match comment.as_deref(){
-        Some(c) if c==crate::checkpoint_sand::MARKER=>HistoryRequirement::RequiredSandV1,
-        Some(c) if c==MARKER=>HistoryRequirement::RequiredV1,
+    let global_pcg = matches!(comment.as_deref(), Some(c) if c == GLOBAL_STATE_MARKER || c == GLOBAL_HISTORY_MARKER || c == GLOBAL_SAND_MARKER || c == GLOBAL_PLANE_MARKER);
+    let (requirement, native_pcg)=match comment.as_deref(){
+        Some(c) if c==GLOBAL_STATE_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, true),
+        Some(c) if c==GLOBAL_HISTORY_MARKER => (HistoryRequirement::RequiredV1, true),
+        Some(c) if c==GLOBAL_SAND_MARKER => (HistoryRequirement::RequiredSandV1, true),
+        Some(c) if c==GLOBAL_PLANE_MARKER => (HistoryRequirement::RequiredPlaneV1, true),
+
+        // Unbound State needs no sidecar. The comment still records its PCG policy.
+        Some(c) if c==NATIVE_PCG_STATE_MARKER => (HistoryRequirement::LegacyUnmarkedAmbiguous, true),
+        Some(c) if c==NATIVE_PCG_HISTORY_MARKER => (HistoryRequirement::RequiredV1, true),
+        Some(c) if c==NATIVE_PCG_SAND_MARKER => (HistoryRequirement::RequiredSandV1, true),
+        Some(c) if c==NATIVE_PCG_PLANE_MARKER => (HistoryRequirement::RequiredPlaneV1, true),
+        Some(c) if c==crate::checkpoint_sand::MARKER=>(HistoryRequirement::RequiredSandV1, false),
+        Some(c) if c==crate::checkpoint_plane_friction::MARKER=>(HistoryRequirement::RequiredPlaneV1, false),
+        Some(c) if c==RECURSIVE_MESH_MARKER=>(HistoryRequirement::RequiredRecursiveMeshV1, false),
+        Some(c) if c==PLANE_RECURSIVE_MESH_MARKER=>(HistoryRequirement::RequiredPlaneRecursiveMeshV1, false),
+        Some(c) if c==MARKER=>(HistoryRequirement::RequiredV1, false),
         Some(c) if c.starts_with(b"PPF_PLASTIC_BOUND") && !bound=>return Err("CHECKPOINT_PLASTIC_INVALID: unsupported marker".into()),
         Some(c) if c.starts_with(OUR_PREFIX)=>return Err("CHECKPOINT_HISTORY_MARKER_UNSUPPORTED: unknown or malformed version".into()),
-        _=>HistoryRequirement::LegacyUnmarkedAmbiguous,
+        _=>(HistoryRequirement::LegacyUnmarkedAmbiguous, false),
     };
     let mut payload=Vec::new();
     decoder.by_ref().take(limit.checked_add(1).ok_or("CHECKPOINT_STATE_INVALID: bound overflow")?).read_to_end(&mut payload)
@@ -65,18 +107,35 @@ fn decode_member(bytes:&[u8],limit:u64,allow_plastic_binding:bool)->Result<Decod
     if payload.starts_with(PLASTIC_MAGIC) {
         return Err("CHECKPOINT_PLASTIC_INVALID: missing plastic marker".into());
     }
-    if requirement==HistoryRequirement::RequiredSandV1 {
-        if payload.len()<24 || &payload[..8]!=crate::checkpoint_sand::MAGIC {return Err("CHECKPOINT_SAND_INVALID: envelope magic".into());}
-        let state_len=u64::from_le_bytes(payload[8..16].try_into().unwrap());
-        let sand_len=u64::from_le_bytes(payload[16..24].try_into().unwrap());
-        let a=usize::try_from(state_len).map_err(|_|"CHECKPOINT_SAND_INVALID: state length")?;
-        let b=usize::try_from(sand_len).map_err(|_|"CHECKPOINT_SAND_INVALID: sand length")?;
-        let split=24usize.checked_add(a).ok_or("CHECKPOINT_SAND_INVALID: length overflow")?;
-        if b==0 || split.checked_add(b)!=Some(payload.len()) {return Err("CHECKPOINT_SAND_INVALID: envelope length".into());}
-        let sand=payload[split..].to_vec();return Ok(DecodedState{requirement,payload:payload[24..split].to_vec(),sand:Some(sand),plastic_binding:None});
+    let extension = match requirement {
+        HistoryRequirement::RequiredSandV1 => Some((crate::checkpoint_sand::MAGIC, "CHECKPOINT_SAND_INVALID")),
+        HistoryRequirement::RequiredPlaneV1 | HistoryRequirement::RequiredPlaneRecursiveMeshV1
+            => Some((crate::checkpoint_plane_friction::MAGIC, "CHECKPOINT_PLANE_FRICTION_INVALID")),
+        _ => None,
+    };
+    if let Some((magic, error)) = extension {
+        let (state, history) = split_extension(&payload, magic).ok_or_else(|| format!("{error}: invalid envelope or missing history block"))?;
+        let (sand, plane) = if requirement == HistoryRequirement::RequiredSandV1 {
+            (Some(history.to_vec()), None)
+        } else {
+            (None, Some(history.to_vec()))
+        };
+        return Ok(DecodedState { requirement, native_pcg, global_pcg, payload: state.to_vec(), sand, plane, plastic_binding:None });
     }
     if payload.starts_with(crate::checkpoint_sand::MAGIC) {return Err("CHECKPOINT_SAND_INVALID: missing sand marker".into());}
-    Ok(DecodedState{requirement,payload,sand:None,plastic_binding:None})
+    if payload.starts_with(crate::checkpoint_plane_friction::MAGIC) {return Err("CHECKPOINT_PLANE_FRICTION_INVALID: missing plane marker".into());}
+    Ok(DecodedState{requirement,native_pcg,global_pcg,payload,sand:None,plane:None,plastic_binding:None})
+}
+
+fn split_extension<'a>(payload: &'a [u8], magic: &[u8; 8]) -> Option<(&'a [u8], &'a [u8])> {
+    if payload.len() < 24 || !payload.starts_with(magic) {
+        return None;
+    }
+    let state_len = usize::try_from(u64::from_le_bytes(payload[8..16].try_into().ok()?)).ok()?;
+    let history_len = usize::try_from(u64::from_le_bytes(payload[16..24].try_into().ok()?)).ok()?;
+    let split = 24_usize.checked_add(state_len)?;
+    (state_len != 0 && history_len != 0 && split.checked_add(history_len)? == payload.len())
+        .then(|| (&payload[24..split], &payload[split..]))
 }
 
 pub(crate) fn bind_plastic(state:&[u8],plastic:Option<&[u8]>)->Result<Vec<u8>,String>{
@@ -110,22 +169,71 @@ pub fn require_validated_history(requirement:HistoryRequirement,validated_histor
 }
 
 pub fn encode_state<T:serde::Serialize>(state:&T,history_required:bool)->Result<Vec<u8>,String>{
+    encode_state_marker(state, history_required.then_some(MARKER))
+}
+
+pub(crate) fn encode_native_pcg_state<T: serde::Serialize>(state: &T, history_required: bool) -> Result<Vec<u8>, String> {
+    let marker = if history_required { NATIVE_PCG_HISTORY_MARKER } else { NATIVE_PCG_STATE_MARKER };
+    encode_state_marker(state, Some(marker))
+}
+
+pub(crate) fn encode_global_pcg_state<T: serde::Serialize>(state: &T, history_required: bool) -> Result<Vec<u8>, String> {
+    encode_state_marker(state, Some(if history_required { GLOBAL_HISTORY_MARKER } else { GLOBAL_STATE_MARKER }))
+}
+
+pub(crate) fn encode_recursive_mesh_state<T: serde::Serialize>(state: &T) -> Result<Vec<u8>, String> {
+    encode_state_marker(state, Some(RECURSIVE_MESH_MARKER))
+}
+
+fn encode_state_marker<T: serde::Serialize>(state: &T, marker: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let payload=bincode::serialize(state).map_err(|e|format!("CHECKPOINT_STATE_INVALID: {e}"))?;
-    let builder=if history_required {GzBuilder::new().comment(MARKER.to_vec())}else{GzBuilder::new()};
+    let builder=if let Some(marker)=marker {GzBuilder::new().comment(marker.to_vec())}else{GzBuilder::new()};
     let mut encoder=builder.write(Vec::new(),Compression::default());
     encoder.write_all(&payload).map_err(|e|e.to_string())?;
     encoder.finish().map_err(|e|e.to_string())
 }
 
-pub(crate) fn encode_sand_state<T:serde::Serialize>(state:&T,sand:&[u8])->Result<Vec<u8>,String>{
+pub(crate) fn encode_sand_state<T:serde::Serialize>(state:&T,sand:&[u8],native_pcg:bool)->Result<Vec<u8>,String>{
+    encode_sand_state_policy(state, sand, native_pcg, false)
+}
+
+pub(crate) fn encode_sand_state_policy<T:serde::Serialize>(state:&T,sand:&[u8],native_pcg:bool,global_pcg:bool)->Result<Vec<u8>,String>{
     if sand.is_empty(){return Err("CHECKPOINT_SAND_INVALID: empty grain block".into());}
     let body=bincode::serialize(state).map_err(|e|format!("CHECKPOINT_STATE_INVALID: {e}"))?;
     let size=24usize.checked_add(body.len()).and_then(|v|v.checked_add(sand.len())).ok_or("CHECKPOINT_SAND_INVALID: envelope overflow")?;
     let mut payload=Vec::with_capacity(size);payload.extend_from_slice(crate::checkpoint_sand::MAGIC);
     payload.extend_from_slice(&(body.len() as u64).to_le_bytes());payload.extend_from_slice(&(sand.len() as u64).to_le_bytes());
     payload.extend_from_slice(&body);payload.extend_from_slice(sand);
-    let mut encoder=GzBuilder::new().comment(crate::checkpoint_sand::MARKER.to_vec()).write(Vec::new(),Compression::default());
+    let marker = if global_pcg { GLOBAL_SAND_MARKER } else if native_pcg { NATIVE_PCG_SAND_MARKER } else { crate::checkpoint_sand::MARKER };
+    let mut encoder=GzBuilder::new().comment(marker.to_vec()).write(Vec::new(),Compression::default());
     encoder.write_all(&payload).map_err(|e|e.to_string())?;encoder.finish().map_err(|e|e.to_string())
+}
+
+pub(crate) fn encode_plane_state(state: &[u8], plane: &[u8], native_pcg: bool) -> Result<Vec<u8>, String> {
+    encode_plane_state_policy(state, plane, native_pcg, false)
+}
+
+pub(crate) fn encode_plane_state_policy(state: &[u8], plane: &[u8], native_pcg: bool, global_pcg: bool) -> Result<Vec<u8>, String> {
+    let marker = if global_pcg { GLOBAL_PLANE_MARKER } else if native_pcg { NATIVE_PCG_PLANE_MARKER } else { crate::checkpoint_plane_friction::MARKER };
+    encode_plane_state_marker(state, plane, marker)
+}
+
+pub(crate) fn encode_plane_recursive_mesh_state(state: &[u8], plane: &[u8]) -> Result<Vec<u8>, String> {
+    encode_plane_state_marker(state, plane, PLANE_RECURSIVE_MESH_MARKER)
+}
+
+fn encode_plane_state_marker(state: &[u8], plane: &[u8], marker: &[u8]) -> Result<Vec<u8>, String> {
+    if plane.is_empty() {
+        return Err("CHECKPOINT_PLANE_FRICTION_INVALID: empty history block".into());
+    }
+    let mut encoder = GzBuilder::new().comment(marker.to_vec()).write(Vec::new(), Compression::default());
+    encoder.write_all(crate::checkpoint_plane_friction::MAGIC)
+        .and_then(|_| encoder.write_all(&(state.len() as u64).to_le_bytes()))
+        .and_then(|_| encoder.write_all(&(plane.len() as u64).to_le_bytes()))
+        .and_then(|_| encoder.write_all(state))
+        .and_then(|_| encoder.write_all(plane))
+        .map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
 }
 
 /// Immutable same-frame selection, no writes. The caller MUST separately check
@@ -140,6 +248,14 @@ pub fn select_immutable_bytes<'a>(existing:Option<&'a [u8]>,candidate:&'a [u8])-
         Some(old_bytes)=>{
             let old=decode(old_bytes)?;
             let binding_ok=old.plastic_binding==new.plastic_binding || (old.plastic_binding.is_none() && new.plastic_binding==Some(None));
+            if old.native_pcg != new.native_pcg || old.global_pcg != new.global_pcg
+                || old.requirement.uses_recursive_mesh() != new.requirement.uses_recursive_mesh()
+            {
+                return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different mesh PCG policy".into());
+            }
+            if old.plane != new.plane {
+                return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different plane friction history".into());
+            }
             if !binding_ok || old.payload!=new.payload || ((old.sand.is_some() || new.sand.is_some()) && old.sand!=new.sand) {return Err("CHECKPOINT_IMMUTABLE_STATE_MISMATCH: same frame has different State, plastic binding or grain spin".into());}
             Ok(Cow::Borrowed(old_bytes))
         }
@@ -167,7 +283,7 @@ mod tests {
  #[test]fn plastic_binding_preserves_history_and_sand_and_cannot_be_stripped(){
   let raw=encode_state(&state(),false).unwrap();
   assert_eq!(bind_plastic(&raw,None).unwrap(),raw);
-  let sand=encode_sand_state(&state(),b"grain state").unwrap();
+  let sand=encode_sand_state(&state(),b"grain state",false).unwrap();
   for inner in [&raw,&sand] {
    let bytes=bind_plastic(inner,Some(b"frame 22")).unwrap();
    let decoded=decode(&bytes).unwrap();
@@ -190,16 +306,103 @@ mod tests {
   let bytes=encode_state(&state(),true).unwrap();let mut d=flate2::read::GzDecoder::new(bytes.as_slice());let mut raw=Vec::new();d.read_to_end(&mut raw).unwrap();let back:MiniState=bincode::deserialize(&raw).unwrap();assert_eq!(back,state());
  }
  #[test]fn embedded_sand_state_roundtrip_and_immutable_boundary(){
-  let s=state();let data=encode_sand_state(&s,b"accepted-grain").unwrap();let decoded=decode(&data).unwrap();
+  let s=state();let data=encode_sand_state(&s,b"accepted-grain",false).unwrap();let decoded=decode(&data).unwrap();
   assert_eq!(decoded.requirement,HistoryRequirement::RequiredSandV1);
   assert_eq!(decoded.payload,bincode::serialize(&s).unwrap());assert_eq!(decoded.sand.as_deref(),Some(b"accepted-grain".as_slice()));
   assert!(require_validated_history(decoded.requirement,false).is_err());
-  assert!(select_immutable_bytes(Some(&data),&encode_sand_state(&s,b"different-grain").unwrap()).is_err());
+  assert!(select_immutable_bytes(Some(&data),&encode_sand_state(&s,b"different-grain",false).unwrap()).is_err());
   assert!(select_immutable_bytes(Some(&encode_state(&s,true).unwrap()),&data).is_err());
   let mut stripped=Vec::new();stripped.extend_from_slice(crate::checkpoint_sand::MAGIC);stripped.extend_from_slice(&0u64.to_le_bytes());stripped.extend_from_slice(&1u64.to_le_bytes());stripped.push(0);
   assert!(decode(&gz(&stripped,None,0,Compression::default())).is_err());
   let mut malformed=stripped;malformed[16..24].copy_from_slice(&100u64.to_le_bytes());
   assert!(decode(&gz(&malformed,Some(crate::checkpoint_sand::MARKER),0,Compression::default())).is_err());
+ }
+ #[test]
+ fn plane_envelope_preserves_state_and_plastic_binding_and_rejects_stripping() {
+    use crate::checkpoint_plane_friction::{MAGIC, MARKER};
+    let state = bincode::serialize(&state()).unwrap();
+    let plane = encode_plane_state(&state, b"accepted plane history", false).unwrap();
+    let wrapped = bind_plastic(&plane, Some(b"plastic")).unwrap();
+    let decoded = decode(&wrapped).unwrap();
+    assert_eq!(decoded.requirement, HistoryRequirement::RequiredPlaneV1);
+    assert_eq!(decoded.payload, state);
+    assert_eq!(decoded.plane.as_deref(), Some(b"accepted plane history".as_slice()));
+    assert!(validate_plastic(&decoded.plastic_binding, Some(b"plastic"), true).is_ok());
+    assert!(require_validated_history(decoded.requirement, false).is_err());
+    assert!(decode(&gz(&state, Some(MARKER), 0, Compression::default())).is_err());
+    let unpacked = flate2::read::GzDecoder::new(plane.as_slice()).bytes()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert!(unpacked.starts_with(MAGIC));
+    assert!(decode(&gz(&unpacked, None, 0, Compression::default())).is_err());
+    let different = encode_plane_state(&state, b"different plane history", false).unwrap();
+    assert!(select_immutable_bytes(Some(&plane), &different).is_err());
+ }
+ #[test]
+ fn native_pcg_preserves_envelope_requirements_and_immutable_policy() {
+    let state = state();
+    let payload = bincode::serialize(&state).unwrap();
+    let history = b"accepted extension history";
+    let cases = [
+        (encode_native_pcg_state(&state, false), encode_state(&state, false), HistoryRequirement::LegacyUnmarkedAmbiguous),
+        (encode_native_pcg_state(&state, true), encode_state(&state, true), HistoryRequirement::RequiredV1),
+        (encode_sand_state(&state, history, true), encode_sand_state(&state, history, false), HistoryRequirement::RequiredSandV1),
+        (encode_plane_state(&payload, history, true), encode_plane_state(&payload, history, false), HistoryRequirement::RequiredPlaneV1),
+    ];
+    for (native, legacy, requirement) in cases {
+        let native = native.unwrap();
+        let legacy = legacy.unwrap();
+        let decoded = decode(&native).unwrap();
+        let old = decode(&legacy).unwrap();
+        assert!(decoded.native_pcg);
+        assert!(!old.native_pcg);
+        assert_eq!(decoded.requirement, requirement);
+        assert_eq!(decoded.requirement, old.requirement);
+        assert_eq!(decoded.payload, payload);
+        assert_eq!(decoded.sand, old.sand);
+        assert_eq!(decoded.plane, old.plane);
+        assert!(select_immutable_bytes(Some(&legacy), &native).is_err());
+        assert!(select_immutable_bytes(Some(&native), &legacy).is_err());
+        assert_eq!(select_immutable_bytes(Some(&native), &native).unwrap().as_ref(), native.as_slice());
+        let plastic = bind_plastic(&native, Some(b"accepted plastic")).unwrap();
+        let wrapped = decode(&plastic).unwrap();
+        assert!(wrapped.native_pcg);
+        assert_eq!(wrapped.requirement, requirement);
+        assert_eq!(wrapped.payload, payload);
+        assert_eq!(wrapped.sand, decoded.sand);
+        assert_eq!(wrapped.plane, decoded.plane);
+        assert!(validate_plastic(&wrapped.plastic_binding, Some(b"accepted plastic"), true).is_ok());
+    }
+    let recursive = encode_recursive_mesh_state(&state).unwrap();
+    let recursive_decoded = decode(&recursive).unwrap();
+    assert!(!recursive_decoded.native_pcg);
+    assert!(recursive_decoded.requirement.uses_recursive_mesh());
+    assert!(select_immutable_bytes(Some(&recursive), &encode_native_pcg_state(&state, true).unwrap()).is_err());
+ }
+ #[test]
+ fn global_pcg_versions_round_trip_and_remain_immutable() {
+    let value = state();
+    let bytes = bincode::serialize(&value).unwrap();
+    let ext = b"history";
+    let pairs = [
+        (encode_native_pcg_state(&value, false).unwrap(), encode_global_pcg_state(&value, false).unwrap()),
+        (encode_native_pcg_state(&value, true).unwrap(), encode_global_pcg_state(&value, true).unwrap()),
+        (encode_sand_state(&value, ext, true).unwrap(), encode_sand_state_policy(&value, ext, true, true).unwrap()),
+        (encode_plane_state(&bytes, ext, true).unwrap(), encode_plane_state_policy(&bytes, ext, true, true).unwrap()),
+    ];
+    for (v1, v2) in pairs {
+        let old = decode(&v1).unwrap();
+        let new = decode(&v2).unwrap();
+        assert!(old.native_pcg && !old.global_pcg);
+        assert!(new.native_pcg && new.global_pcg);
+        assert_eq!(old.requirement, new.requirement);
+        assert_eq!(old.payload, new.payload);
+        assert_eq!(old.sand, new.sand);
+        assert_eq!(old.plane, new.plane);
+        assert!(select_immutable_bytes(Some(&v1), &v2).is_err());
+        assert!(select_immutable_bytes(Some(&v2), &v1).is_err());
+        let wrapped = bind_plastic(&v2, Some(b"plastic")).unwrap();
+        assert!(decode(&wrapped).unwrap().global_pcg);
+    }
  }
  #[test]fn marker_requires_validated_history(){
   assert!(require_validated_history(HistoryRequirement::RequiredV1,false).unwrap_err().starts_with("CHECKPOINT_HISTORY_REQUIRED"));assert!(require_validated_history(HistoryRequirement::RequiredV1,true).is_ok());

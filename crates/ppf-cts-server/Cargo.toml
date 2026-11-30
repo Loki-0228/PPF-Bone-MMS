@@ -21,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 ppf-cts-core = { path = "../ppf-cts-core" }
 ppf-cts-formats = { path = "../ppf-cts-formats" }
+toml = "0.8.19"
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

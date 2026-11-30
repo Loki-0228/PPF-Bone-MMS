@@ -10,6 +10,8 @@ class keeps the dynamic-parameter time cursor + dyn_param dict.
 """
 
 import copy
+import os
+import tomllib
 from typing import Any, Optional
 
 from . import _rust  # type: ignore[attr-defined]
@@ -96,6 +98,8 @@ class ParamManager:
                 )
         """
         _rust.scene_validate_param_key_no_underscore(key)
+        if key == "mesh-pcg-acceptance":
+            raise ValueError("Mesh PCG acceptance is selected by the solver")
         if value is None:
             value = True
         # `_param.set` itself raises on missing key, so no separate
@@ -115,6 +119,22 @@ class ParamManager:
         """
         self._param = self._default_param.copy()
         self._dyn_param = {}
+
+    def _preserve_legacy_mesh_policy(self, exported_session: Optional[str] = None):
+        key = "mesh-pcg-acceptance"
+        if key in self._param.key_list():
+            self.clear(key)
+        if exported_session is None:
+            return
+        try:
+            with open(os.path.join(exported_session, "param.toml"), "rb") as stream:
+                saved = tomllib.load(stream)["param"].get("mesh_pcg_acceptance")
+        except FileNotFoundError:
+            return
+        if saved is not None:
+            if saved not in ("strict", "recursive"):
+                raise ValueError("Invalid mesh PCG policy in the existing session")
+            self._param.set(key, saved)
 
     def clear(self, key: str) -> "ParamManager":
         """Reset a parameter to its default value and drop any dynamic entries for it.
@@ -165,6 +185,8 @@ class ParamManager:
                               .time(1.5).change([-x for x in g])
                               .time(2.0).change(g))
         """
+        if key == "mesh-pcg-acceptance":
+            raise ValueError("Mesh PCG acceptance is selected by the solver")
         _rust.scene_validate_param_key_exists(key in self._param.key_list(), key)
         scheduled = self._dyn_param.get(key)
         self._time = float(scheduled[-1][0]) if scheduled else 0.0
@@ -318,4 +340,5 @@ class ParamManager:
                 for key, value in session.param.items():
                     print(f"{key} = {value}")
         """
-        return self._param.items()
+        return {key: value for key, value in self._param.items()
+                if key != "mesh-pcg-acceptance"}.items()

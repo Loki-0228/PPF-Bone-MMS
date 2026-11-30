@@ -15,6 +15,8 @@ const MAX_BYTES:u64=256*1024*1024;
 // The legacy History and Snapshot layouts remain frozen for positional bincode.
 const V2_MAGIC: &[u8; 8] = b"PPFCHV2\0";
 const V3_MAGIC: &[u8; 8] = b"PPFCHV3\0";
+const INTERVAL_MAGIC: &[u8; 8] = b"PPFCHIV1";
+const RECURSIVE_MESH_MAGIC: &[u8; 8] = b"PPFCHMR1";
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TwistModeMetadata {
     pub fit_scheme: String,
@@ -39,7 +41,42 @@ impl HistoryV2 {
     }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum HistoryPayload { V1(History), V2(HistoryV2), V3(HistoryV3) }
+pub(crate) enum HistoryPayload {
+    V1(History), V2(HistoryV2), V3(HistoryV3), Interval(IntervalHistory), MeshRecursive(MeshRecursiveHistory),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MeshRecursiveHistory {
+    legacy: History,
+    pending: Option<crate::driver::adaptive_controller::PendingIntervals>,
+}
+
+impl MeshRecursiveHistory {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(pending) = &self.pending {
+            validate_intervals(&self.legacy, pending)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct IntervalHistory {
+    pub(crate) legacy: History,
+    pub(crate) pending: crate::driver::adaptive_controller::PendingIntervals,
+}
+
+impl IntervalHistory {
+    fn validate(&self) -> Result<(), String> {
+        validate_intervals(&self.legacy, &self.pending)
+    }
+}
+fn validate_intervals(legacy: &History, pending: &crate::driver::adaptive_controller::PendingIntervals) -> Result<(), String> {
+    if !legacy.adaptive_enabled || legacy.adaptive.ceiling != legacy.adaptive.authored {
+        return Err("CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: expected interval policy".into());
+    }
+    pending.validate(legacy.accepted_time, legacy.adaptive.authored)
+}
 /// V3 stores the material state itself; a V1/V2 twist cannot supply its bend path.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HistoryV3 {
@@ -66,7 +103,17 @@ impl HistoryV3 {
 }
 // V2 errors never fall back to V1.
 pub(crate) fn decode_payload(payload: &[u8]) -> Result<HistoryPayload, String> {
-    if let Some(data) = payload.strip_prefix(V3_MAGIC) {
+    if let Some(data) = payload.strip_prefix(RECURSIVE_MESH_MAGIC) {
+        let value: MeshRecursiveHistory = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_BYTES)
+            .reject_trailing_bytes().deserialize(data).map_err(|e| format!("CHECKPOINT_MESH_PCG_INVALID: {e}"))?;
+        value.validate()?;
+        Ok(HistoryPayload::MeshRecursive(value))
+    } else if let Some(data) = payload.strip_prefix(INTERVAL_MAGIC) {
+        let value: IntervalHistory = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_BYTES)
+            .reject_trailing_bytes().deserialize(data).map_err(|e| format!("CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: {e}"))?;
+        value.validate()?;
+        Ok(HistoryPayload::Interval(value))
+    } else if let Some(data) = payload.strip_prefix(V3_MAGIC) {
         let value: HistoryV3 = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_BYTES)
             .reject_trailing_bytes().deserialize(data).map_err(|e| format!("CHECKPOINT_HISTORY_INVALID: {e}"))?;
         if value.version!=3 || value.model!=crate::material_spin_history::MODEL || (value.rigid_material.is_none()&&value.fem_material.is_none()) || value.twist.as_ref().is_some_and(|t|t.version!=2||t.legacy!=value.legacy) {return Err("CHECKPOINT_MATERIAL_SPIN_INVALID: version, model or embedded history".into());}
@@ -114,6 +161,8 @@ pub(crate) fn read(output:&Path,frame:i32,required:bool)->Result<Option<History>
         None=>Ok(None), Some(HistoryPayload::V1(h))=>Ok(Some(h)),
         Some(HistoryPayload::V2(_))=>Err("CHECKPOINT_HISTORY_INVALID: V2 requires continuous history consumer".into()),
         Some(HistoryPayload::V3(_))=>Err("CHECKPOINT_HISTORY_INVALID: V3 requires material spin consumer".into()),
+        Some(HistoryPayload::Interval(_))=>Err("CHECKPOINT_HISTORY_INVALID: interval policy requires interval consumer".into()),
+        Some(HistoryPayload::MeshRecursive(_))=>Err("CHECKPOINT_MESH_PCG_INVALID: requires recursive policy consumer".into()),
     }
 }
 impl HistoryPayload {
@@ -122,13 +171,49 @@ impl HistoryPayload {
             (Self::V1(a),Self::V1(b)) => a.semantic_eq(b),
             (Self::V2(a),Self::V2(b)) => a.legacy.semantic_eq(&b.legacy) && a.version==b.version && a.twist==b.twist && a.mode==b.mode,
             (Self::V3(a),Self::V3(b)) => a.legacy.semantic_eq(&b.legacy) && a.version==b.version && a.model==b.model && a.rigid_material==b.rigid_material && a.fem_material==b.fem_material,
+            (Self::Interval(a),Self::Interval(b)) => a.legacy.semantic_eq(&b.legacy) && a.pending == b.pending,
+            (Self::MeshRecursive(a), Self::MeshRecursive(b)) => a.legacy.semantic_eq(&b.legacy) && a.pending == b.pending,
             _ => false,
         }
     }
-    pub(crate) fn legacy(&self)->&History { match self { Self::V1(h)=>h, Self::V2(h)=>&h.legacy, Self::V3(h)=>&h.legacy } }
+    pub(crate) fn legacy(&self)->&History { match self { Self::V1(h)=>h, Self::V2(h)=>&h.legacy, Self::V3(h)=>&h.legacy, Self::Interval(h)=>&h.legacy, Self::MeshRecursive(h)=>&h.legacy } }
+    pub(crate) fn with_recursive_mesh(self) -> Result<Self, String> {
+        let (legacy, pending) = match self {
+            Self::V1(legacy) => (legacy, None),
+            Self::Interval(h) => (h.legacy, Some(h.pending)),
+            _ => return Err("CHECKPOINT_MESH_PCG_INVALID: recursive mesh cannot carry joint history".into()),
+        };
+        Ok(Self::MeshRecursive(MeshRecursiveHistory { legacy, pending }))
+    }
+    pub(crate) fn pending_intervals(&self) -> Option<&crate::driver::adaptive_controller::PendingIntervals> {
+        match self {
+            Self::Interval(h) => Some(&h.pending),
+            Self::MeshRecursive(h) => h.pending.as_ref(),
+            _ => None,
+        }
+    }
+    pub(crate) fn uses_recursive_mesh(&self) -> bool {
+        matches!(self, Self::MeshRecursive(_))
+    }
     pub(crate) fn encode(&self)->Result<Vec<u8>,String> {
         let h=self.legacy();
-        let payload=match self { Self::V1(h)=>bincode::serialize(h).map_err(|e|format!("CHECKPOINT_HISTORY_INVALID: {e}"))?, Self::V2(h)=>h.encode_payload()?, Self::V3(h)=>h.encode_payload()? };
+        let payload=match self {
+            Self::V1(h)=>bincode::serialize(h).map_err(|e|format!("CHECKPOINT_HISTORY_INVALID: {e}"))?,
+            Self::V2(h)=>h.encode_payload()?,
+            Self::V3(h)=>h.encode_payload()?,
+            Self::Interval(h)=>{
+                h.validate()?;
+                let mut bytes = INTERVAL_MAGIC.to_vec();
+                bytes.extend(bincode::serialize(h).map_err(|e| format!("CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: {e}"))?);
+                bytes
+            },
+            Self::MeshRecursive(h) => {
+                h.validate()?;
+                let mut bytes = RECURSIVE_MESH_MAGIC.to_vec();
+                bytes.extend(bincode::serialize(h).map_err(|e| format!("CHECKPOINT_MESH_PCG_INVALID: {e}"))?);
+                bytes
+            }
+        };
         crate::checkpoint_commit::encode_history(h.frame,h.accepted_time,&payload)
     }
 }
@@ -145,6 +230,8 @@ impl HistoryPayload {
     pub(crate) fn restore_twist(&self, scene: &str, joints: &[String], principal: &[f64],
         explicit_migration: Option<TwistModeMetadata>, sealed_models: &[String], expected_selected: &[String]) -> Result<Option<(crate::continuous_twist::AcceptedTwist,TwistModeMetadata)>,String> {
         match self {
+            Self::Interval(_) => Err("CHECKPOINT_ADAPTIVE_INTERVAL_INVALID: interval history has no joint twist".into()),
+            Self::MeshRecursive(_) => Err("CHECKPOINT_MESH_PCG_INVALID: mesh history has no joint twist".into()),
             Self::V3(v) => {
                 if explicit_migration.is_some(){return Err("CHECKPOINT_TWIST_INVALID: cannot migrate V3".into());}
                 let t=v.twist.as_ref().ok_or("CHECKPOINT_TWIST_INVALID: V3 twist history missing")?;
@@ -210,7 +297,7 @@ impl History {
             return Err("CHECKPOINT_HISTORY_INVALID: State/parameter boundary mismatch".into());
         }
         if let Some(o)=owned {if self.scene_uuid!=o.scene_uuid||self.scene_inputs_sha256!=o.scene_inputs_sha256{return Err("CHECKPOINT_GENERATION_MISMATCH: sealed input differs".into());}}
-        if !self.adaptive_start_time.is_finite()||self.adaptive_start_time<0.||self.adaptive_start_time>self.accepted_time||self.adaptive_enabled!=crate::backend::adaptive_cg_retry_enabled(){return Err("CHECKPOINT_ADAPTIVE_INVALID: policy/sample clock differs".into());}
+        if !self.adaptive_start_time.is_finite()||self.adaptive_start_time<0.||self.adaptive_start_time>self.accepted_time{return Err("CHECKPOINT_ADAPTIVE_INVALID: sample clock differs".into());}
         self.adaptive.validate_checkpoint(authored_dt)?;
         let root=owned.filter(|o|!o.roots.is_empty()).map(|o|{
             let source=self.runtime.root.as_ref().map_or(0,|r|r.source_generation);
@@ -314,6 +401,8 @@ impl History {
             HistoryPayload::V1(v) => println!("CHECKPOINT_V1 frame={} time={} previous_dt={} sealed_frames={} fps={} scene={} filtered_links={} accepted={} adaptive={} restoring_present={} root_present={} fem_present={} running_rotation={:?}",v.frame,v.accepted_time,v.previous_dt,v.sealed_frames,v.fps,v.scene_uuid,v.filtered_links,v.joint_accepted,v.adaptive_enabled,v.runtime.restoring.is_some(),v.runtime.root.is_some(),v.runtime.fem.is_some(),v.runtime.running_rotation),
             HistoryPayload::V2(v) => println!("CHECKPOINT_ACTUAL frame={} time={} prior_known={} migration_time={:?} joints={:?} theta={:?} running_rotation={:?}",frame,v.legacy.accepted_time,v.twist.prior_turns_known,v.mode.migration_time,v.twist.joint_uuids,v.twist.theta,v.legacy.runtime.running_rotation),
             HistoryPayload::V3(v) => println!("CHECKPOINT_MATERIAL_SPIN frame={} time={} rigid={:?} fem={:?}",frame,v.legacy.accepted_time,v.rigid_material,v.fem_material),
+            HistoryPayload::Interval(v) => println!("CHECKPOINT_ADAPTIVE_INTERVAL frame={} time={} pending={:?}",frame,v.legacy.accepted_time,v.pending),
+            HistoryPayload::MeshRecursive(v) => println!("CHECKPOINT_MESH_PCG frame={} time={} policy=upstream_recursive pending={:?}",frame,v.legacy.accepted_time,v.pending),
         }
     }
     #[test] #[ignore = "mutates an explicitly supplied private test checkpoint"]

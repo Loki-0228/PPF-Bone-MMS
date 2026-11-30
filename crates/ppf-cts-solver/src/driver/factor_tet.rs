@@ -84,6 +84,9 @@ pub struct FactorTet {
     factor:Buffer<f32>,weight:Buffer<f32>,response:Buffer<f32>,
     adj_offset:Buffer<u32>,adj:Buffer<u32>,fault:ReadbackBuffer<u32>,
     dummy_scalar:Buffer<f32>,rows:u32,tets:u32,ready:bool,
+    assembled_requested: bool,
+    use_assembled: bool,
+    pub(super) retry_with_factor: bool,
 }
 impl FactorTet {
     pub unsafe fn initialize<D:Device>(&mut self,d:&mut D,data:&crate::data::DataSet,
@@ -93,6 +96,23 @@ impl FactorTet {
             return Err(refusal("factor cache index extent overflow"));
         }
         self.rows=rows as u32;self.tets=mesh.len() as u32;self.ready=false;
+        self.use_assembled = false;
+        self.retry_with_factor = false;
+        // Joints and FEM control programs can be installed after allocation,
+        // so allocate the regular factor buffers even when a trial is requested.
+        let trial_switch = match env!("PPF_BACKEND") {
+            "cpu" => Some("PPF_PRIVATE_MESH_CPU_ASSEMBLED"),
+            "cuda" => Some("PPF_PRIVATE_MESH_CUDA_ASSEMBLED"),
+            _ => None,
+        };
+        // Only the tetrahedral volume may contribute elastic elements.
+        // A tet's boundary faces participate in collision but do not count
+        // as shell elements. A separately authored rod also has its own model.
+        self.assembled_requested = data.shell_face_count == 0
+            && data.rod_count == 0
+            && trial_switch.is_some_and(|name| {
+                std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
+            });
         if mesh.is_empty(){return Ok(());}
         let mut per_row=vec![Vec::<u32>::new();rows];
         for (element,tet) in mesh.iter().enumerate() {for slot in 0..4 {
@@ -100,6 +120,8 @@ impl FactorTet {
             if v>=rows{return Err(refusal("factor tet vertex outside current full rows"));}
             per_row[v].push(4*element as u32+slot as u32);
         }}
+        // Exclude additional particles even when the scene has no shell or rod.
+        self.assembled_requested &= per_row.iter().all(|incident| !incident.is_empty());
         let mut offset=vec![0u32];let mut adj=Vec::with_capacity(4*mesh.len());
         for neighbors in per_row {adj.extend(neighbors);offset.push(adj.len() as u32);}
         self.adj_offset.size(d,offset.len(),AllocLabel("ftt.adj_offset"))?;
@@ -114,7 +136,19 @@ impl FactorTet {
         self.dummy_scalar.size(d,rows.max(1),AllocLabel("ftt.lift_scalar"))?;
         Ok(())
     }
-    pub fn active(&self)->bool {self.tets!=0}
+    pub fn select_mesh_assembly(&mut self, eligible: bool) {
+        let use_assembled = self.tets != 0 && self.assembled_requested && eligible;
+        if self.use_assembled != use_assembled {
+            self.use_assembled = use_assembled;
+            self.ready = false;
+            if use_assembled {
+                eprintln!("PPF_PRIVATE_MESH_ASSEMBLED backend={} tets={}", env!("PPF_BACKEND"), self.tets);
+            }
+        }
+    }
+    pub fn active(&self)->bool {self.tets!=0 && !self.use_assembled}
+    pub(super) fn uses_assembled(&self) -> bool { self.use_assembled }
+
     pub unsafe fn begin_tet<D:Device>(&mut self,d:&mut D,fixed:&mut FixedCsr<'_>)->FatalResult<()> {
         self.ready=false;
         if !self.active(){return Ok(());}

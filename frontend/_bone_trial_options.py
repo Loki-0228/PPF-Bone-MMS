@@ -1,7 +1,6 @@
 """Launch options for the Windows native CPU and CUDA solvers."""
 from pathlib import Path
 
-SESSION_SOLVER_MODE_VERSION = 1
 ANIMATION_SWITCH = "PPF_ANIMATION_BOUNDED_PROGRESS"
 
 def validate_preserved_mode(launcher_path, mode):
@@ -20,8 +19,14 @@ def validate_preserved_mode(launcher_path, mode):
         switch = '@set "' + ANIMATION_SWITCH + '='
         assignments = [line[len(switch):] for line in lines if line.startswith(switch)]
         previous = {('1"',): "animation", ('"',): "strict", (): "strict"}.get(tuple(assignments))
-        if "_r14_solver_launcher.py" in command:
-            check_legacy_r14_animation_resume(launcher_path.with_name("stdout.log"))
+        check_legacy_r14_animation_resume(launcher_path.with_name("stdout.log"))
+    assignments = [line[len('@set "' + ANIMATION_SWITCH + '='):] for line in lines
+                   if line.startswith('@set "' + ANIMATION_SWITCH + '=')]
+    if assignments and (len(assignments) != 1 or assignments[0] != '"'):
+        raise ValueError("UNSUPPORTED_SOLVER_MODE: transfer again and start a new run")
+    for tail in command.split("--sealed-solver-mode=")[1:]:
+        if not tail.split() or tail.split()[0].strip('"') != "strict":
+            raise ValueError("UNSUPPORTED_SOLVER_MODE: transfer again and start a new run")
     if previous != mode:
         raise ValueError("SOLVER_MODE_CHECKPOINT_MISMATCH: transfer again and start a new run to change Solver Mode")
 
@@ -57,10 +62,11 @@ def candidate_switches(backend, mode):
                      "CUDA_CONTACT_MERGE_REFIT"]
     else:
         raise ValueError(f"unknown backend {backend!r}")
-    if mode == "animation":
-        switches.append("ANIMATION_BOUNDED_PROGRESS")
-    elif mode != "strict":
-        raise ValueError(f"unknown mode {mode!r}")
+    if mode != "strict":
+        raise ValueError("Animation Mode is no longer supported; transfer again to start a new run")
+    if backend == "cuda":
+        switches.extend(("INTERSECTION_SKIP_ZERO_OFFSET", "BODY_FULL_SCRATCH_REUSE",
+                         "BODY_FULL_CAPTURE_SCRATCH_REUSE"))
     options = {"PPF_" + switch: "1" for switch in switches}
     if backend == "cpu":
         options["PPF_B31_CERTIFICATE_MODE"] = "off"
@@ -68,14 +74,12 @@ def candidate_switches(backend, mode):
     return options
 
 def configured(backend, mode="strict"):
-    if mode not in ("strict", "animation"):
-        raise ValueError(f"session solver_mode must be strict or animation, got {mode!r}")
+    if mode != "strict":
+        raise ValueError(f"animation solver_mode is no longer supported, got {mode!r}")
     if backend not in ("cpu", "cuda"):
-        if mode == "animation":
-            raise ValueError("Current solver product does not support Animation Mode")
         return mode, {}, [ANIMATION_SWITCH]
     enabled = candidate_switches(backend, mode)
-    managed = set(candidate_switches("cpu", "animation")) | set(candidate_switches("cuda", "animation"))
+    managed = {ANIMATION_SWITCH} | set(candidate_switches("cpu", "strict")) | set(candidate_switches("cuda", "strict"))
     return mode, enabled, sorted(managed - enabled.keys())
 
 
@@ -85,7 +89,7 @@ def solver_env(env, backend, mode="strict"):
         env.pop(name, None)
     env.update(enabled)
     if enabled:
-        print(f"[PPFbone3 trial] backend={backend} mode={mode} recipe=G-CPU+D2-CUDA", flush=True)
+        print(f"[PPF] backend={backend}", flush=True)
     return env
 
 
@@ -100,6 +104,6 @@ def configure_ordinary_batch(command_path, build_dir, mode="strict"):
     header.extend('@set "' + name + '="' for name in cleared)
     header.extend('@set "' + name + '=' + value + '"' for name, value in enabled.items())
     if enabled:
-        header.append(f"@echo [PPFbone3 trial] backend={backend} mode={mode} recipe=G-CPU+D2-CUDA")
+        header.append(f"@echo [PPF] backend={backend}")
     path = Path(command_path)
     path.write_bytes(("\r\n".join(header) + "\r\n").encode("ascii") + path.read_bytes())

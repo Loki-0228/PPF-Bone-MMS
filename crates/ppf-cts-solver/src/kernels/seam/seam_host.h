@@ -548,6 +548,130 @@ inline bool is_lane_writer(unsigned lane, unsigned lanes) {
     return (lane % lanes) + 1u == lanes;
 }
 
+// FOUR FLOAT LANES FOR A SERIAL TWIN, holding one 3-vector per register.
+//
+// A host twin that walks 3x3 blocks evaluates each block product component by
+// component. These let it evaluate the three components at once, component
+// `a` in lane `a`, the fourth lane carried and ignored. Every operation is
+// LANEWISE, so lane `a` performs exactly the scalar operation the scalar code
+// performs on component `a`, on the same operands in the same order: no sum
+// is reassociated and the result is the scalar result bit for bit. The
+// compiler's freedom to fuse a product into a following add
+// (`-ffp-contract=fast`) is the same freedom the scalar form has, on the same
+// expression tree.
+//
+// HOST ONLY, and a twin is the only place that may spell it: the device arms
+// already run a component per thread. GCC and Clang get their vector
+// extension; any other compiler gets a struct of four floats with the same
+// lanewise operators, which computes the same values.
+#if defined(__GNUC__) || defined(__clang__)
+typedef float lane4 __attribute__((vector_size(16)));
+typedef unsigned lane4_bits __attribute__((vector_size(16)));
+inline lane4 lane4_splat(float s) {
+    lane4 v = {s, s, s, s};
+    return v;
+}
+// `fabsf` is the sign-bit clear, so clearing it in every lane is `fabsf`
+// lanewise, NaN payloads included.
+inline lane4 lane4_abs(lane4 v) {
+    return (lane4)((lane4_bits)v & 0x7fffffffu);
+}
+inline lane4 lane4_load(const float *p) {
+    lane4 v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+#define SEAM_LANE4_SHUFFLE(a, b, i0, i1, i2, i3) \
+    __builtin_shufflevector((a), (b), i0, i1, i2, i3)
+#else
+struct lane4 {
+    float v[4];
+    float &operator[](unsigned i) { return v[i]; }
+    float operator[](unsigned i) const { return v[i]; }
+};
+inline lane4 operator+(const lane4 &a, const lane4 &b) {
+    lane4 r;
+    for (unsigned i = 0; i < 4; ++i) r.v[i] = a.v[i] + b.v[i];
+    return r;
+}
+inline lane4 operator*(const lane4 &a, const lane4 &b) {
+    lane4 r;
+    for (unsigned i = 0; i < 4; ++i) r.v[i] = a.v[i] * b.v[i];
+    return r;
+}
+inline lane4 lane4_splat(float s) {
+    lane4 v = {{s, s, s, s}};
+    return v;
+}
+inline lane4 lane4_abs(lane4 v) {
+    for (unsigned i = 0; i < 4; ++i) v.v[i] = fabsf(v.v[i]);
+    return v;
+}
+inline lane4 lane4_load(const float *p) {
+    lane4 v;
+    std::memcpy(v.v, p, sizeof v.v);
+    return v;
+}
+inline lane4 seam_lane4_shuffle(const lane4 &a, const lane4 &b, unsigned i0,
+                                unsigned i1, unsigned i2, unsigned i3) {
+    const unsigned idx[4] = {i0, i1, i2, i3};
+    lane4 r;
+    for (unsigned i = 0; i < 4; ++i) {
+        r.v[i] = idx[i] < 4 ? a.v[idx[i]] : b.v[idx[i] - 4];
+    }
+    return r;
+}
+#define SEAM_LANE4_SHUFFLE(a, b, i0, i1, i2, i3) \
+    seam_lane4_shuffle((a), (b), i0, i1, i2, i3)
+#endif
+
+// A 3-vector into lanes 0..2, reading exactly three floats.
+inline lane4 lane4_load3(const float *p) {
+    lane4 v = lane4_splat(0.0f);
+    v[0] = p[0];
+    v[1] = p[1];
+    v[2] = p[2];
+    return v;
+}
+
+// THE COLUMNS OF A COLUMN-MAJOR 3x3 BLOCK, `(M x)_a = sum_b m[3b + a] x_b`:
+// lane `a` of `c0`, `c1`, `c2` is `m[a]`, `m[3 + a]`, `m[6 + a]`. The loads sit at
+// offsets 0, 3 and 5, so each reads four floats INSIDE the block's nine and the
+// last block of an array is never read past its end; the third is shuffled
+// down a lane.
+//
+inline void lane4_block_columns(const float *m, lane4 &c0, lane4 &c1,
+                                lane4 &c2) {
+    c0 = lane4_load(m);
+    c1 = lane4_load(m + 3);
+    const lane4 t = lane4_load(m + 5);
+    c2 = SEAM_LANE4_SHUFFLE(t, t, 1, 2, 3, 3);
+}
+
+// THE COLUMNS OF ITS TRANSPOSE, `(M^T x)_a = sum_b m[3a + b] x_b`: lane `a` is
+// `m[3a]`, `m[3a + 1]`, `m[3a + 2]`, gathered by shuffles from loads at 0, 4
+// and 5, again inside the nine floats.
+//
+inline void lane4_block_columns_transposed(const float *m, lane4 &c0,
+                                           lane4 &c1, lane4 &c2) {
+    const lane4 a = lane4_load(m);
+    const lane4 b = lane4_load(m + 4);
+    const lane4 c = lane4_load(m + 5);
+    c0 = SEAM_LANE4_SHUFFLE(a, b, 0, 3, 6, 6);
+    c1 = SEAM_LANE4_SHUFFLE(a, b, 1, 4, 7, 7);
+    c2 = SEAM_LANE4_SHUFFLE(a, c, 2, 4, 7, 7);
+}
+
+// `c0 x0 + c1 x1 + c2 x2`, the block product in the scalar form's order.
+//
+inline lane4 lane4_block_product(const lane4 &c0, const lane4 &c1,
+                                 const lane4 &c2, const float *x) {
+    return c0 * lane4_splat(x[0]) + c1 * lane4_splat(x[1]) +
+           c2 * lane4_splat(x[2]);
+}
+
+#undef SEAM_LANE4_SHUFFLE
+
 }  // namespace compute
 
 // ---------------------------------------------------------------------------

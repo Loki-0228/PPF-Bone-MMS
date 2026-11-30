@@ -1,11 +1,4 @@
 {
-  "Waiting for solver mode capability from the current connection": "현재 연결에서 솔버 모드 지원 여부를 확인하는 중입니다",
-  "Animation Mode": "애니메이션 모드",
-  "Strict Mode": "엄격 모드",
-  "Current solver does not support Animation Mode": "현재 솔버는 애니메이션 모드를 지원하지 않습니다",
-  "Current session mode: {mode}": "현재 세션 모드: {mode}",
-  "Transfer again to change the session mode": "모드를 변경하려면 다시 전송하세요",
-  "Try fewer substeps in dense contact. Chain, cloth and collision motion may change": "접촉이 밀집된 경우 하위 단계를 줄입니다. 체인, 천 및 충돌 후 움직임이 바뀔 수 있습니다",
   "Clear Bone Capture": "본 캡처 지우기",
   "Bone capture requires Object or Pose Mode and an idle solver": "본 캡처에는 오브젝트 또는 포즈 모드와 대기 중인 솔버가 필요합니다",
   "Bone motion source changed during capture; start capture again": "캡처 중 본 모션 입력이 변경되었습니다. 다시 캡처하세요",

@@ -1,6 +1,6 @@
 # 骨骼分支源码构建
 
-CPU 和 CUDA 共用此源码树。Windows 原生启动选项、严格／动画模式及其适用条件见[骨骼求解与动画模式](docs/BONE_SOLVER_PERFORMANCE.md)。
+CPU 和 CUDA 共用此源码树。Windows 原生启动选项、各后端的默认优化及其适用条件见[骨骼求解与后端优化](docs/BONE_SOLVER_PERFORMANCE.md)。
 
 本页构建命令不等于功能验收。连续扭转、缓存迁移和历史测试边界见 [候选说明](docs/CONTINUOUS_TWIST.md)。公开源码不附带插件依赖 wheel；请按插件依赖准备流程获取或自行构建适用于目标平台的 wheel。
 

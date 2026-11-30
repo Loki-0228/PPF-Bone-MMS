@@ -9,6 +9,10 @@ use clap::Parser;
 #[derive(Parser, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[clap(author, version, about, long_about = None)]
 pub struct ProgramArgs {
+    /// Kept for launchers resuming an older checkpoint.
+    #[clap(long, value_enum, hide = true)]
+    #[serde(skip)]
+    pub mesh_pcg_acceptance: Option<MeshResidualPolicy>,
     /// Explicit migration from a legacy checkpoint into continuous twist;
     /// the sealed scene data remains unchanged.
     #[clap(long, value_parser = ["continuous_from_current"])]
@@ -45,6 +49,40 @@ pub struct ProgramArgs {
     #[clap(long, default_value_t = false)]
     #[serde(default)]
     pub require_pcg_precision_v1: bool,
+}
+
+/// The arithmetic precision and numerical tolerance are independent of this choice.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+pub enum MeshResidualPolicy {
+    #[value(skip)]
+    #[serde(skip)]
+    Native,
+    #[value(skip)]
+    #[serde(skip)]
+    NativeGrouped,
+    #[default]
+    #[serde(rename = "strict")]
+    Strict,
+    #[value(name = "recursive")]
+    #[serde(rename = "recursive")]
+    UpstreamRecursive,
+}
+
+pub(crate) fn scene_mesh_pcg_acceptance(root: &std::path::Path) -> Result<Option<MeshResidualPolicy>, String> {
+    #[derive(serde::Deserialize)]
+    struct PolicyFile {
+        param: PolicyParam,
+    }
+    #[derive(serde::Deserialize)]
+    struct PolicyParam {
+        mesh_pcg_acceptance: Option<MeshResidualPolicy>,
+    }
+
+    let contents = std::fs::read_to_string(root.join("param.toml"))
+        .map_err(|error| format!("MESH_PCG_ACCEPTANCE: reading param.toml: {error}"))?;
+    let parsed = toml::from_str::<PolicyFile>(&contents)
+        .map_err(|error| format!("MESH_PCG_ACCEPTANCE: invalid param.toml: {error}"))?;
+    Ok(parsed.param.mesh_pcg_acceptance)
 }
 
 /// Storage precision of the reduced nodal block-Jacobi preconditioner.

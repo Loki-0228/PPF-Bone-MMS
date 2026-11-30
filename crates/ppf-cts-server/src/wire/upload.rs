@@ -252,6 +252,28 @@ where
     let has_data = data_final.exists();
     let has_param = param_final.exists();
 
+    // Flags describe this transfer; file presence describes the complete project.
+    // Older clients omit flags, so only a non-empty supplied identity indicates
+    // a transferred input in that case.
+    let transferred = |key: &str, hash: &str| -> Result<bool, &str> {
+        match req.get(key) {
+            Some(Value::Bool(value)) => Ok(*value),
+            Some(_) => Err("upload_notify flags must be boolean"),
+            None => Ok(!hash.is_empty()),
+        }
+    };
+    let data_changed = transferred("has_data", &data_hash);
+    let param_changed = transferred("has_param", &param_hash);
+    let (data_changed, param_changed) = match (data_changed, param_changed) {
+        (Ok(data), Ok(param)) => (data, param),
+        _ => return write_response(writer, &ServerError::BadRequest(
+            "upload_notify flags must be boolean".into()).into_response()).await,
+    };
+    if (data_changed && !has_data) || (param_changed && !has_param) {
+        return write_response(writer, &ServerError::BadRequest(
+            "upload_notify transferred input requires its file".into()).into_response()).await;
+    }
+
     if !has_data && !has_param {
         let resp = ServerError::BadRequest(format!(
             "upload_notify: neither {DATA_PICKLE} nor {PARAM_PICKLE} found under {}",
@@ -264,20 +286,24 @@ where
     // Stamp the addon-supplied id + hashes next to the pickles so a
     // later disk reconcile (server restart, status round-trip) reads
     // back the same identity the streamed path would have written.
+    if data_changed {
+        if let Err(e) = upload::write_data_hash(&project_root, &data_hash) {
+            return write_response(writer, &ServerError::Internal(format!("write_data_hash: {e}")).into_response()).await;
+        }
+    }
+    if param_changed {
+        if let Err(e) = upload::write_param_hash(&project_root, &param_hash) {
+            return write_response(writer, &ServerError::Internal(format!("write_param_hash: {e}")).into_response()).await;
+        }
+    }
     if let Err(e) = upload::write_upload_id(&project_root, &upload_id) {
         let resp = ServerError::Internal(format!("write_upload_id: {e}")).into_response();
         return write_response(writer, &resp).await;
     }
-    if has_data {
-        if let Err(e) = upload::write_data_hash(&project_root, &data_hash) {
-            log::warn!(target: "ppf::wire", "{upload_id}: write_data_hash: {e}");
-        }
-    }
-    if has_param {
-        if let Err(e) = upload::write_param_hash(&project_root, &param_hash) {
-            log::warn!(target: "ppf::wire", "{upload_id}: write_param_hash: {e}");
-        }
-    }
+    // Read both identities from disk, including the unchanged input. This also
+    // initializes an engine that has not yet selected this project.
+    let data_hash = upload::read_data_hash(&project_root);
+    let param_hash = upload::read_param_hash(&project_root);
 
     let effects = engine.dispatch_project_upload(
         name,

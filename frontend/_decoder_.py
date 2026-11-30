@@ -382,7 +382,7 @@ class BlenderApp:
         )
         return self
 
-    def make(self, preserve_output: bool = False) -> "BlenderApp":
+    def make(self, preserve_output: bool = False, *, _fresh_remote_build: bool = False) -> "BlenderApp":
         """Apply ``param.pickle`` to the populated scene and build a runnable session.
 
         Applies per-object parameters, pin configuration, cross-stitch
@@ -486,8 +486,8 @@ class BlenderApp:
             raise ValueError("source_playback_origin must be an integer")
         self._fixed_scene._source_playback_origin = origin
         solver_mode = param_decoder._data.get("solver_mode", "strict")
-        if solver_mode not in ("strict", "animation"):
-            raise ValueError("solver_mode must be strict or animation")
+        if solver_mode != "strict":
+            raise ValueError("animation solver_mode is no longer supported")
         self._fixed_scene._solver_mode = solver_mode
         bone_receipt = param_decoder.apply_bones(self._fixed_scene)
         self._report_progress(0.94, "Initializing session...")
@@ -507,7 +507,7 @@ class BlenderApp:
         # through them instead of sitting parked at "Applying session
         # parameters..." for the entire export/serialize phase.
         self._report_progress(0.96, "Exporting solver input...")
-        self._fixed_session = self._session.build(preserve_output=preserve_output)
+        self._fixed_session = self._session.build(preserve_output=preserve_output, _fresh_remote_build=_fresh_remote_build)
         if bone_receipt is not None:
             from ._blender_bones_ import write_receipt
             self._blender_bone_bindings = write_receipt(self._fixed_session, bone_receipt)
@@ -1110,6 +1110,10 @@ class ParamDecoder:
         session.param.clear_all()
 
         for k, v in self._data["scene"].items():
+            if k == "mesh-pcg-acceptance":
+                # Older clients sent this field. Only the exported session
+                # can supply it when preserving an existing checkpoint.
+                continue
             if verbose:
                 print(f"  {k}: {v}")
             if k == "inactive-momentum" and v > 0:
@@ -1122,7 +1126,7 @@ class ParamDecoder:
         # Apply dynamic parameters if present
         dyn_param = self._data.get("dyn_param", {})
         for key, entries in dyn_param.items():
-            if len(entries) < 2:
+            if key == "mesh-pcg-acceptance" or len(entries) < 2:
                 continue
             if verbose:
                 print(f"  dyn({key}): {len(entries)} keyframes")

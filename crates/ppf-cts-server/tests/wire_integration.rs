@@ -392,3 +392,52 @@ async fn upload_notify_requires_upload_id() {
 
     let _ = cancel.send(());
 }
+
+#[tokio::test]
+async fn upload_notify_param_only_preserves_geometry_identity_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("data.pickle"), b"DATA").unwrap();
+    std::fs::write(root.join("param.pickle"), b"PARAM").unwrap();
+    let (addr, cancel) = spawn_server_with_data_root(Some(dir.path().to_path_buf())).await;
+    for header in [
+        serde_json::json!({"request":"upload_notify","name":"p","upload_id":"a","data_hash":"geometry-a","param_hash":"param-a","has_data":true,"has_param":true}),
+        serde_json::json!({"request":"upload_notify","name":"p","upload_id":"b","data_hash":"","param_hash":"param-b","has_data":false,"has_param":true}),
+        serde_json::json!({"request":"upload_notify","name":"p","upload_id":"c","param_hash":"param-c"}),
+    ] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"JSON").await.unwrap();
+        s.write_all(format!("{header}\n").as_bytes()).await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"OK\n");
+    }
+    let _ = cancel.send(());
+    let (addr, cancel) = spawn_server_with_data_root(Some(dir.path().to_path_buf())).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    send_tcmd(&mut s, b"--name p").await;
+    let bytes = read_to_eof(&mut s).await;
+    let body = std::str::from_utf8(&bytes).unwrap().trim_end();
+    let response: Value = serde_json::from_str(body).expect(body);
+    assert_eq!(response["data_hash"], "geometry-a", "{body}");
+    assert_eq!(response["param_hash"], "param-c", "{body}");
+    assert_eq!(response["upload_id"], "c", "{body}");
+    assert_eq!(response["data"], "READY", "{body}");
+    // A legacy explicit transfer with no identity clears that identity in
+    // memory and on reconnect, matching streamed-upload semantics.
+    let header = serde_json::json!({"request":"upload_notify","name":"p","upload_id":"d","has_data":true,"has_param":false});
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"JSON").await.unwrap();
+    s.write_all(format!("{header}\n").as_bytes()).await.unwrap();
+    let mut buf = [0u8; 32];
+    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], b"OK\n");
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    send_tcmd(&mut s, b"--name p").await;
+    let bytes = read_to_eof(&mut s).await;
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["data_hash"], "");
+    assert!(!root.join("data_hash.txt").exists());
+    let _ = cancel.send(());
+}

@@ -47,10 +47,8 @@ def _batch_literal(value):
 
 def write_launcher(profile, session_path, output_path, solver_mode=None):
     """Write the final launcher before session seal; never patch sealed files."""
-    if solver_mode == 'animation' and (
-        profile.platform != 'win32' or not profile.local_source or profile.backend not in ('cpu', 'cuda')
-    ):
-        raise ValueError('R14_SOLVER_MODE_UNSUPPORTED')
+    if solver_mode not in (None, 'strict'):
+        raise ValueError('R14_SOLVER_MODE_UNSUPPORTED: transfer again or use the previous interpreter')
     verify_binaries(profile)
     scene = Path(session_path).resolve()
     output = Path(output_path).resolve()
@@ -97,7 +95,7 @@ def render_windows_launcher(interpreter, helper, product_root, scene, output, ru
     """Render the canonical batch file without executing or writing it."""
     if frozen_backend is not None and frozen_backend not in ('cpu', 'cuda', 'metal', 'rocm'):
         raise ValueError('R14_LAUNCHER_BACKEND_INVALID')
-    if solver_mode is not None and solver_mode not in ('strict', 'animation'):
+    if solver_mode not in (None, 'strict'):
         raise ValueError('R14_SOLVER_MODE_INVALID')
     values = [_batch_literal(p) for p in (interpreter, helper, product_root, scene, output, runtime_dir)]
     python, launcher, root, scene_arg, output_arg, runtime = values

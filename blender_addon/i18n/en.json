@@ -1,11 +1,4 @@
 {
-  "Waiting for solver mode capability from the current connection": "Waiting for solver mode capability from the current connection",
-  "Animation Mode": "Animation Mode",
-  "Strict Mode": "Strict Mode",
-  "Current solver does not support Animation Mode": "Current solver does not support Animation Mode",
-  "Current session mode: {mode}": "Current session mode: {mode}",
-  "Transfer again to change the session mode": "Transfer again to change the session mode",
-  "Try fewer substeps in dense contact. Chain, cloth and collision motion may change": "Try fewer substeps in dense contact. Chain, cloth and collision motion may change",
   "Clear Bone Capture": "Clear Bone Capture",
   "Bone capture requires Object or Pose Mode and an idle solver": "Bone capture requires Object or Pose Mode and an idle solver",
   "Bone motion source changed during capture; start capture again": "Bone motion source changed during capture; start capture again",

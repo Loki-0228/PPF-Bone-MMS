@@ -1,6 +1,8 @@
 # PPF 骨骼物理开发分支
 
-本分支保留上游版权和构建路线，增加骨骼与关节功能。2026-11-24 的 Windows CPU 和 CUDA 优化使用同一份源码。适用条件、动画开关及实测范围见[骨骼求解与动画模式](docs/BONE_SOLVER_PERFORMANCE.md)。其他平台、其他 GPU 型号及其他 Blender 版本的支持情况见各自构建记录。
+当前本地实验版的普通网格残差判定、缩步、摩擦续算及后端适用条件见[实验版普通网格求解与续算](docs/EXPERIMENTAL_MESH_SOLVER.md)。
+
+本分支保留上游版权和构建路线，增加骨骼与关节功能。Windows CPU 和 CUDA 优化使用同一份源码。适用条件、后端默认值及实测范围见[骨骼求解与后端优化](docs/BONE_SOLVER_PERFORMANCE.md)。其他平台、其他 GPU 型号及其他 Blender 版本的支持情况见各自构建记录。
 
 **历史交接版本 1.0.27：** 见[预设、Pin、恢复与传输修复](docs/RELEASE_NOTES_1_0_27.md)。本轮整合 1017 候选并修复 Python 插件已知问题；[1.0.26 完整烘焙修复](docs/RELEASE_NOTES_1_0_26.md)及[1.0.25 原生与其他功能证据](docs/RELEASE_NOTES_1_0_25.md)继续按原范围保留，下方历史日期结论不扩大为本轮新增验收。
 

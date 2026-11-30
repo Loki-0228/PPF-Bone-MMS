@@ -75,6 +75,7 @@ pub(super) struct Accepted {
 #[derive(Default)]
 struct PrivateJoints {
     buffers: Vec<(Handle, bool, Buffer<u32>)>,
+    used: usize,
 }
 
 impl PrivateJoints {
@@ -83,32 +84,43 @@ impl PrivateJoints {
         device: &mut impl Device,
         joints: super::super::joints::View,
     ) -> Result<super::super::joints::View, Fault> {
-        joints.with_preview_buffers(&mut |source, fault| {
-            if source.size == 0 {
-                return Ok(source);
-            }
-            if let Some((_, _, buffer)) = self.buffers.iter().find(|(handle, kind, _)| {
-                handle.arena == source.arena
-                    && handle.off == source.off
-                    && handle.size == source.size
-                    && *kind == fault
-            }) {
-                return Ok(buffer.handle());
-            }
+        // Aliases are recognized only within the current bind. Each fresh
+        // slot must clear its fault bank or copy the current source bytes.
+        self.used = 0;
+        joints.with_preview_buffers(&mut |source, fault| self.prepare(device, source, fault))
+    }
+
+    fn prepare(&mut self, device: &mut impl Device, source: Handle, fault: bool) -> Result<Handle, Fault> {
+        if source.size == 0 {
+            return Ok(source);
+        }
+        if let Some((_, _, buffer)) = self.buffers[..self.used].iter().find(|(handle, kind, _)| {
+            handle.arena == source.arena
+                && handle.off == source.off
+                && handle.size == source.size
+                && *kind == fault
+        }) {
+            return Ok(buffer.handle());
+        }
+        if self.used == self.buffers.len() {
             self.buffers.push((source, fault, Buffer::none()));
-            let buffer = &mut self.buffers.last_mut().expect("private joint buffer").2;
-            let count = source.size as usize;
-            buffer.size(device, count, AllocLabel("pcg.full_body.joints"))?;
-            if fault {
-                device.fill_zero(buffer.handle(), count * 4)?;
-            } else {
-                device.copy(buffer.handle(), 0, source, 0, count * 4)?;
-            }
-            Ok(buffer.handle())
-        })
+        }
+        let (prior, kind, buffer) = &mut self.buffers[self.used];
+        let count = source.size as usize;
+        buffer.size(device, count, AllocLabel("pcg.full_body.joints"))?;
+        if fault {
+            device.fill_zero(buffer.handle(), count * 4)?;
+        } else {
+            device.copy(buffer.handle(), 0, source, 0, count * 4)?;
+        }
+        *prior = source;
+        *kind = fault;
+        self.used += 1;
+        Ok(buffer.handle())
     }
 
     fn free(&mut self, device: &mut impl Device) -> Result<(), Fault> {
+        self.used = 0;
         let mut first = Ok(());
         for (_, _, mut buffer) in self.buffers.drain(..) {
             let freed = buffer.free(device);
@@ -187,6 +199,24 @@ impl Trial {
     }
 }
 
+/// Allocation storage for private trial products and joint previews. Every
+/// solve rebinds the joint banks and writes the live ranges before reading them.
+#[derive(Default)]
+pub(super) struct Scratch {
+    private: PrivateJoints,
+    trial: Trial,
+    capture: super::super::body_block_capture::CaptureScratch,
+}
+
+impl Scratch {
+    pub(super) fn free(&mut self, device: &mut impl Device) -> Result<(), Fault> {
+        let trial = self.trial.free(device);
+        let private = self.private.free(device);
+        let capture = self.capture.free(device);
+        trial.and(private).and(capture)
+    }
+}
+
 fn reserve<T>(count: usize) -> Option<Vec<T>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(count).ok()?;
@@ -200,7 +230,7 @@ fn limit_bytes() -> usize {
         .map_or(MAX_BYTES, |value| value.min(MAX_BYTES))
 }
 
-fn grouped_score(groups: &[f32], initial: &[f32], err0: f32) -> Option<f32> {
+fn certificate_score(groups: &[f32], initial: &[f32], err0: f32) -> Option<f32> {
     if groups
         .iter()
         .any(|score| !score.is_finite() || *score < 0.0)
@@ -228,14 +258,21 @@ pub(super) unsafe fn try_solve<D: Device>(
     work: &Workspace,
     err0: f32,
     tolerance: f32,
+    global_l1: bool,
     coalesced_reference: bool,
     trace: bool,
     mut reuse: Option<(&mut Reuse, ReuseDomain)>,
     mut symbolic: Option<&mut full_body_factor::SymbolicCache>,
+    scratch: &mut Scratch,
+    retain_scratch: bool,
 ) -> super::super::scene::FatalResult<Option<Accepted>> {
     use super::super::{body_block_capture, phase};
     let bodies = reduction.map.n_bodies;
     let dim = reduction.map.dim;
+    let (norm_rows, norm_bodies) = if global_l1 { (dim, 0) } else { (0, bodies) };
+    let global_initial = [err0];
+    let initial = if global_l1 { &global_initial[..] } else { &rigid.group_initial[..] };
+    let norm_mode = if global_l1 { "global-l1" } else { "worst-group-l1" };
     let budget = limit_bytes();
     macro_rules! refuse {
         ($reason:expr) => {{
@@ -250,9 +287,7 @@ pub(super) unsafe fn try_solve<D: Device>(
         || err0 <= 0.0
         || !tolerance.is_finite()
         || tolerance <= 0.0
-        || rigid
-            .group_initial
-            .iter()
+        || initial.iter()
             .any(|score| !score.is_finite() || *score < 0.0)
     {
         refuse!("invalid_reference");
@@ -312,14 +347,17 @@ pub(super) unsafe fn try_solve<D: Device>(
         refuse!("existing_native_fault");
     }
 
+    static RETAIN_CAPTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let retain_capture = retain_scratch && *RETAIN_CAPTURE.get_or_init(|| {
+        (std::env::var_os("PPF_BODY_FULL_CAPTURE_SCRATCH_REUSE").map_or(cfg!(cuda_backend), |value| value == "1"))
+    });
     let mut attempt = |device: &mut D,
                        borrowed: Option<&full_body_factor::Factor>,
                        refine_borrowed: bool|
      -> super::super::scene::FatalResult<
         Option<(Accepted, Option<full_body_factor::Factor>)>,
     > {
-        let mut private = PrivateJoints::default();
-        let mut trial = Trial::default();
+        let Scratch { private, trial, capture } = &mut *scratch;
         let attempted = (|| -> super::super::scene::FatalResult<_> {
             let joints = match private.bind(device, joints) {
                 Ok(value) => value,
@@ -331,7 +369,7 @@ pub(super) unsafe fn try_solve<D: Device>(
                 let matrix = {
                     let _phase = phase::start("pcg.full_body.capture");
                     match body_block_capture::capture_sparse_quiet(
-                        device, op, reduction, joints, &slots, plan,
+                        device, op, reduction, joints, &slots, plan, retain_capture.then_some(capture),
                     ) {
                         Ok(matrix) => matrix,
                         Err(Fault::Platform {
@@ -393,15 +431,15 @@ pub(super) unsafe fn try_solve<D: Device>(
             let Some(mut rhs) = reserve(free_count) else {
                 refuse!("workspace_allocation")
             };
-            let Some(mut groups) = reserve(1 + bodies) else {
+            let Some(mut groups) = reserve(1 + norm_bodies) else {
                 refuse!("workspace_allocation")
             };
             x.resize(dim, 0.0);
             r.resize(dim, 0.0);
-            groups.resize(1 + bodies, 0.0);
+            groups.resize(1 + norm_bodies, 0.0);
             read_vector(device, rigid.xr.handle(), &mut x)?;
             read_vector(device, seed_residual, &mut r)?;
-            match trial.size(device, dim, op.rows() as usize, bodies) {
+            match trial.size(device, dim, op.rows() as usize, norm_bodies) {
                 Ok(()) => {}
                 Err(Fault::Alloc { .. }) => refuse!("optional_trial_scratch_allocation"),
                 Err(error) => return Err(error.into()),
@@ -469,8 +507,8 @@ pub(super) unsafe fn try_solve<D: Device>(
                             residual,
                             &mut trial.norms,
                             &work.fold,
-                            0,
-                            bodies,
+                            norm_rows,
+                            norm_bodies,
                             &mut groups,
                             |encoder| {
                                 encode_combine_raw(
@@ -499,22 +537,22 @@ pub(super) unsafe fn try_solve<D: Device>(
                             residual,
                             &mut trial.norms,
                             &work.fold,
-                            0,
-                            bodies,
+                            norm_rows,
+                            norm_bodies,
                             &mut groups,
                         )?;
                     }
                     if !faults_clear(device, joints)? {
                         refuse!("trial_numeric_fault");
                     }
-                    let score = grouped_score(&groups, &rigid.group_initial, err0);
+                    let score = certificate_score(&groups, initial, err0);
                     if let Some(score) = score.filter(|&score| score < tolerance) {
                         read_vector(device, input, &mut x)?;
                         if x.iter().any(|value| !value.is_finite()) {
                             refuse!("nonfinite_canonical_trial");
                         }
                         if trace && borrowed.is_none() {
-                            eprintln!("PPF_BODY_FULL_NATIVE active=true checks={check} bodies={bodies} free={free_count} directed={directed} capture_ms={capture_ms:.6} factor_ms={factor_ms:.6} true_relative={score:.9e} tolerance={tolerance:.9e} stats={:?}", factor.stats);
+                            eprintln!("PPF_BODY_FULL_NATIVE active=true checks={check} bodies={bodies} free={free_count} directed={directed} capture_ms={capture_ms:.6} factor_ms={factor_ms:.6} true_relative={score:.9e} tolerance={tolerance:.9e} stats={:?} norm={norm_mode}", factor.stats);
                         }
                         return Ok(Some((
                             Accepted {
@@ -529,7 +567,7 @@ pub(super) unsafe fn try_solve<D: Device>(
                         && (borrowed.is_none()
                             || score.is_some_and(|score| score <= MAX_BORROWED_REFINE_RATIO));
                     if borrowed.is_some() && trace {
-                        eprintln!("PPF_BODY_FULL_REUSE event=verify_rejected check={check} true_relative={:.9e} tolerance={tolerance:.9e} refine={refine}",
+                        eprintln!("PPF_BODY_FULL_REUSE event=verify_rejected check={check} true_relative={:.9e} tolerance={tolerance:.9e} refine={refine} norm={norm_mode}",
                             score.unwrap_or(f32::INFINITY));
                     }
                     if !refine {
@@ -544,11 +582,14 @@ pub(super) unsafe fn try_solve<D: Device>(
             }
             refuse!("true_residual")
         })();
-        let trial_cleanup = trial.free(device);
-        let joint_cleanup = private.free(device);
+        // Release partial allocations before any retry from a rejected trial.
+        let cleanup = if retain_scratch && matches!(attempted, Ok(Some(_))) {
+            Ok(())
+        } else {
+            scratch.free(device)
+        };
         let accepted = attempted?;
-        trial_cleanup?;
-        joint_cleanup?;
+        cleanup?;
         Ok(accepted)
     };
 
@@ -672,7 +713,39 @@ mod attempt_buffers {
 
 #[cfg(test)]
 mod tests {
-    use super::{full_body_factor, grouped_score, Cached, ReuseDomain, MAX_BORROWS};
+    use super::{full_body_factor, certificate_score, Cached, ReuseDomain, MAX_BORROWS};
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn reused_preview_slots_clear_faults_and_reload_current_sources() {
+        use super::{AllocLabel, Buffer, Device, PrivateJoints};
+
+        let mut device = crate::driver::launch::host_device();
+        let mut source = Buffer::<u32>::default();
+        source.size(&mut device, 2, AllocLabel("test.full_body.source")).unwrap();
+        let mut scratch = PrivateJoints::default();
+        source.write(&mut device, 0, &[0x0101_0101, 0]).unwrap();
+        let fault = scratch.prepare(&mut device, source.handle(), true).unwrap();
+        let copied = scratch.prepare(&mut device, source.handle(), false).unwrap();
+        assert_eq!(scratch.prepare(&mut device, source.handle(), true).unwrap().off, fault.off);
+        assert_eq!(scratch.used, 2);
+        device.write(fault, 0, &[0xff; 8]).unwrap();
+
+        // A new bind resets the active prefix before visiting the banks.
+        scratch.used = 0;
+        source.write(&mut device, 0, &[0x0202_0202, 0]).unwrap();
+        let next_fault = scratch.prepare(&mut device, source.handle(), true).unwrap();
+        let next_copy = scratch.prepare(&mut device, source.handle(), false).unwrap();
+        assert_eq!((next_fault.arena, next_fault.off), (fault.arena, fault.off));
+        assert_eq!((next_copy.arena, next_copy.off), (copied.arena, copied.off));
+        let mut bytes = [0xff; 8];
+        device.read(next_fault, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 8]);
+        device.read(next_copy, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [2, 2, 2, 2, 0, 0, 0, 0]);
+        scratch.free(&mut device).unwrap();
+        source.free(&mut device).unwrap();
+    }
 
     #[test]
     fn stale_domain_layout_limit_or_age_cannot_borrow() {
@@ -718,10 +791,22 @@ mod tests {
     }
 
     #[test]
+    fn global_certificate_uses_the_measured_norm_at_a_strict_threshold() {
+        let accept = |measured| {
+            certificate_score(&[measured], &[1024.0], 1024.0).filter(|&score| score < 0.125)
+        };
+        assert_eq!(accept(64.0), Some(0.0625));
+        assert_eq!(accept(128.0), None);
+        assert_eq!(accept(256.0), None);
+        assert_eq!(accept(f32::NAN), None);
+        assert_eq!(accept(f32::INFINITY), None);
+    }
+
+    #[test]
     fn one_bad_group_refuses_even_when_the_other_groups_are_small() {
         let initial = [0., 1024., 1.];
         let accept = |groups: &[f32], initial, err0, tolerance| {
-            grouped_score(groups, initial, err0).filter(|&score| score < tolerance)
+            certificate_score(groups, initial, err0).filter(|&score| score < tolerance)
         };
         assert_eq!(accept(&[0., 1., 0.02], &initial, 1025., 0.01), None);
         assert_eq!(accept(&[0., 1., 0.01], &initial, 1025., 0.01), None);
