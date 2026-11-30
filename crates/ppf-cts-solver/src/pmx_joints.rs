@@ -22,6 +22,26 @@ struct Payload {
     kind: String,
     scene_uuid: String,
     joints: Vec<Joint>,
+    #[serde(default)]
+    limit_penalty_policy_v1: Option<LimitPolicy>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitPolicy {
+    pub version: u32,
+    pub omega_dt: f64,
+    pub reference_dt_seconds: f64,
+}
+
+fn validate_policy(policy: &LimitPolicy, dt: f64, scale: f64) -> Result<(), JointError> {
+    if policy.version != 1 || !policy.omega_dt.is_finite() || !(0.01..=1024.0).contains(&policy.omega_dt)
+        || !policy.reference_dt_seconds.is_finite() || !(1e-6..=1.0).contains(&policy.reference_dt_seconds)
+        || !dt.is_finite() || (policy.reference_dt_seconds - dt).abs() > 1e-6 * dt.abs()
+        || scale != 1.0 {
+        return Err(bad("limit_penalty_policy_v1", "version 1 requires omega_dt in [0.01,1024], reference_dt_seconds in [1e-6,1], matching nominal dt, and world_scaling=1"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -69,6 +89,9 @@ pub fn prepare(input: &ValidatedJointInput, scale: f64) -> Result<Vec<FemJointGp
     }
     let strict: joint::StrictValue = serde_json::from_slice(bytes)
         .map_err(|e| bad("payload", &e.to_string()))?;
+    if strict.0.get("limit_penalty_policy_v1").is_some_and(serde_json::Value::is_null) {
+        return Err(bad("limit_penalty_policy_v1", "null is not a policy"));
+    }
     let payload: Payload = serde_json::from_value(strict.0)
         .map_err(|e| bad("payload", &e.to_string()))?;
     if payload.version != 1 || payload.kind != KIND || payload.scene_uuid != input.records().scene_uuid
@@ -94,6 +117,13 @@ pub fn prepare(input: &ValidatedJointInput, scale: f64) -> Result<Vec<FemJointGp
         }
         Ok((endpoint, frame.quaternion_wxyz.map(|q| q as f32)))
     };
+    let conditioning = if let Some(policy) = &payload.limit_penalty_policy_v1 {
+        let params: toml::Value = toml::from_str(std::str::from_utf8(input.bytes("param.toml")?).map_err(|e| bad("param.toml", &e.to_string()))?).map_err(|e| bad("param.toml", &e.to_string()))?;
+        let dt = params.get("param").and_then(|p| p.get("dt")).and_then(toml::Value::as_float).ok_or_else(|| bad("dt", "nominal dt required"))?;
+        let actual_scale = params.get("param").and_then(|p| p.get("world_scaling")).and_then(toml::Value::as_float).ok_or_else(|| bad("world_scaling", "world scaling required"))?;
+        validate_policy(policy, dt, actual_scale)?;
+        Some((policy, conditioning_data(input, actual_scale).ok_or_else(|| bad("limit_penalty_policy_v1", "sealed mass or inertia unavailable"))?))
+    } else { None };
     let mut ids: HashSet<_> = input.records().joints.iter().map(|j| j.wire.joint_uuid.as_str()).collect();
     let mut records = Vec::with_capacity(payload.joints.len());
     for row in &payload.joints {
@@ -107,6 +137,12 @@ pub fn prepare(input: &ValidatedJointInput, scale: f64) -> Result<Vec<FemJointGp
             limit_weight: [narrow(LINEAR_LIMIT_WEIGHT)?, narrow(ANGULAR_LIMIT_WEIGHT)?],
             ..Default::default()
         };
+        if let Some((policy, ref bodies)) = conditioning {
+            let (ma, ia) = bodies.get(a.id as usize).and_then(|v| *v).ok_or_else(|| bad("limit_penalty_policy_v1", "invalid endpoint mass or inertia"))?;
+            let (mb, ib) = bodies.get(b.id as usize).and_then(|v| *v).ok_or_else(|| bad("limit_penalty_policy_v1", "invalid endpoint mass or inertia"))?;
+            let factor = (policy.omega_dt / policy.reference_dt_seconds).powi(2);
+            pmx.limit_weight = [narrow(LINEAR_LIMIT_WEIGHT.min(factor / (1.0 / ma + 1.0 / mb)))?, narrow(ANGULAR_LIMIT_WEIGHT.min(factor / (1.0 / ia + 1.0 / ib)))?];
+        }
         let springs = row.linear_spring.into_iter().chain(row.angular_spring);
         for (i, (axis, spring)) in row.translation.ordered().into_iter()
             .chain(row.rotation.ordered()).zip(springs).enumerate() {
@@ -137,4 +173,65 @@ pub fn prepare(input: &ValidatedJointInput, scale: f64) -> Result<Vec<FemJointGp
         records.push(record);
     }
     Ok(records)
+}
+
+fn conditioning_data(input: &ValidatedJointInput, scale: f64) -> Option<Vec<Option<(f64, f64)>>> {
+    let read = |name: &str| -> Option<Vec<f32>> {
+        let bytes = input.bytes(name).ok()?;
+        if bytes.len() % 4 != 0 { return None; }
+        Some(bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    };
+    let rows = read("bin/pdrd_body.bin")?;
+    let points = read("bin/pdrd_rest_centered.bin")?;
+    if rows.len() % 23 != 0 || points.len() % 3 != 0 { return None; }
+    let mut bodies = Vec::with_capacity(rows.len() / 23);
+    for row in rows.chunks_exact(23) {
+        let entry = (|| {
+            let start = row[0] as usize; let count = row[1] as usize; let unit_mass = f64::from(row[15]);
+            if row[0] != start as f32 || row[1] != count as f32 || count == 0 || !unit_mass.is_finite() || unit_mass <= 0.0 { return None; }
+            let end = start.checked_add(count)?.checked_mul(3)?;
+            let slice = points.get(start.checked_mul(3)?..end)?;
+            let mut inertia = nalgebra::Matrix3::<f64>::zeros();
+            for p in slice.chunks_exact(3) {
+                let r = nalgebra::Vector3::new(f64::from(p[0]) / scale, f64::from(p[1]) / scale, f64::from(p[2]) / scale);
+                if !r.iter().all(|v| v.is_finite()) { return None; }
+                inertia += (nalgebra::Matrix3::identity() * r.dot(&r) - r * r.transpose()) * unit_mass;
+            }
+            let max_i = inertia.symmetric_eigen().eigenvalues.max();
+            let mass = unit_mass * count as f64;
+            if !mass.is_finite() || !max_i.is_finite() || max_i <= 0.0 { return None; }
+            Some((mass, max_i))
+        })();
+        bodies.push(entry);
+    }
+    Some(bodies)
+}
+
+pub fn policy(input: &ValidatedJointInput) -> Result<Option<LimitPolicy>, JointError> {
+    if !input.contains(FILE) { return Ok(None); }
+    let strict: joint::StrictValue = serde_json::from_slice(input.bytes(FILE)?).map_err(|e| bad("payload", &e.to_string()))?;
+    let payload: Payload = serde_json::from_value(strict.0).map_err(|e| bad("payload", &e.to_string()))?;
+    Ok(payload.limit_penalty_policy_v1)
+}
+#[cfg(test)]
+mod limit_policy_tests {
+    use super::*;
+    #[test]
+    fn policy_bounds_and_nominal_dt_are_checked() {
+        let mut p = LimitPolicy { version: 1, omega_dt: 32.0, reference_dt_seconds: 0.01 };
+        assert!(validate_policy(&p, 0.01, 1.0).is_ok());
+        assert!(validate_policy(&p, 0.02, 1.0).is_err());
+        assert!(validate_policy(&p, 0.01, 2.0).is_err());
+        p.omega_dt = f64::NAN;
+        assert!(validate_policy(&p, 0.01, 1.0).is_err());
+        p.omega_dt = 1025.0;
+        assert!(validate_policy(&p, 0.01, 1.0).is_err());
+    }
+    #[test]
+    fn policy_schema_rejects_unknown_and_duplicate_fields() {
+        let good = r#"{"version":1,"omega_dt":32.0,"reference_dt_seconds":0.01}"#;
+        assert!(serde_json::from_str::<LimitPolicy>(good).is_ok());
+        assert!(serde_json::from_str::<LimitPolicy>(r#"{"version":1,"version":1,"omega_dt":32,"reference_dt_seconds":0.01}"#).is_err());
+        assert!(serde_json::from_str::<LimitPolicy>(r#"{"version":1,"omega_dt":32,"reference_dt_seconds":0.01,"extra":0}"#).is_err());
+    }
 }

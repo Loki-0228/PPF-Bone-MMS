@@ -34,6 +34,7 @@ pub struct JointRow {
 pub struct Payload { pub version:u32, pub kind:String, pub scene_uuid:String, pub bodies:Vec<BodyWire>, pub joints:Vec<JointRow> }
 #[derive(Debug, Clone)]
 pub struct OwnedSoftScene {
+    pub pmx_limit_policy: Option<crate::pmx_joints::LimitPolicy>,
     pub scene_uuid:String, pub scene_inputs_sha256:String, pub payload_sha256:String,
     pub controlled_vertices:Vec<u32>, pub control_receipt:serde_json::Value,
     pub control_events:Option<fem_control_intake::Prepared>,
@@ -154,7 +155,7 @@ pub fn prepare(input:&ValidatedJointInput)->Result<Option<OwnedSoftScene>,JointE
         }).collect();
         let connected=crate::connected_collision_native::prepare(input,&bodies,&[])
             .map_err(|detail|joint::err("collision","BONE_CONNECTED_OWNERSHIP","retained_owner_partition",None,None,&detail))?;
-        return Ok(Some(OwnedSoftScene {scene_uuid:input.records().scene_uuid.clone(),
+        return Ok(Some(OwnedSoftScene {pmx_limit_policy:None,scene_uuid:input.records().scene_uuid.clone(),
             scene_inputs_sha256:input.records().scene_inputs_sha256.clone(),payload_sha256:String::new(),
             controlled_vertices:Vec::new(),control_receipt:serde_json::Value::Null,control_events:None,
             bodies:Vec::new(),wires:Vec::new(),records:Vec::new(),extensions:None,connected_collision:Some(connected)}));
@@ -225,14 +226,14 @@ pub fn prepare(input:&ValidatedJointInput)->Result<Option<OwnedSoftScene>,JointE
     let extensions=ext::validate_v4_and_pack(&refs,&features).map_err(|e|bad("extensions",&e.to_string()))?;
     let connected_collision=if connected_feature || cross_feature {Some(crate::connected_collision_native::prepare(input,&p.bodies,&p.joints)
         .map_err(|detail|joint::err("collision","BONE_CONNECTED_OWNERSHIP","retained_owner_partition",None,None,&detail))?)} else {None};
-    Ok(Some(OwnedSoftScene {controlled_vertices,control_receipt,control_events,connected_collision,scene_uuid:base.scene_uuid.clone(),scene_inputs_sha256:base.scene_inputs_sha256.clone(),payload_sha256:joint::sha256(bytes),bodies:p.bodies,wires:p.joints,records,extensions}))
+    Ok(Some(OwnedSoftScene {pmx_limit_policy:None,controlled_vertices,control_receipt,control_events,connected_collision,scene_uuid:base.scene_uuid.clone(),scene_inputs_sha256:base.scene_inputs_sha256.clone(),payload_sha256:joint::sha256(bytes),bodies:p.bodies,wires:p.joints,records,extensions}))
 }
 
 pub fn write_receipt(output:&std::path::Path, scene:&OwnedSoftScene, accepted_steps:u64,time:f64,state:&str)->Result<(),String> {
     let pmx = scene.records.iter().filter(|r| r.pmx.enabled != 0).collect::<Vec<_>>();
     if !pmx.is_empty() {
         let count = |mode| pmx.iter().flat_map(|r| r.pmx.modes).filter(|&m| m == mode).count();
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "version": 1, "kind": "PmxJointNativeReceipt", "scene_uuid": scene.scene_uuid,
             "state": state, "accepted_steps": accepted_steps, "accepted_time_seconds": time,
             "joint_count": pmx.len(), "free_axes": count(0), "limited_axes": count(1), "locked_axes": count(2),
@@ -240,6 +241,14 @@ pub fn write_receipt(output:&std::path::Path, scene:&OwnedSoftScene, accepted_st
             "linear_limit_weight_N_per_m": crate::pmx_joints::LINEAR_LIMIT_WEIGHT,
             "angular_limit_weight_Nm_per_rad": crate::pmx_joints::ANGULAR_LIMIT_WEIGHT,
         });
+        if let Some(policy) = &scene.pmx_limit_policy {
+            let range = |index| pmx.iter().map(|r| f64::from(r.pmx.limit_weight[index])).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo,hi),x| (lo.min(x),hi.max(x)));
+            let (lmin,lmax)=range(0); let (amin,amax)=range(1);
+            let capped=pmx.iter().filter(|r| f64::from(r.pmx.limit_weight[0]) < crate::pmx_joints::LINEAR_LIMIT_WEIGHT || f64::from(r.pmx.limit_weight[1]) < crate::pmx_joints::ANGULAR_LIMIT_WEIGHT).count();
+            value["linear_limit_weight_N_per_m"]=serde_json::Value::Null;
+            value["angular_limit_weight_Nm_per_rad"]=serde_json::Value::Null;
+            value["limit_penalty_policy_v1"]=serde_json::json!({"policy":policy,"validated_joint_count":pmx.len(),"reduced_joint_count":capped,"fallback_joint_count":0,"linear_weight_range_N_per_m":[lmin,lmax],"angular_weight_range_Nm_per_rad":[amin,amax],"angular_model":"shared_max_principal_inertia","roots":"all_endpoints_mobile","anchor_coupling":"not_included"});
+        }
         let temporary = output.join("pmx_joint_native_receipt.json.tmp");
         let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;

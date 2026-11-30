@@ -260,11 +260,76 @@ def has_local_source(root):
     return local_source_module().has_config(root)
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+import json
+
+_build_probe_cache = ContextVar('build_probe_cache', default=None)
+
+
+@contextmanager
+def build_probe_session(root):
+    """Reuse probes only within one Build; revalidate before accepting it."""
+    if _build_probe_cache.get() is not None:
+        raise RuntimeError('nested build probe session')
+    cache = {}
+    token = _build_probe_cache.set(cache)
+    try:
+        yield
+        # Disable reuse for the final real probe. A changed capability or
+        # identity must reject the build, never update its frozen snapshot.
+        _build_probe_cache.set(None)
+        try:
+            for profile, (key, actual) in cache.items():
+                end_key, end_actual = _local_capabilities_uncached(profile)
+                if end_key != key or end_actual != actual:
+                    raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+        except BaseException as validation_error:
+            # make() may have sealed these receipts before the final probe.
+            # Invalidate this failed build without touching prior solver output.
+            for name in ('build_contract_receipt.json', 'collision_filter_receipt.cbor'):
+                try:
+                    (Path(root) / 'session' / name).unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    raise RuntimeError(
+                        f'BUILD_RECEIPT_CLEANUP_FAILED: {name}: {cleanup_error}'
+                    ) from validation_error
+            raise
+    finally:
+        _build_probe_cache.reset(token)
+
+
+def _local_capabilities_key(profile):
+    identity = verify_binaries(profile)
+    module = local_source_module()
+    doc = module.load(profile.product_root)
+    env = module.child_env(doc, os.environ, _UNSET)
+    return json.dumps([identity, doc, env], sort_keys=True, default=str)
+
+
+def _local_capabilities_uncached(profile):
+    key = _local_capabilities_key(profile)
+    actual = local_source_module().verify_probes(profile, _UNSET, already_verified=True)
+    if _local_capabilities_key(profile) != key:
+        raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+    return key, actual
+
+
 def verify_local_capabilities(profile):
     if not profile.local_source:
         raise ValueError('LOCAL_SOURCE_PROFILE_REQUIRED')
-    verify_binaries(profile)
-    return local_source_module().verify_probes(profile, _UNSET, already_verified=True)
+    cache = _build_probe_cache.get()
+    if cache is None:
+        return _local_capabilities_uncached(profile)[1]
+    if profile in cache:
+        key, actual = cache[profile]
+        if _local_capabilities_key(profile) != key:
+            raise ValueError('LOCAL_SOURCE_CAPABILITY_SNAPSHOT_CHANGED')
+        return deepcopy(actual)
+    key, actual = _local_capabilities_uncached(profile)
+    cache[profile] = (key, deepcopy(actual))
+    return actual
 
 
 def _configured_path(root, value):

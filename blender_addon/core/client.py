@@ -1196,11 +1196,26 @@ def _apply_animation_impl(context=None):
                     and packet_generation == com._runner.animation_epoch()[0]
                     and context.scene == producer_scene and bpy.context.scene == producer_scene):
                 from . import pc2
+                # Build only when a frame has multiple written objects; a
+                # single target retains the original early-exit scan.
+                key_counts = None
                 for obj in written_objects:
                     key = pc2.object_pc2_key_readonly(obj)
-                    if (any(other != obj and pc2.object_pc2_key_readonly(other) == key
+                    if len(written_objects) == 1:
+                        duplicate = any(
+                            other != obj and pc2.object_pc2_key_readonly(other) == key
                             for other in bpy.data.objects)
-                            or any(other != context.scene and other.objects.get(obj.name) == obj
+                    else:
+                        if key_counts is None:
+                            key_counts = {}
+                            object_pointers = set()
+                            for other in bpy.data.objects:
+                                object_pointers.add(other.as_pointer())
+                                other_key = pc2.object_pc2_key_readonly(other)
+                                key_counts[other_key] = key_counts.get(other_key, 0) + 1
+                        duplicate = key_counts.get(key, 0) > (
+                            1 if obj.as_pointer() in object_pointers else 0)
+                    if (duplicate                            or any(other != context.scene and other.objects.get(obj.name) == obj
                                    for other in bpy.data.scenes)):
                         continue
                     owned = obj.type == "MESH" and pc2.mesh_output_matches_session(

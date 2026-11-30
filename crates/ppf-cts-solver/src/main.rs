@@ -236,7 +236,7 @@ fn main() {
         let probe = probe_restoring_backend(args::PcgPrecision::Fp32);
         println!("{}",serde_json::json!({"kind":"ppf.pmx_joints.capability","version":1,"required_feature":pmx_joints::FEATURE,
             "supported":probe.is_ok(),"backend":env!("PPF_BACKEND"),"semantic_version":1,
-            "model":"COMPLIANT_EULER_XYZ_BOX","detail":probe.err()}));
+            "model":"COMPLIANT_EULER_XYZ_BOX","limit_penalty_policy_versions":[1],"detail":probe.err()}));
         return;
     }
     if std::env::args().any(|arg|arg=="--cross-links-capability-json") {

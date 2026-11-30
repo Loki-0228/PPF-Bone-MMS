@@ -14,6 +14,7 @@ from ._pdrd_native_frames_ import _quat, _rotation, native_body_frames
 FEATURE = 'pmx_joints_v1'
 FILE = 'bin/pmx_joints_v1.json'
 KIND = 'ppf.pmx_joints'
+DEFAULT_LIMIT_OMEGA_DT = 32.0
 FIELDS = {'joint_uuid', 'body_a_uuid', 'body_b_uuid', 'frame_a', 'frame_b',
           'translation', 'rotation', 'linear_spring_N_per_m', 'angular_spring_Nm_per_rad'}
 
@@ -98,6 +99,7 @@ def capability(contract):
             or type(document['version']) is not int or type(document['semantic_version']) is not int
             or document['supported'] is not True):
         raise ValueError(message)
+    return document
 
 
 def install(fixed, rows, bindings, receipt):
@@ -142,3 +144,53 @@ def require_wire_presence(path, features):
     if present != (Path(path) / FILE).is_file():
         fail('PMX sidecar and joint feature must be present together')
     return present
+
+
+def seal_policy(fixed, param, contract, path, preserve_output):
+    payload = getattr(fixed, '_pmx_joints_payload', None)
+    if payload is not None:
+        from pathlib import Path
+        import json
+        PMX_FILE, pmx_capability = FILE, capability
+        old_file = Path(path) / PMX_FILE
+        session_path = Path(path)
+        from ._build_receipt_validation_ import RECEIPT, IDENTITY_KEYS, validate_receipt
+        receipt_path = session_path / RECEIPT
+        output_path = session_path / 'output'
+        prior = (old_file.exists() or receipt_path.exists()
+                 or (session_path / 'param.toml').exists()
+                 or (session_path / 'command.bat').exists()
+                 or (output_path.is_dir() and next(output_path.iterdir(), None) is not None))
+        if contract is None:
+            raise ValueError('PMX_JOINT_CAPABILITY_UNAVAILABLE: selected solver contract required')
+        document = pmx_capability(contract)
+        fixed._pmx_capability_snapshot = ((str(contract.exe_path), contract.exe_sha256), document)
+        versions = document.get('limit_penalty_policy_versions', [])
+        if type(versions) is not list or any(type(version) is not int for version in versions):
+            raise ValueError('PMX_JOINT_CAPABILITY_UNAVAILABLE: invalid policy versions')
+        dt = param.get('dt')
+        scale = (getattr(fixed, '_blender_bone_bindings', None) or {}).get('world_scaling')
+        if preserve_output and prior:
+            if not old_file.is_file() or not receipt_path.is_file():
+                raise ValueError('PMX_PRESERVED_SESSION_UNVERIFIED: original sidecar and Build receipt required')
+            old_receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+            identity = {key: old_receipt[key] for key in IDENTITY_KEYS}
+            validate_receipt(path, identity)
+            old = json.loads(old_file.read_text(encoding='utf-8'))
+            policy = old.get('limit_penalty_policy_v1')
+            if policy is not None:
+                if (1 not in versions or type(policy) is not dict or set(policy) != {'version', 'omega_dt', 'reference_dt_seconds'}
+                        or type(policy['version']) is not int or policy['version'] != 1
+                        or type(policy['omega_dt']) not in (int, float) or not 0.01 <= policy['omega_dt'] <= 1024
+                        or type(policy['reference_dt_seconds']) not in (int, float)
+                        or not 1e-6 <= policy['reference_dt_seconds'] <= 1
+                        or not 1e-6 <= dt <= 1 or abs(policy['reference_dt_seconds'] - dt) > 1e-6 * abs(dt)
+                        or scale != 1):
+                    raise ValueError('PMX_PRESERVED_POLICY_INCOMPATIBLE: selected solver or current parameters cannot resume this policy')
+        else:
+            policy = None
+            if 1 in versions and 1e-6 <= dt <= 1 and scale == 1:
+                policy = {'version': 1, 'omega_dt': DEFAULT_LIMIT_OMEGA_DT, 'reference_dt_seconds': dt}
+        payload.pop('limit_penalty_policy_v1', None)
+        if policy is not None:
+            payload['limit_penalty_policy_v1'] = policy

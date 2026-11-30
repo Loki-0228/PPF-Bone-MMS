@@ -1016,6 +1016,9 @@ class SOLVER_OT_Transfer(AsyncOperator):
                     if prepared is None:
                         return STAGE_PENDING
             _require_capture_binding_stamp(context.scene, self._upload_capture_stamp)
+            motion = self._captured_bone_motion
+            if motion is not None:
+                self._captured_bone_motion = motion.publish_if_complete(context)
             data, param, data_hash, param_hash = prepared
 
         except (Cbor2NotInstalledError, ValueError) as e:
@@ -1042,6 +1045,8 @@ class SOLVER_OT_Transfer(AsyncOperator):
             if frame != self._transfer_frame:
                 raise ValueError(iface_("Timeline changed before Transfer encoding; start Transfer again"))
             self._captured_bone_motion = captured_bone_motion.for_transfer(context)
+            if self._captured_bone_motion is None and _scene_has_enabled_bone_dynamics(context.scene):
+                self._captured_bone_motion = captured_bone_motion.TransferCaptureWatch()
             self._upload_steps = begin_upload_steps(context, bone_motion=self._captured_bone_motion)
         if not upload_steps_active(self._upload_steps):
             raise StageAbort(iface_("Transfer was cancelled before a scene change"), "INFO")
@@ -1173,6 +1178,11 @@ class SOLVER_OT_Transfer(AsyncOperator):
         self._payload = {}
         self._upload_capture_stamp = None
         self._upload_capture_files = {}
+        from ..core.encoder.captured_bone_motion import TransferCaptureWatch
+        motion = getattr(self, "_captured_bone_motion", None)
+        if isinstance(motion, TransferCaptureWatch):
+            motion.close()
+            self._captured_bone_motion = None
         stage = getattr(self, "_bone_stage", None)
         if stage is not None:
             stage.close()

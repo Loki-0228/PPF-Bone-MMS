@@ -351,6 +351,8 @@ class FixedSession:
                 )
             session.param._preserve_legacy_mesh_policy(self.info.path if keep_checkpoints else None)
             self._param = session.param.copy()
+            from ._pmx_joints_ import seal_policy as seal_pmx_policy
+            seal_pmx_policy(self.fixed_scene, self._param, self._build_contract, self.info.path, preserve_output)
             self.delete(preserve_output=preserve_output)
             self.fixed_scene.export_fixed(
                 self.info.path, True, preserve_output=preserve_output

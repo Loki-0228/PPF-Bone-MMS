@@ -903,6 +903,7 @@ mod fem_pose_publication_tests {
     // The cross-only shape produced by prepare_batch contains no material bodies.
     fn cross_only() -> OwnedSoftScene {
         OwnedSoftScene {
+            pmx_limit_policy: None,
             scene_uuid: "11111111-1111-1111-1111-111111111111".into(),
             scene_inputs_sha256: "1".repeat(64),
             payload_sha256: String::new(),

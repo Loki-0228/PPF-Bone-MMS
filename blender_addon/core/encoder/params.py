@@ -1171,6 +1171,9 @@ def _build_param_dict_steps(context, *, pre_mmd_default=None, bone_motion=None):
             bone_data = bone_motion.consume(context, state, fresh)
             if bone_data is None and fresh is not None:
                 bone_data = yield from sample_prepared_bones_steps(context, state, fps, start_frame, fresh)
+                record = getattr(bone_motion, "record", None)
+                if record is not None:
+                    record(bone_data)
         joint_curve_owners = _active_restoring_joint_owners(bone_data)
         multipliers = {bone.ppf_bone_physics.joint_uuid: float(bone.ppf_bone_physics.angular_restoring_multiplier)
                        for arm in scene.objects if arm.type == 'ARMATURE'
